@@ -5,10 +5,13 @@
 The `investigate` skill conducts structured technical research with a 3-phase methodology:
 
 1. **Discovery** - Identify subtopics relevant to the research topic
-2. **Expansion** - Parallel research on each subtopic using subagents
-3. **Consolidation** - Synthesize findings into a concise markdown report
+2. **Expansion** - Parallel research on each subtopic using subagents with comprehensive source capture
+3. **Consolidation** - Synthesize findings into a concise markdown report with inline citations
 
-Reports are automatically saved to `docs/ai/investigate/` with semantic naming.
+Reports are automatically saved to `docs/ai/investigate/` with:
+- Main report (`<topic>.md`) with concise findings and citations
+- References file (`<topic>.references.md`) with comprehensive source metadata
+- Sources directory (`<topic>.sources/`) with detailed research preserved for later stages
 
 ## Usage
 
@@ -38,7 +41,10 @@ The skill will prompt you for:
 - ✅ **Unlimited subtopics** with 50 concurrent subagent limit
 - ✅ **Automatic retry** (5s delay, max 3 attempts) on subagent failure
 - ✅ **Semantic report naming** (kebab-case) inferred from topic
-- ✅ **Auto-cleanup** of temporary files after consolidation
+- ✅ **Inline citations** linking findings to sources `[1]`, `[2]`, etc.
+- ✅ **Comprehensive references** file with full source metadata
+- ✅ **Preserved research sources** in `.sources/` directory for later stages
+- ✅ **Source traceability** - every finding linked to its source
 - ✅ **User alerts** on failed research with specific subtopics
 - ✅ **Concise markdown** output format
 - ✅ **opencode-docs integration** when researching opencode capabilities
@@ -47,7 +53,9 @@ The skill will prompt you for:
 
 ## Report Structure
 
-Reports follow this format:
+Reports are generated in 3 files for comprehensive documentation:
+
+### 1. Main Report (`<topic>.md`)
 
 ```markdown
 # Technical Investigation: [Topic]
@@ -57,24 +65,67 @@ Reports follow this format:
 
 ## Key Findings
 ### [Subtopic 1]
-- Finding 1
-- Finding 2
+- Finding 1 [1]
+- Finding 2 [2,3]
 
 ### [Subtopic 2]
-- Finding 1
-- Finding 2
+- Finding 1 [4]
 
 ## Technical Considerations
-- Important constraint 1
-- Version requirement 2
+- Important constraint [5]
+- Version requirement [6]
 
 ## Failed Research
 - [Failed subtopic]: Failed to research after 3 retry attempts
 
-## References
-- [Source 1](url)
-- [Source 2](url)
+## Quick References
+[1] - Source Title (URL)
+[2] - Source Title (URL)
+...
+
+---
+
+*Full references available in: <topic>.references.md*
+*Detailed research sources preserved in: <topic>.sources/*
 ```
+
+### 2. References File (`<topic>.references.md`)
+
+```markdown
+# References: [Topic]
+
+## Sources by Subtopic
+
+### Subtopic 1: [Name]
+#### Source 1
+- **URL:** https://example.com/path
+- **Title:** Source Title
+- **Accessed:** YYYY-MM-DD
+- **Type:** Documentation
+- **Relevance:** High
+- **Claims Supported:** Finding 1, Finding 2
+
+...
+
+### Subtopic 2: [Name]
+...
+
+## All Sources (Citation Index)
+[1] - Source 1: URL
+[2] - Source 2: URL
+...
+```
+
+### 3. Sources Directory (`<topic>.sources/`)
+
+```
+<topic>.sources/
+├── expansion_subtopic1.md      # Detailed research from subagent
+├── expansion_subtopic2.md      # Detailed research from subagent
+└── expansion_subtopic3.md      # Detailed research from subagent
+```
+
+**Preserved for:** Future investigation phases, deep dives, verification
 
 **Style Guidelines:**
 
@@ -83,6 +134,9 @@ Reports follow this format:
 - Prioritize actionable information
 - Keep sections under 10 lines when possible
 - Use code blocks only for essential examples
+- **Inline citations** for each finding pointing to sources
+- **Quick References** section in main report with minimal info
+- **Separate references file** with comprehensive details
 
 ## Configuration
 
@@ -165,10 +219,94 @@ docs/ai/investigate/
 │       ├── expansion_subtopic1.md
 │       ├── expansion_subtopic2.md
 │       └── expansion_subtopicN.md
-└── <report-name>.md              # Final consolidated report
+└── <report-name>.md              # Final consolidated report (with citations)
 ```
 
-**Cleanup:** After consolidation, entire `.temp/<report-name>/` directory is removed, leaving only final report.
+## Final File Structure After Consolidation
+
+```
+docs/ai/investigate/
+├── <report-name>.md              # Main report with concise findings and citations
+├── <report-name>.references.md      # Comprehensive references file
+│                                  # - All sources with full metadata
+│                                  # - Organized by subtopic
+│                                  # - Citation index mapping
+└── <report-name>.sources/           # Preserved detailed research
+    ├── expansion_subtopic1.md       # - Full research from subagents
+    ├── expansion_subtopic2.md       # - Source metadata for each finding
+    └── expansion_subtopicN.md      # - Available for later stages
+```
+
+**Cleanup:**
+- Temporary `.temp/<report-name>/` directory is deleted
+- Expansion files are **preserved** in `<report-name>.sources/` directory
+- References file provides comprehensive source metadata
+- Main report remains concise with inline citations
+
+## Reference Management & Citation Usage
+
+### Source Capture
+
+Each expansion subagent captures comprehensive metadata for every source:
+
+- **URL** - Full link to source
+- **Title** - Document or page title
+- **Date Accessed** - YYYY-MM-DD format
+- **Type** - Documentation, GitHub, Blog, Research Paper, etc.
+- **Relevance** - High, Medium, or Low priority
+- **Claims Supported** - Which findings this source backs
+
+### Citation System
+
+**Main Report Citations:**
+```markdown
+- Finding 1 [1]
+- Finding 2 [2,3]
+```
+- Sequential numbers: `[1]`, `[2]`, `[3]`, etc.
+- Multiple sources for one finding: `[2,3]` or `[2][3]`
+- Same source reused: Keep same citation number
+
+**References File:**
+```markdown
+### Source 1
+- **URL:** https://example.com/path
+- **Title:** Source Title
+- **Accessed:** 2025-02-07
+- **Type:** Documentation
+- **Relevance:** High
+- **Claims Supported:** Finding 1, Finding 3
+```
+
+### Using Preserved Sources
+
+**For Later Investigation Phases:**
+
+1. **Deep Dives:** Access `<report-name>.sources/expansion_<subtopic>.md` for full research context
+2. **Verification:** Cross-verify claims with preserved source metadata
+3. **Follow-up Research:** Use same sources or find updated versions
+4. **Reference Mining:** Extract additional insights from preserved research
+
+**Accessing Sources:**
+```bash
+# View preserved research for a subtopic
+cat docs/ai/investigate/<report-name>.sources/expansion_subtopic1.md
+
+# View comprehensive references
+cat docs/ai/investigate/<report-name>.references.md
+
+# Track a finding to its source
+grep "\[1\]" docs/ai/investigate/<report-name>.references.md
+```
+
+### Citation Benefits
+
+1. **Traceability** - Every finding links to its source
+2. **Verification** - Easy to verify claims against sources
+3. **Credibility** - Transparent about information origin
+4. **Reusability** - Preserved research for future phases
+5. **Context** - Full source metadata available in references file
+6. **Updateability** - Check if sources have been updated
 
 ## Troubleshooting
 
@@ -257,6 +395,33 @@ If opencode-docs returns no results:
    - Actionable information
    - Constraints and caveats
    - References for deep dives
+
+### Using References Effectively
+
+1. **Verify Claims**
+   - Use citation numbers to locate sources
+   - Check references file for full metadata
+   - Verify findings against original sources
+
+2. **Deep Dives**
+   - Access `<report-name>.sources/` for full research context
+   - Each expansion file has detailed source metadata
+   - Find additional insights not included in main report
+
+3. **Follow-up Investigations**
+   - Check if sources have been updated since access date
+   - Use preserved research as starting point
+   - Leverage identified gaps from failed research
+
+4. **Cross-Reference**
+   - Multiple citations indicate stronger consensus
+   - Contradictory findings prompt deeper investigation
+   - Version-specific notes help with compatibility
+
+5. **Update Strategy**
+   - Monitor sources for updates
+   - Re-run investigation on major source updates
+   - Use citation timestamps to prioritize updates
 
 ## opencode-docs Integration
 
