@@ -18,7 +18,8 @@ apt-get install -y \
     wget \
     curl \
     ca-certificates \
-    gnupg
+    gnupg \
+    portaudio19-dev
 
 python3 --version
 pip3 --version
@@ -26,4 +27,5 @@ pip3 --version
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 
-echo "=== ${CONTAINER_NAME} container initialized ==="
+echo "=== ${CONTAINER_NAME} base container initialized ==="
+echo "=== Run scripts/install-rocm.sh as root to add ROCm + PyTorch ==="

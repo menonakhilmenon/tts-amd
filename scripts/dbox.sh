@@ -11,6 +11,7 @@ check_container() {
             --name "${CONTAINER_NAME}" \
             --image ubuntu:22.04 \
             --additional-packages "git wget curl" \
+            --additional-flags "--device=/dev/kfd --device=/dev/dri" \
             --volume "${REPO_DIR}:${REPO_DIR}" \
             --init-hooks "bash ${REPO_DIR}/scripts/init-container.sh"
         echo "Container '${CONTAINER_NAME}' created."
