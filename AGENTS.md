@@ -30,3 +30,69 @@ This repo runs entirely inside an Ubuntu 22.04 distrobox container named `tts-am
 ### All Commands Run in Container
 
 Any build, run, or test commands should be executed inside the distrobox container. Use `./scripts/dbox.sh run <command>` or `./scripts/dbox.sh enter` first.
+
+## TTS Services (Ollama + MioTTS)
+
+The TTS stack has 3 services managed by `scripts/ollama.sh`:
+
+| Service | Port | Description |
+|---|---|---|
+| **Ollama** | 8000 | LLM inference backend (serves MioTTS GGUF model on AMD GPU via ROCm) |
+| **MioTTS API** | 8001 | Speech synthesis API (`run_server.py`) — runs inside the distrobox container |
+| **Gradio WebUI** | 7860 | Browser UI for TTS (`run_gradio.py`) — runs inside the distrobox container |
+
+### First-Time Setup
+
+```bash
+# 1. Create the distrobox container
+./scripts/dbox.sh create
+
+# 2. Install Ollama with ROCm support (downloads binary + ROCm runtime to ~/.ollama)
+./scripts/ollama.sh install
+
+# 3. (One-time) Fix PyTorch in the MioTTS venv to use ROCm instead of CUDA
+./scripts/ollama.sh fix-torch
+```
+
+### Daily Usage
+
+```bash
+./scripts/ollama.sh start    # Start all services (ollama + miotts + gradio)
+./scripts/ollama.sh stop     # Stop all services
+./scripts/ollama.sh restart  # Restart all services
+./scripts/ollama.sh status   # Check what's running
+```
+
+After `start`, open **http://localhost:7860** in a browser to use the WebUI.
+
+### Individual Service Control
+
+```bash
+./scripts/ollama.sh start-ollama   # Start only Ollama
+./scripts/ollama.sh start-miotts   # Start only MioTTS API
+./scripts/ollama.sh start-gradio   # Start only Gradio WebUI
+./scripts/ollama.sh stop-ollama    # Stop only Ollama
+./scripts/ollama.sh stop-miotts    # Stop only MioTTS API
+./scripts/ollama.sh stop-gradio    # Stop only Gradio WebUI
+```
+
+### Logs
+
+```bash
+./scripts/ollama.sh logs ollama   # Tail Ollama server log
+./scripts/ollama.sh logs miotts   # Tail MioTTS API log
+./scripts/ollama.sh logs gradio   # Tail Gradio WebUI log
+```
+
+### Models
+
+- Default model: `hf.co/Aratako/MioTTS-GGUF:MioTTS-1.2B-BF16.gguf` (auto-pulled on first `start`)
+- Pull a different model: `./scripts/ollama.sh pull hf.co/Aratako/MioTTS-GGUF:MioTTS-0.6B-BF16.gguf`
+- Ollama version is pinned in `scripts/ollama.sh` (currently `v0.24.0`)
+
+### GPU Notes
+
+- **GPU:** AMD Radeon RX 9070 XT (RDNA4 / gfx1201) — natively supported by ROCm 7.2, no `HSA_OVERRIDE_GFX_VERSION` needed
+- Ollama's ROCm libs are installed to `~/.ollama/lib/ollama/rocm/` and symlinked to `~/.local/lib/ollama/`
+- The script unsets `HSA_OVERRIDE_GFX_VERSION` and `HIP_VISIBLE_DEVICES` before starting Ollama, as these env vars (set by the system) interfere with GPU detection
+- MioTTS's Python venv uses ROCm PyTorch (`torch==2.12.0+rocm7.2`) — if `uv sync` replaces it with CUDA, run `./scripts/ollama.sh fix-torch`
