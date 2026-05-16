@@ -90,6 +90,32 @@ After `start`, open **http://localhost:7860** in a browser to use the WebUI.
 - Pull a different model: `./scripts/ollama.sh pull hf.co/Aratako/MioTTS-GGUF:MioTTS-0.6B-BF16.gguf`
 - Ollama version is pinned in `scripts/ollama.sh` (currently `v0.24.0`)
 
+## Orpheus TTS
+
+High-quality English TTS with emotion control, running alongside MioTTS on the same Ollama instance.
+
+See **[`orpheus/README.md`](orpheus/README.md)** for full setup instructions.
+
+### Quick start
+
+```bash
+# 1. Start Ollama & pull the model
+./scripts/ollama.sh start-ollama
+./scripts/ollama.sh pull "hf.co/isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M"
+
+# 2. Install SNAC (one-time)
+./scripts/dbox.sh run "/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python -m pip install snac"
+
+# 3. Generate speech
+./scripts/dbox.sh run "cd /var/mnt/hdd/tts-amd && MioTTS-Inference/.venv/bin/python orpheus/run_orpheus.py \
+    --text 'Hello world!' --voice tara --output output.wav"
+```
+
+### Voices & Emotion Tags
+
+- **Voices:** tara, leah, jess, leo, dan, mia, zac, zoe, julia
+- **Emotions:** `<laugh>`, `<chuckle>`, `<sigh>`, `<cough>`, `<sniffle>`, `<groan>`, `<yawn>`, `<gasp>` (insert in text)
+
 ### GPU Notes
 
 - **GPU:** AMD Radeon RX 9070 XT (RDNA4 / gfx1201) — natively supported by ROCm 7.2, no `HSA_OVERRIDE_GFX_VERSION` needed
