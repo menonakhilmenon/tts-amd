@@ -19,7 +19,7 @@ CUSTOM_TOKEN_OFFSET = 128266
 CODEBOOK_SIZE = 4096
 POS_OFFSETS = [CUSTOM_TOKEN_OFFSET + p * CODEBOOK_SIZE for p in range(7)]
 
-VOICES = ("tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe", "julia")
+VOICES = ("tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe", "julia", "ignis")
 SAMPLE_RATE = 24000
 
 
@@ -40,7 +40,7 @@ def load_snac_model() -> SNAC:
     return model
 
 
-def generate_tokens(text: str, voice: str, ollama_url: str) -> list[int]:
+def generate_tokens(text: str, voice: str, ollama_url: str, model: str = "hf.co/isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M") -> list[int]:
     print(f"Generating speech tokens for: \"{text[:80]}{'...' if len(text) > 80 else ''}\"")
     print(f"Voice: {voice}")
     t0 = time.time()
@@ -49,7 +49,7 @@ def generate_tokens(text: str, voice: str, ollama_url: str) -> list[int]:
 
     url = f"{ollama_url}/api/chat"
     payload = {
-        "model": "hf.co/isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M",
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": True,
     }
@@ -157,6 +157,7 @@ def main():
     parser.add_argument("--voice", default="tara", choices=VOICES, help="Voice name")
     parser.add_argument("--output", default="orpheus_output.wav", help="Output WAV path")
     parser.add_argument("--ollama-url", default="http://localhost:8000", help="Ollama API URL")
+    parser.add_argument("--model", default="hf.co/isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M", help="Ollama model name")
     args = parser.parse_args()
 
     t_total = time.time()
@@ -164,7 +165,7 @@ def main():
     check_gpu()
     snac_model = load_snac_model()
 
-    tokens = generate_tokens(args.text, args.voice, args.ollama_url)
+    tokens = generate_tokens(args.text, args.voice, args.ollama_url, args.model)
     if not tokens:
         print("ERROR: No speech tokens generated", file=sys.stderr)
         sys.exit(1)

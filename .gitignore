@@ -1,1 +1,13 @@
 .venv
+*.gguf
+*.safetensors
+*.mp3
+llama.cpp/
+orpheus/outputs/
+orpheus/outputs_v2/
+orpheus/ignis_lora_adapters/
+orpheus/ignis_lora_adapters_v2/
+orpheus/ignis_model_merged/
+orpheus/ignis_model_merged_v2/
+orpheus/train_venv/
+orpheus/training_data/
