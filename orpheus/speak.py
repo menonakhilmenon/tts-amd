@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Orpheus TTS streaming inference — real-time speech synthesis and playback."""
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+import wave
+
+import numpy as np
+import requests
+import torch
+from snac import SNAC
+
+TOKEN_BASE = 128256
+START_TOKENS = {TOKEN_BASE + 4, TOKEN_BASE + 5, TOKEN_BASE + 1}
+END_TOKENS = {TOKEN_BASE + 2, TOKEN_BASE + 6, TOKEN_BASE + 3, 128009}
+TOKEN_RE = re.compile(r"custom_token_(\d+)")
+CUSTOM_TOKEN_OFFSET = 128266
+CODEBOOK_SIZE = 4096
+POS_OFFSETS = [CUSTOM_TOKEN_OFFSET + p * CODEBOOK_SIZE for p in range(7)]
+
+VOICES = ("tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe", "julia", "ignis")
+SAMPLE_RATE = 24000
+
+
+def check_gpu():
+    if not torch.cuda.is_available():
+        print("ERROR: No GPU detected. This script requires a GPU (ROCm/CUDA).", file=sys.stderr)
+        sys.exit(1)
+    print(f"GPU: {torch.cuda.get_device_name(0)}")
+
+
+def load_snac_model() -> SNAC:
+    print("Loading SNAC model...", end=" ")
+    sys.stdout.flush()
+    t0 = time.time()
+    model = SNAC.from_pretrained("hubertsiuzdak/snac_24khz").to("cuda")
+    elapsed = time.time() - t0
+    print(f"\u2713 ({elapsed:.1f}s)")
+    return model
+
+
+def tokens_to_codebooks(tokens: list[int]) -> list[torch.Tensor]:
+    if len(tokens) % 7 != 0:
+        tokens = tokens[: len(tokens) - (len(tokens) % 7)]
+    if not tokens:
+        return []
+
+    num_frames = len(tokens) // 7
+    cb0, cb1, cb2 = [], [], []
+
+    for i in range(num_frames):
+        base = i * 7
+        cb0.append(tokens[base + 0] - POS_OFFSETS[0])
+        cb1.append(tokens[base + 1] - POS_OFFSETS[1])
+        cb2.append(tokens[base + 2] - POS_OFFSETS[2])
+        cb2.append(tokens[base + 3] - POS_OFFSETS[3])
+        cb1.append(tokens[base + 4] - POS_OFFSETS[4])
+        cb2.append(tokens[base + 5] - POS_OFFSETS[5])
+        cb2.append(tokens[base + 6] - POS_OFFSETS[6])
+
+    return [
+        torch.tensor([cb0], dtype=torch.long, device="cuda"),
+        torch.tensor([cb1], dtype=torch.long, device="cuda"),
+        torch.tensor([cb2], dtype=torch.long, device="cuda"),
+    ]
+
+
+def decode_chunk(snac_model: SNAC, tokens: list[int]) -> np.ndarray:
+    if len(tokens) < 7:
+        return np.array([], dtype=np.float32)
+    codes = tokens_to_codebooks(tokens)
+    if not codes:
+        return np.array([], dtype=np.float32)
+    with torch.no_grad():
+        audio = snac_model.decode(codes)
+    return audio.squeeze().cpu().numpy().astype(np.float32)
+
+
+def audio_to_pcm16(audio: np.ndarray) -> bytes:
+    return (audio * 32767).clip(-32768, 32767).astype("<i2").tobytes()
+
+
+class PaplayStream:
+    def __init__(self):
+        if not shutil.which("paplay"):
+            print("ERROR: paplay not found. Install pulseaudio-utils.", file=sys.stderr)
+            sys.exit(1)
+        self.proc = subprocess.Popen(
+            ["paplay", "--raw", f"--rate={SAMPLE_RATE}", "--channels=1", "--format=s16le"],
+            stdin=subprocess.PIPE,
+        )
+
+    def write(self, audio: np.ndarray):
+        pcm = audio_to_pcm16(audio)
+        try:
+            self.proc.stdin.write(pcm)
+            self.proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+
+    def close(self):
+        if self.proc.stdin:
+            try:
+                self.proc.stdin.close()
+            except BrokenPipeError:
+                pass
+        self.proc.wait(timeout=5)
+
+
+def _play_chunk(stream, audio: np.ndarray, t_first_audio, total_audio_samples):
+    if len(audio) == 0:
+        return t_first_audio, total_audio_samples
+    if t_first_audio is None:
+        t_first_audio = time.time()
+        print("Playing...", end=" ", flush=True)
+    if stream is not None:
+        stream.write(audio)
+    total_audio_samples += len(audio)
+    return t_first_audio, total_audio_samples
+
+
+def stream_speak(
+    snac_model: SNAC,
+    text: str,
+    voice: str,
+    ollama_url: str,
+    model: str,
+    stream,
+    frames_per_chunk: int,
+    output_path: str | None = None,
+) -> list[int]:
+    prompt = f"{voice}: {text}"
+    url = f"{ollama_url}/api/chat"
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+    }
+
+    chunk_size = frames_per_chunk * 7
+    all_tokens: list[int] = []
+    pending: list[int] = []
+    past_start = False
+
+    t_gen_start = time.time()
+    t_first_audio = None
+    total_audio_samples = 0
+
+    print("Generating...", end=" ", flush=True)
+
+    try:
+        with requests.post(url, json=payload, stream=True, timeout=300) as resp:
+            resp.raise_for_status()
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line:
+                    continue
+                try:
+                    chunk = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                content = ""
+                if "message" in chunk and "content" in chunk["message"]:
+                    content = chunk["message"]["content"]
+                elif chunk.get("done"):
+                    break
+
+                for match in TOKEN_RE.finditer(content):
+                    token_id = int(match.group(1)) + TOKEN_BASE
+                    if token_id in START_TOKENS:
+                        past_start = True
+                        continue
+                    if not past_start:
+                        continue
+                    if token_id in END_TOKENS:
+                        break
+                    pending.append(token_id)
+                    all_tokens.append(token_id)
+
+                    if len(pending) >= chunk_size:
+                        audio = decode_chunk(snac_model, pending)
+                        t_first_audio, total_audio_samples = _play_chunk(
+                            stream, audio, t_first_audio, total_audio_samples
+                        )
+                        pending = []
+                else:
+                    continue
+                break
+
+        if pending and len(pending) >= 7:
+            audio = decode_chunk(snac_model, pending)
+            t_first_audio, total_audio_samples = _play_chunk(
+                stream, audio, t_first_audio, total_audio_samples
+            )
+
+    except requests.ConnectionError:
+        print(f"\nERROR: Cannot connect to Ollama at {ollama_url}", file=sys.stderr)
+        print("Is Ollama running? Try: ./scripts/ollama.sh start-ollama", file=sys.stderr)
+        return all_tokens
+
+    audio_duration = total_audio_samples / SAMPLE_RATE if total_audio_samples > 0 else 0
+    total_time = time.time() - t_gen_start
+    first_latency = (t_first_audio - t_gen_start) if t_first_audio else 0
+
+    if total_audio_samples > 0:
+        print(
+            f"\u2713 ({audio_duration:.1f}s audio, "
+            f"{first_latency:.1f}s first-chunk latency, "
+            f"{total_time:.1f}s total)"
+        )
+    else:
+        print("no audio generated")
+
+    if output_path and all_tokens:
+        save_wav(all_tokens, snac_model, output_path)
+
+    return all_tokens
+
+
+def save_wav(tokens: list[int], snac_model: SNAC, path: str):
+    codes = tokens_to_codebooks(tokens)
+    if not codes:
+        return
+    with torch.no_grad():
+        audio = snac_model.decode(codes)
+    audio_np = audio.squeeze().cpu().numpy()
+    audio_int16 = (audio_np * 32767).clip(-32768, 32767).astype("<i2")
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(audio_int16.tobytes())
+    duration = len(audio_int16) / SAMPLE_RATE
+    print(f"Saved: {path} ({duration:.2f}s, {SAMPLE_RATE}Hz, 16-bit mono)")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Orpheus TTS — Streaming real-time speech synthesis",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            '  speak.py --text "Hello world!"\n'
+            '  speak.py --text "Hello!" --voice leah --output out.wav\n'
+            "  echo 'Hello from a pipe' | speak.py\n"
+            "  speak.py -i --voice ignis\n"
+        ),
+    )
+    parser.add_argument("--text", help="Text to synthesize (one-shot mode)")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Interactive REPL mode")
+    parser.add_argument("--voice", default="ignis", choices=VOICES, help="Voice name (default: ignis)")
+    parser.add_argument("--output", help="Optional WAV output path")
+    parser.add_argument(
+        "--ollama-url", default="http://localhost:8000", help="Ollama API URL (default: http://localhost:8000)"
+    )
+    parser.add_argument(
+        "--model",
+        default="ignis-orpheus",
+        help="Ollama model name (default: ignis-orpheus)",
+    )
+    parser.add_argument("--list-voices", action="store_true", help="List available voices and exit")
+    parser.add_argument(
+        "--frames-per-chunk",
+        type=int,
+        default=50,
+        help="SNAC frames per decode chunk (default: 50, ~920ms)",
+    )
+    parser.add_argument("--no-play", action="store_true", help="Don't play audio (useful with --output)")
+    args = parser.parse_args()
+
+    if args.list_voices:
+        print("Available voices:", ", ".join(VOICES))
+        sys.exit(0)
+
+    if not args.text and not args.interactive:
+        if sys.stdin.isatty():
+            parser.error("specify --text, --interactive, or pipe text via stdin")
+
+    check_gpu()
+    snac_model = load_snac_model()
+
+    stream = None
+    if not args.no_play:
+        stream = PaplayStream()
+
+    try:
+        if args.interactive:
+            print(f"Orpheus TTS Streaming \u2014 Interactive Mode")
+            print(f"Voice: {args.voice} | Type text and press Enter. Ctrl+C or 'quit' to exit.\n")
+            while True:
+                try:
+                    text = input("> ").strip()
+                except EOFError:
+                    break
+                if not text:
+                    continue
+                if text.lower() in ("quit", "exit", "q"):
+                    break
+                stream_speak(
+                    snac_model,
+                    text,
+                    args.voice,
+                    args.ollama_url,
+                    args.model,
+                    stream,
+                    args.frames_per_chunk,
+                    args.output,
+                )
+                print()
+            print("Goodbye!")
+
+        elif args.text:
+            stream_speak(
+                snac_model,
+                args.text,
+                args.voice,
+                args.ollama_url,
+                args.model,
+                stream,
+                args.frames_per_chunk,
+                args.output,
+            )
+
+        else:
+            text = sys.stdin.read().strip()
+            if text:
+                stream_speak(
+                    snac_model,
+                    text,
+                    args.voice,
+                    args.ollama_url,
+                    args.model,
+                    stream,
+                    args.frames_per_chunk,
+                    args.output,
+                )
+
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+    finally:
+        if stream is not None:
+            stream.close()
+
+
+if __name__ == "__main__":
+    main()
