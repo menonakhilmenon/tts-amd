@@ -45,8 +45,7 @@ def generate_tokens(text: str, voice: str, ollama_url: str, model: str = "ignis-
     print(f"Voice: {voice}")
     t0 = time.time()
 
-    voice_prefix = f"__{voice}__" if voice == "ignis" else voice
-    prompt = f"{voice_prefix}: {text}"
+    prompt = text if voice == "ignis" else f"{voice}: {text}"
 
     url = f"{ollama_url}/api/chat"
     payload = {

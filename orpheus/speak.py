@@ -134,8 +134,7 @@ def stream_speak(
     frames_per_chunk: int,
     output_path: str | None = None,
 ) -> list[int]:
-    voice_prefix = f"__{voice}__" if voice == "ignis" else voice
-    prompt = f"{voice_prefix}: {text}"
+    prompt = text if voice == "ignis" else f"{voice}: {text}"
     url = f"{ollama_url}/api/chat"
     payload = {
         "model": model,
