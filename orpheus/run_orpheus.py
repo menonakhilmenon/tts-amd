@@ -40,12 +40,13 @@ def load_snac_model() -> SNAC:
     return model
 
 
-def generate_tokens(text: str, voice: str, ollama_url: str, model: str = "hf.co/isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M") -> list[int]:
+def generate_tokens(text: str, voice: str, ollama_url: str, model: str = "ignis-orpheus") -> list[int]:
     print(f"Generating speech tokens for: \"{text[:80]}{'...' if len(text) > 80 else ''}\"")
     print(f"Voice: {voice}")
     t0 = time.time()
 
-    prompt = f"{voice}: {text}"
+    voice_prefix = f"__{voice}__" if voice == "ignis" else voice
+    prompt = f"{voice_prefix}: {text}"
 
     url = f"{ollama_url}/api/chat"
     payload = {
@@ -157,7 +158,7 @@ def main():
     parser.add_argument("--voice", default="tara", choices=VOICES, help="Voice name")
     parser.add_argument("--output", default="orpheus_output.wav", help="Output WAV path")
     parser.add_argument("--ollama-url", default="http://localhost:8000", help="Ollama API URL")
-    parser.add_argument("--model", default="hf.co/isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M", help="Ollama model name")
+    parser.add_argument("--model", default="ignis-orpheus", help="Ollama model name")
     args = parser.parse_args()
 
     t_total = time.time()

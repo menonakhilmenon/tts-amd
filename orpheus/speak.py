@@ -134,7 +134,8 @@ def stream_speak(
     frames_per_chunk: int,
     output_path: str | None = None,
 ) -> list[int]:
-    prompt = f"{voice}: {text}"
+    voice_prefix = f"__{voice}__" if voice == "ignis" else voice
+    prompt = f"{voice_prefix}: {text}"
     url = f"{ollama_url}/api/chat"
     payload = {
         "model": model,
@@ -267,8 +268,8 @@ def main():
     parser.add_argument(
         "--frames-per-chunk",
         type=int,
-        default=50,
-        help="SNAC frames per decode chunk (default: 50, ~920ms)",
+        default=10,
+        help="SNAC frames per decode chunk (default: 10, ~184ms)",
     )
     parser.add_argument("--no-play", action="store_true", help="Don't play audio (useful with --output)")
     args = parser.parse_args()

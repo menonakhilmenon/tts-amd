@@ -112,6 +112,7 @@ start_ollama() {
     echo "Starting Ollama server on port ${OLLAMA_HOST_PORT}..."
     env -u HSA_OVERRIDE_GFX_VERSION -u HIP_VISIBLE_DEVICES \
         OLLAMA_HOST="0.0.0.0:${OLLAMA_HOST_PORT}" \
+        OLLAMA_KEEP_ALIVE=24h \
         nohup "$OLLAMA_BIN" serve &>"$OLLAMA_LOG" &
 
     local retries=15
@@ -138,6 +139,18 @@ stop_ollama() {
     else
         echo "Ollama is not running"
     fi
+}
+
+unload_models() {
+    if ! check_ollama_running; then
+        echo "Ollama is not running (models already unloaded)"
+        return 0
+    fi
+    echo "Unloading all models from VRAM..."
+    env -u HSA_OVERRIDE_GFX_VERSION -u HIP_VISIBLE_DEVICES \
+        OLLAMA_HOST="localhost:${OLLAMA_HOST_PORT}" \
+        "$OLLAMA_BIN" rm "$("$OLLAMA_BIN" list | tail -n +2 | awk '{print $1}')" 2>/dev/null || true
+    echo "Models unloaded"
 }
 
 start_miotts() {
@@ -302,6 +315,9 @@ usage() {
     echo "  stop-miotts      Stop only MioTTS API"
     echo "  stop-gradio      Stop only Gradio WebUI"
     echo ""
+    echo "Model management:"
+    echo "  unload           Unload all models from VRAM (free GPU memory)"
+    echo ""
     echo "Logs:"
     echo "  logs ollama      Tail Ollama log"
     echo "  logs miotts      Tail MioTTS log"
@@ -349,6 +365,9 @@ case "${1:-}" in
         ;;
     stop-gradio)
         stop_gradio
+        ;;
+    unload)
+        unload_models
         ;;
     logs)
         case "${2:-}" in

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="/var/mnt/hdd/tts-amd"
+
+if [ $# -eq 0 ]; then
+    echo "Usage: $(basename "$0") <text>"
+    echo "       echo <text> | $(basename "$0")"
+    exit 1
+fi
+
+if ! curl -sf "http://localhost:8000/api/tags" >/dev/null 2>&1; then
+    echo "Ollama not running, starting it..."
+    "${REPO_DIR}/scripts/ollama.sh" start-ollama
+fi
+
+exec "${REPO_DIR}/scripts/dbox.sh" run \
+    "${REPO_DIR}/MioTTS-Inference/.venv/bin/python ${REPO_DIR}/orpheus/speak.py --text \"$*\""

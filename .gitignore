@@ -4,10 +4,11 @@
 *.mp3
 llama.cpp/
 orpheus/outputs/
-orpheus/outputs_v2/
+orpheus/outputs_v[2-9]/
 orpheus/ignis_lora_adapters/
-orpheus/ignis_lora_adapters_v2/
+orpheus/ignis_lora_adapters_v[2-9]/
 orpheus/ignis_model_merged/
-orpheus/ignis_model_merged_v2/
+orpheus/ignis_model_merged_v[2-9]/
 orpheus/train_venv/
 orpheus/training_data/
+orpheus/training_data_v[2-9]/
