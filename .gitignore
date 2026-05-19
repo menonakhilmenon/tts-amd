@@ -1,14 +1,48 @@
-.venv
+# Model weights
 *.gguf
 *.safetensors
+*.bin
+*.pt
+*.pth
+
+# Audio files
+*.wav
 *.mp3
+*.flac
+*.ogg
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+
+# Dirs
+.venv/
+.cache/
 llama.cpp/
-orpheus/outputs/
-orpheus/outputs_v[2-9]/
-orpheus/ignis_lora_adapters/
-orpheus/ignis_lora_adapters_v[2-9]/
-orpheus/ignis_model_merged/
-orpheus/ignis_model_merged_v[2-9]/
+
+# Orpheus generated dirs
+orpheus/outputs*/
+orpheus/ignis_lora_adapters*/
+orpheus/ignis_model_merged*/
 orpheus/train_venv/
-orpheus/training_data/
-orpheus/training_data_v[2-9]/
+orpheus/training_data*/
+orpheus/ignis_voice_lines/synthetic_clean/
+orpheus/ignis_voice_lines/synthetic_emotion/
+
+# SNAC daemon socket
+.snac.sock
+
+# MioTTS venv
+MioTTS-Inference/.venv/
