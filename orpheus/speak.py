@@ -2,9 +2,14 @@
 """Orpheus TTS streaming inference — real-time speech synthesis and playback."""
 
 import argparse
+import base64
 import json
+import os
 import re
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -25,6 +30,7 @@ POS_OFFSETS = [CUSTOM_TOKEN_OFFSET + p * CODEBOOK_SIZE for p in range(7)]
 
 VOICES = ("tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe", "julia", "ignis")
 SAMPLE_RATE = 24000
+SOCKET_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".snac.sock")
 
 
 def check_gpu():
@@ -239,7 +245,361 @@ def save_wav(tokens: list[int], snac_model: SNAC, path: str):
     print(f"Saved: {path} ({duration:.2f}s, {SAMPLE_RATE}Hz, 16-bit mono)")
 
 
+# ── Socket protocol helpers ──────────────────────────────────────────
+
+
+def _sock_send(sock, data: bytes):
+    sock.sendall(struct.pack("<I", len(data)) + data)
+
+
+def _sock_recv(sock) -> bytes | None:
+    raw_len = _sock_recv_exact(sock, 4)
+    if raw_len is None:
+        return None
+    msg_len = struct.unpack("<I", raw_len)[0]
+    if msg_len == 0:
+        return b""
+    return _sock_recv_exact(sock, msg_len)
+
+
+def _sock_recv_exact(sock, n: int) -> bytes | None:
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def _sock_send_json(sock, obj: dict):
+    _sock_send(sock, json.dumps(obj).encode())
+
+
+def _sock_recv_json(sock) -> dict | None:
+    data = _sock_recv(sock)
+    if data is None:
+        return None
+    return json.loads(data)
+
+
+# ── SNAC Daemon (server) ────────────────────────────────────────────
+
+
+class SnacDaemon:
+    def __init__(self, socket_path, ollama_url, model, frames_per_chunk):
+        self.socket_path = socket_path
+        self.ollama_url = ollama_url
+        self.model = model
+        self.frames_per_chunk = frames_per_chunk
+        self.snac_model = None
+        self.running = False
+        self.server_sock = None
+
+    def start(self):
+        if os.path.exists(self.socket_path):
+            try:
+                test = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                test.connect(self.socket_path)
+                _sock_send_json(test, {"cmd": "ping"})
+                resp = _sock_recv_json(test)
+                test.close()
+                if resp and resp.get("status") == "ok":
+                    print(f"ERROR: Daemon already running on {self.socket_path}", file=sys.stderr)
+                    sys.exit(1)
+            except (ConnectionError, OSError):
+                pass
+            os.unlink(self.socket_path)
+
+        check_gpu()
+        self.snac_model = load_snac_model()
+
+        self.server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if os.path.exists(self.socket_path):
+            os.unlink(self.socket_path)
+        self.server_sock.bind(self.socket_path)
+        os.chmod(self.socket_path, 0o777)
+        self.server_sock.listen(4)
+        self.server_sock.settimeout(1.0)
+        self.running = True
+
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        orig_sigint = signal.getsignal(signal.SIGINT)
+
+        def _shutdown(signum, frame):
+            print(f"\nShutting down (signal {signum})...", file=sys.stderr)
+            self.running = False
+
+        signal.signal(signal.SIGTERM, _shutdown)
+        signal.signal(signal.SIGINT, _shutdown)
+
+        print(f"Orpheus SNAC daemon listening on {self.socket_path}", file=sys.stderr)
+        print("Press Ctrl+C to stop.", file=sys.stderr)
+
+        try:
+            while self.running:
+                try:
+                    conn, _ = self.server_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                self._handle_client(conn)
+        except Exception as e:
+            if self.running:
+                print(f"Server error: {e}", file=sys.stderr)
+        finally:
+            self._cleanup()
+            signal.signal(signal.SIGTERM, orig_sigterm)
+            signal.signal(signal.SIGINT, orig_sigint)
+
+    def _cleanup(self):
+        try:
+            if self.server_sock:
+                self.server_sock.close()
+        except OSError:
+            pass
+        if os.path.exists(self.socket_path):
+            try:
+                os.unlink(self.socket_path)
+            except OSError:
+                pass
+        print("Daemon stopped.", file=sys.stderr)
+
+    def _handle_client(self, conn):
+        try:
+            while self.running:
+                msg = _sock_recv_json(conn)
+                if msg is None:
+                    break
+                cmd = msg.get("cmd")
+                if cmd == "ping":
+                    _sock_send_json(conn, {"type": "pong", "status": "ok"})
+                elif cmd == "decode":
+                    self._handle_decode(conn, msg)
+                elif cmd == "speak":
+                    self._handle_speak(conn, msg)
+                    break
+                else:
+                    _sock_send_json(conn, {"type": "error", "msg": f"Unknown command: {cmd}"})
+        except (ConnectionError, BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _handle_decode(self, conn, msg):
+        tokens = msg.get("tokens", [])
+        audio = decode_chunk(self.snac_model, tokens)
+        pcm = audio_to_pcm16(audio)
+        _sock_send_json(conn, {
+            "type": "done",
+            "audio": base64.b64encode(pcm).decode(),
+            "sample_rate": SAMPLE_RATE,
+        })
+
+    def _handle_speak(self, conn, msg):
+        text = msg.get("text", "")
+        voice = msg.get("voice", "ignis")
+        model = msg.get("model", self.model)
+        ollama_url = msg.get("ollama_url", self.ollama_url)
+        frames_per_chunk = msg.get("frames_per_chunk", self.frames_per_chunk)
+        output_path = msg.get("output")
+
+        prompt = text if voice == "ignis" else f"{voice}: {text}"
+        url = f"{ollama_url}/api/chat"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+        }
+
+        chunk_size = frames_per_chunk * 7
+        all_tokens: list[int] = []
+        pending: list[int] = []
+        past_start = False
+
+        t_gen_start = time.time()
+        t_first_audio = None
+        total_audio_samples = 0
+
+        try:
+            _sock_send_json(conn, {"type": "status", "msg": "Generating..."})
+
+            with requests.post(url, json=payload, stream=True, timeout=300) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines(decode_unicode=True):
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    content = ""
+                    if "message" in chunk and "content" in chunk["message"]:
+                        content = chunk["message"]["content"]
+                    elif chunk.get("done"):
+                        break
+
+                    for match in TOKEN_RE.finditer(content):
+                        token_id = int(match.group(1)) + TOKEN_BASE
+                        if token_id in START_TOKENS:
+                            past_start = True
+                            continue
+                        if not past_start:
+                            continue
+                        if token_id in END_TOKENS:
+                            break
+                        pending.append(token_id)
+                        all_tokens.append(token_id)
+
+                        if len(pending) >= chunk_size:
+                            audio = decode_chunk(self.snac_model, pending)
+                            if len(audio) > 0:
+                                pcm = audio_to_pcm16(audio)
+                                _sock_send_json(conn, {
+                                    "type": "audio",
+                                    "data": base64.b64encode(pcm).decode(),
+                                })
+                                if t_first_audio is None:
+                                    t_first_audio = time.time()
+                                total_audio_samples += len(audio)
+                            pending = []
+                    else:
+                        continue
+                    break
+
+            if pending and len(pending) >= 7:
+                audio = decode_chunk(self.snac_model, pending)
+                if len(audio) > 0:
+                    pcm = audio_to_pcm16(audio)
+                    _sock_send_json(conn, {
+                        "type": "audio",
+                        "data": base64.b64encode(pcm).decode(),
+                    })
+                    total_audio_samples += len(audio)
+
+            if output_path and all_tokens:
+                save_wav(all_tokens, self.snac_model, output_path)
+
+            audio_duration = total_audio_samples / SAMPLE_RATE if total_audio_samples > 0 else 0
+            total_time = time.time() - t_gen_start
+            first_latency = (t_first_audio - t_gen_start) if t_first_audio else 0
+
+            _sock_send_json(conn, {
+                "type": "done",
+                "audio_duration": audio_duration,
+                "first_latency": first_latency,
+                "total_time": total_time,
+                "output": output_path,
+            })
+
+        except requests.ConnectionError:
+            _sock_send_json(conn, {
+                "type": "error",
+                "msg": f"Cannot connect to Ollama at {ollama_url}",
+            })
+        except Exception as e:
+            try:
+                _sock_send_json(conn, {"type": "error", "msg": str(e)})
+            except (ConnectionError, BrokenPipeError, OSError):
+                pass
+
+
+# ── Client (daemon-aware) ───────────────────────────────────────────
+
+
+def _try_daemon_speak(socket_path, text, voice, ollama_url, model, frames_per_chunk, output_path, no_play):
+    if not os.path.exists(socket_path):
+        return False
+
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(socket_path)
+        sock.settimeout(300)
+    except ConnectionError:
+        return False
+
+    stream = None
+    try:
+        _sock_send_json(sock, {
+            "cmd": "speak",
+            "text": text,
+            "voice": voice,
+            "ollama_url": ollama_url,
+            "model": model,
+            "frames_per_chunk": frames_per_chunk,
+            "output": output_path,
+        })
+
+        if not no_play:
+            stream = PaplayStream()
+
+        while True:
+            msg = _sock_recv_json(sock)
+            if msg is None:
+                break
+
+            msg_type = msg.get("type")
+            if msg_type == "status":
+                print(msg.get("msg", ""), end=" ", flush=True)
+            elif msg_type == "audio":
+                if stream is not None:
+                    pcm = base64.b64decode(msg["data"])
+                    audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32767.0
+                    stream.write(audio)
+                if not no_play and stream is not None:
+                    pass
+            elif msg_type == "done":
+                dur = msg.get("audio_duration", 0)
+                flat = msg.get("first_latency", 0)
+                tot = msg.get("total_time", 0)
+                out = msg.get("output")
+                if dur > 0:
+                    print(f"\u2713 ({dur:.1f}s audio, {flat:.1f}s first-chunk latency, {tot:.1f}s total)")
+                else:
+                    print("no audio generated")
+                return True
+            elif msg_type == "error":
+                print(f"\nERROR: {msg.get('msg', 'Unknown error')}", file=sys.stderr)
+                return True
+    except Exception as e:
+        print(f"\nDaemon error: {e}", file=sys.stderr)
+        return False
+    finally:
+        if stream is not None:
+            stream.close()
+        sock.close()
+
+    return False
+
+
+# ── Entry points ────────────────────────────────────────────────────
+
+
+def _serve_main(argv):
+    parser = argparse.ArgumentParser(
+        prog="speak.py serve",
+        description="Start the Orpheus SNAC daemon (persistent SNAC model in GPU memory)",
+    )
+    parser.add_argument("--socket", default=SOCKET_DEFAULT, help=f"Unix socket path (default: {SOCKET_DEFAULT})")
+    parser.add_argument("--ollama-url", default="http://localhost:8000", help="Ollama API URL")
+    parser.add_argument("--model", default="ignis-orpheus", help="Ollama model name")
+    parser.add_argument("--frames-per-chunk", type=int, default=10, help="SNAC frames per decode chunk (default: 10)")
+    args = parser.parse_args(argv)
+
+    daemon = SnacDaemon(args.socket, args.ollama_url, args.model, args.frames_per_chunk)
+    daemon.start()
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        _serve_main(sys.argv[2:])
+        return
+
     parser = argparse.ArgumentParser(
         description="Orpheus TTS — Streaming real-time speech synthesis",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -249,6 +609,7 @@ def main():
             '  speak.py --text "Hello!" --voice leah --output out.wav\n'
             "  echo 'Hello from a pipe' | speak.py\n"
             "  speak.py -i --voice ignis\n"
+            "  speak.py serve                     # start SNAC daemon\n"
         ),
     )
     parser.add_argument("--text", help="Text to synthesize (one-shot mode)")
@@ -271,6 +632,8 @@ def main():
         help="SNAC frames per decode chunk (default: 10, ~184ms)",
     )
     parser.add_argument("--no-play", action="store_true", help="Don't play audio (useful with --output)")
+    parser.add_argument("--socket", default=SOCKET_DEFAULT, help=f"Daemon socket path (default: {SOCKET_DEFAULT})")
+    parser.add_argument("--no-daemon", action="store_true", help="Skip daemon, always load SNAC locally")
     args = parser.parse_args()
 
     if args.list_voices:
@@ -281,15 +644,13 @@ def main():
         if sys.stdin.isatty():
             parser.error("specify --text, --interactive, or pipe text via stdin")
 
-    check_gpu()
-    snac_model = load_snac_model()
-
-    stream = None
-    if not args.no_play:
-        stream = PaplayStream()
-
-    try:
-        if args.interactive:
+    if args.interactive:
+        check_gpu()
+        snac_model = load_snac_model()
+        stream = None
+        if not args.no_play:
+            stream = PaplayStream()
+        try:
             print(f"Orpheus TTS Streaming \u2014 Interactive Mode")
             print(f"Voice: {args.voice} | Type text and press Enter. Ctrl+C or 'quit' to exit.\n")
             while True:
@@ -313,33 +674,48 @@ def main():
                 )
                 print()
             print("Goodbye!")
+        except KeyboardInterrupt:
+            print("\nInterrupted.")
+        finally:
+            if stream is not None:
+                stream.close()
+        return
 
-        elif args.text:
-            stream_speak(
-                snac_model,
-                args.text,
-                args.voice,
-                args.ollama_url,
-                args.model,
-                stream,
-                args.frames_per_chunk,
-                args.output,
-            )
+    text = args.text or sys.stdin.read().strip()
+    if not text:
+        return
 
-        else:
-            text = sys.stdin.read().strip()
-            if text:
-                stream_speak(
-                    snac_model,
-                    text,
-                    args.voice,
-                    args.ollama_url,
-                    args.model,
-                    stream,
-                    args.frames_per_chunk,
-                    args.output,
-                )
+    if not args.no_daemon and _try_daemon_speak(
+        args.socket,
+        text,
+        args.voice,
+        args.ollama_url,
+        args.model,
+        args.frames_per_chunk,
+        args.output,
+        args.no_play,
+    ):
+        return
 
+    print("(loading SNAC locally — start daemon with 'speak.py serve' for faster startup)", file=sys.stderr)
+    check_gpu()
+    snac_model = load_snac_model()
+
+    stream = None
+    if not args.no_play:
+        stream = PaplayStream()
+
+    try:
+        stream_speak(
+            snac_model,
+            text,
+            args.voice,
+            args.ollama_url,
+            args.model,
+            stream,
+            args.frames_per_chunk,
+            args.output,
+        )
     except KeyboardInterrupt:
         print("\nInterrupted.")
     finally:
