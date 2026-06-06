@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="/var/mnt/hdd/tts-amd"
+SOCKET="${REPO_DIR}/orpheus/.snac.sock"
+PYTHON="${REPO_DIR}/MioTTS-Inference/.venv/bin/python"
+SPEAK_PY="${REPO_DIR}/orpheus/speak.py"
+
+if [ $# -eq 0 ]; then
+    echo "Usage: $(basename "$0") <text>"
+    echo "       echo <text> | $(basename "$0")"
+    exit 1
+fi
+
+if ! curl -sf "http://localhost:8000/api/tags" >/dev/null 2>&1; then
+    echo "Ollama not running, starting it..."
+    "${REPO_DIR}/scripts/ollama.sh" start-ollama
+fi
+
+ensure_daemon() {
+    if [ -S "$SOCKET" ]; then
+        return 0
+    fi
+
+    echo "Starting SNAC daemon..."
+    nohup "${REPO_DIR}/scripts/dbox.sh" run "${PYTHON} ${SPEAK_PY} serve" \
+        > "${REPO_DIR}/orpheus/.snac-daemon.log" 2>&1 &
+    for i in $(seq 1 60); do
+        if [ -S "$SOCKET" ]; then
+            sleep 0.5
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo "Daemon failed to start (check orpheus/.snac-daemon.log)" >&2
+    return 1
+}
+
+ensure_daemon
+
+exec "${REPO_DIR}/scripts/dbox.sh" run \
+    "$PYTHON $SPEAK_PY --text \"$*\""

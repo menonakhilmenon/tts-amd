@@ -512,15 +512,57 @@ class SnacDaemon:
 # ── Client (daemon-aware) ───────────────────────────────────────────
 
 
-def _try_daemon_speak(socket_path, text, voice, ollama_url, model, frames_per_chunk, output_path, no_play):
+def _daemon_alive(socket_path):
     if not os.path.exists(socket_path):
         return False
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(socket_path)
+        sock.settimeout(2)
+        _sock_send_json(sock, {"cmd": "ping"})
+        resp = _sock_recv_json(sock)
+        sock.close()
+        return resp is not None and resp.get("status") == "ok"
+    except (ConnectionError, OSError):
+        return False
 
+
+def _autostart_daemon(socket_path, ollama_url, model, frames_per_chunk, timeout=60):
+    if _daemon_alive(socket_path):
+        return True
+
+    cmd = [
+        sys.executable, os.path.abspath(__file__), "serve",
+        "--socket", socket_path,
+        "--ollama-url", ollama_url,
+        "--model", model,
+        "--frames-per-chunk", str(frames_per_chunk),
+    ]
+    subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    print("Starting SNAC daemon...", end=" ", flush=True)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        time.sleep(0.5)
+        if _daemon_alive(socket_path):
+            print("ready.")
+            return True
+
+    print("timed out.", file=sys.stderr)
+    return False
+
+
+def _try_daemon_speak(socket_path, text, voice, ollama_url, model, frames_per_chunk, output_path, no_play):
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(socket_path)
         sock.settimeout(300)
-    except ConnectionError:
+    except (ConnectionError, OSError):
         return False
 
     stream = None
@@ -610,6 +652,7 @@ def main():
             "  echo 'Hello from a pipe' | speak.py\n"
             "  speak.py -i --voice ignis\n"
             "  speak.py serve                     # start SNAC daemon\n"
+            "  speak.py --local --text 'Hello!'   # skip daemon, load SNAC locally\n"
         ),
     )
     parser.add_argument("--text", help="Text to synthesize (one-shot mode)")
@@ -633,7 +676,7 @@ def main():
     )
     parser.add_argument("--no-play", action="store_true", help="Don't play audio (useful with --output)")
     parser.add_argument("--socket", default=SOCKET_DEFAULT, help=f"Daemon socket path (default: {SOCKET_DEFAULT})")
-    parser.add_argument("--no-daemon", action="store_true", help="Skip daemon, always load SNAC locally")
+    parser.add_argument("--local", action="store_true", help="Skip daemon, always load SNAC locally")
     args = parser.parse_args()
 
     if args.list_voices:
@@ -685,19 +728,23 @@ def main():
     if not text:
         return
 
-    if not args.no_daemon and _try_daemon_speak(
-        args.socket,
-        text,
-        args.voice,
-        args.ollama_url,
-        args.model,
-        args.frames_per_chunk,
-        args.output,
-        args.no_play,
-    ):
-        return
+    if not args.local:
+        _autostart_daemon(
+            args.socket, args.ollama_url, args.model, args.frames_per_chunk,
+        )
+        if _try_daemon_speak(
+            args.socket,
+            text,
+            args.voice,
+            args.ollama_url,
+            args.model,
+            args.frames_per_chunk,
+            args.output,
+            args.no_play,
+        ):
+            return
 
-    print("(loading SNAC locally — start daemon with 'speak.py serve' for faster startup)", file=sys.stderr)
+    print("(loading SNAC locally)", file=sys.stderr)
     check_gpu()
     snac_model = load_snac_model()
 

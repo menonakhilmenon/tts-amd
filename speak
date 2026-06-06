@@ -2,40 +2,44 @@
 set -euo pipefail
 
 REPO_DIR="/var/mnt/hdd/tts-amd"
-SOCKET="${REPO_DIR}/orpheus/.snac.sock"
-PYTHON="${REPO_DIR}/MioTTS-Inference/.venv/bin/python"
-SPEAK_PY="${REPO_DIR}/orpheus/speak.py"
+IGNIS=0
 
-if [ $# -eq 0 ]; then
-    echo "Usage: $(basename "$0") <text>"
-    echo "       echo <text> | $(basename "$0")"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -i|--ignis)
+            IGNIS=1
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: speak [-i|--ignis] <text>"
+            echo "       echo <text> | speak [-i|--ignis]"
+            echo ""
+            echo "Options:"
+            echo "  -i, --ignis    Pre-process text with Ignis mannerisms before speaking"
+            echo "  -h, --help     Show this help"
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ $# -gt 0 ]; then
+    TEXT="$*"
+elif [ ! -t 0 ]; then
+    TEXT="$(cat)"
+else
+    echo "Usage: speak [-i|--ignis] <text>" >&2
     exit 1
 fi
 
-if ! curl -sf "http://localhost:8000/api/tags" >/dev/null 2>&1; then
-    echo "Ollama not running, starting it..."
-    "${REPO_DIR}/scripts/ollama.sh" start-ollama
+if [ "$IGNIS" -eq 1 ]; then
+    exec "${REPO_DIR}/ignisify" "$TEXT"
+else
+    exec "${REPO_DIR}/_speak_raw" "$TEXT"
 fi
-
-ensure_daemon() {
-    if [ -S "$SOCKET" ]; then
-        return 0
-    fi
-
-    echo "Starting SNAC daemon..."
-    podman exec -d tts-amd sh -c "cd ${REPO_DIR} && ${PYTHON} ${SPEAK_PY} serve"
-    for i in $(seq 1 60); do
-        if [ -S "$SOCKET" ]; then
-            sleep 0.5
-            return 0
-        fi
-        sleep 0.5
-    done
-    echo "Daemon failed to start" >&2
-    return 1
-}
-
-ensure_daemon
-
-exec "${REPO_DIR}/scripts/dbox.sh" run \
-    "$PYTHON $SPEAK_PY --text \"$*\""
