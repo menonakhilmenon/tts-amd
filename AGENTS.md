@@ -1,10 +1,30 @@
-# TTS-AMD Project
+# TTS-AMD: Ignis Voice via Orpheus TTS
+
+## Pipeline Overview
+
+```
+User text
+   |
+   v
+speak [--ignis] "some text"
+   |
+   +-- with --ignis --> ignisify (LLM rewrites in Ignis's voice) --> _speak_raw
+   |                                                                     |
+   +-- no flag -------> _speak_raw <------------------------------------+
+                           |
+                           +--> Ensures Ollama is running (scripts/ollama.sh)
+                           +--> Ensures SNAC daemon is running (orpheus/.snac.sock)
+                           +--> Calls orpheus/speak.py (via MioTTS venv Python)
+                                    |
+                                    +--> Ollama (port 8000) generates audio tokens
+                                           using ignis-orpheus GGUF model (AMD GPU)
+                                    +--> SNAC decoder decodes tokens to 24kHz PCM
+                                    +--> paplay streams audio to speakers
+```
 
 ## Distrobox Setup
 
-This repo runs entirely inside an Ubuntu 22.04 distrobox container named `tts-amd`.
-
-### Quick Start
+This repo runs inside an Ubuntu 22.04 distrobox container named `tts-amd`.
 
 ```bash
 ./scripts/dbox.sh create    # Create & start the container (first time)
@@ -15,110 +35,69 @@ This repo runs entirely inside an Ubuntu 22.04 distrobox container named `tts-am
 ./scripts/dbox.sh rebuild   # Destroy & recreate from scratch
 ```
 
-### Container Details
+- **Container:** ubuntu:22.04, bind-mounted at `/var/mnt/hdd/tts-amd`
+- Edit `scripts/init-container.sh` to add system packages, then `./scripts/dbox.sh rebuild`
 
-- **Name:** tts-amd
-- **Image:** ubuntu:22.04
-- **Packages:** build-essential, python3, python3-pip, python3-venv, git, wget, curl
-- **Repo dir:** `/var/mnt/hdd/tts-amd` (bind-mounted from host)
-
-### Customization
-
-- Edit `scripts/init-container.sh` to add more packages to the container
-- After editing init-container.sh, run `./scripts/dbox.sh rebuild` to apply changes
-
-### All Commands Run in Container
-
-Any build, run, or test commands should be executed inside the distrobox container. Use `./scripts/dbox.sh run <command>` or `./scripts/dbox.sh enter` first.
-
-## TTS Services (Ollama + MioTTS)
-
-The TTS stack has 3 services managed by `scripts/ollama.sh`:
-
-| Service | Port | Description |
-|---|---|---|
-| **Ollama** | 8000 | LLM inference backend (serves MioTTS GGUF model on AMD GPU via ROCm) |
-| **MioTTS API** | 8001 | Speech synthesis API (`run_server.py`) — runs inside the distrobox container |
-| **Gradio WebUI** | 7860 | Browser UI for TTS (`run_gradio.py`) — runs inside the distrobox container |
-
-### First-Time Setup
+## First-Time Setup
 
 ```bash
 # 1. Create the distrobox container
 ./scripts/dbox.sh create
 
-# 2. Install Ollama with ROCm support (downloads binary + ROCm runtime to ~/.ollama)
+# 2. Install Ollama with ROCm support
 ./scripts/ollama.sh install
 
-# 3. (One-time) Fix PyTorch in the MioTTS venv to use ROCm instead of CUDA
+# 3. Fix PyTorch in the MioTTS venv to use ROCm instead of CUDA
 ./scripts/ollama.sh fix-torch
+
+# 4. Install SNAC in the venv
+./scripts/dbox.sh run "/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python -m pip install snac"
+
+# 5. Create the ignis-orpheus model in Ollama
+./scripts/ollama.sh start-ollama
+cd orpheus && ollama create ignis-orpheus -f Modelfile.ignis
 ```
 
-### Daily Usage
+## Daily Usage
+
+```bash
+# Speak as Ignis
+./speak --ignis "Shall we prepare a recipe?"
+
+# Speak with raw text (no Ignis persona)
+./speak "Hello world!"
+
+# Alternative: batch generation to WAV
+./scripts/dbox.sh run "cd /var/mnt/hdd/tts-amd && MioTTS-Inference/.venv/bin/python orpheus/run_orpheus.py \
+    --text 'Hello world!' --voice ignis --output output.wav"
+```
+
+## Service Management
 
 ```bash
 ./scripts/ollama.sh start    # Start all services (ollama + miotts + gradio)
 ./scripts/ollama.sh stop     # Stop all services
-./scripts/ollama.sh restart  # Restart all services
 ./scripts/ollama.sh status   # Check what's running
+./scripts/ollama.sh logs ollama   # Tail Ollama log
 ```
 
-After `start`, open **http://localhost:7860** in a browser to use the WebUI.
+## GPU Notes
 
-### Individual Service Control
-
-```bash
-./scripts/ollama.sh start-ollama   # Start only Ollama
-./scripts/ollama.sh start-miotts   # Start only MioTTS API
-./scripts/ollama.sh start-gradio   # Start only Gradio WebUI
-./scripts/ollama.sh stop-ollama    # Stop only Ollama
-./scripts/ollama.sh stop-miotts    # Stop only MioTTS API
-./scripts/ollama.sh stop-gradio    # Stop only Gradio WebUI
-```
-
-### Logs
-
-```bash
-./scripts/ollama.sh logs ollama   # Tail Ollama server log
-./scripts/ollama.sh logs miotts   # Tail MioTTS API log
-./scripts/ollama.sh logs gradio   # Tail Gradio WebUI log
-```
-
-### Models
-
-- Default model: `hf.co/Aratako/MioTTS-GGUF:MioTTS-1.2B-BF16.gguf` (auto-pulled on first `start`)
-- Pull a different model: `./scripts/ollama.sh pull hf.co/Aratako/MioTTS-GGUF:MioTTS-0.6B-BF16.gguf`
-- Ollama version is pinned in `scripts/ollama.sh` (currently `v0.24.0`)
-
-## Orpheus TTS
-
-High-quality English TTS with emotion control, running alongside MioTTS on the same Ollama instance.
-
-See **[`orpheus/README.md`](orpheus/README.md)** for full setup instructions.
-
-### Quick start
-
-```bash
-# 1. Start Ollama & pull the model
-./scripts/ollama.sh start-ollama
-./scripts/ollama.sh pull "hf.co/isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M"
-
-# 2. Install SNAC (one-time)
-./scripts/dbox.sh run "/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python -m pip install snac"
-
-# 3. Generate speech
-./scripts/dbox.sh run "cd /var/mnt/hdd/tts-amd && MioTTS-Inference/.venv/bin/python orpheus/run_orpheus.py \
-    --text 'Hello world!' --voice tara --output output.wav"
-```
-
-### Voices & Emotion Tags
-
-- **Voices:** tara, leah, jess, leo, dan, mia, zac, zoe, julia
-- **Emotions:** `<laugh>`, `<chuckle>`, `<sigh>`, `<cough>`, `<sniffle>`, `<groan>`, `<yawn>`, `<gasp>` (insert in text)
-
-### GPU Notes
-
-- **GPU:** AMD Radeon RX 9070 XT (RDNA4 / gfx1201) — natively supported by ROCm 7.2, no `HSA_OVERRIDE_GFX_VERSION` needed
-- Ollama's ROCm libs are installed to `~/.ollama/lib/ollama/rocm/` and symlinked to `~/.local/lib/ollama/`
-- The script unsets `HSA_OVERRIDE_GFX_VERSION` and `HIP_VISIBLE_DEVICES` before starting Ollama, as these env vars (set by the system) interfere with GPU detection
+- **GPU:** AMD Radeon RX 9070 XT (RDNA4 / gfx1201) — natively supported by ROCm 7.2
+- No `HSA_OVERRIDE_GFX_VERSION` needed
+- The script unsets `HSA_OVERRIDE_GFX_VERSION` and `HIP_VISIBLE_DEVICES` before starting Ollama
 - MioTTS's Python venv uses ROCm PyTorch (`torch==2.12.0+rocm7.2`) — if `uv sync` replaces it with CUDA, run `./scripts/ollama.sh fix-torch`
+
+## Key Files
+
+| File | Purpose |
+|---|---|
+| `speak` | Main CLI entry point (`--ignis` flag for Ignis persona) |
+| `ignisify` | Rewrites text in Ignis Scientia's voice via LLM |
+| `_speak_raw` | Low-level TTS orchestrator (starts Ollama + SNAC daemon) |
+| `orpheus/speak.py` | Core TTS engine with streaming real-time synthesis |
+| `orpheus/run_orpheus.py` | Alternative one-shot WAV generation |
+| `orpheus/Modelfile.ignis` | Ollama model definition for ignis-orpheus |
+| `scripts/ollama.sh` | Manages Ollama + MioTTS + Gradio services |
+| `scripts/dbox.sh` | Manages the distrobox container |
+| `MioTTS-Inference/.venv/` | Python runtime (torch+ROCm, snac, numpy) |
