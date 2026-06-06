@@ -158,6 +158,7 @@ def stream_speak(
     total_audio_samples = 0
 
     print("Generating...", end=" ", flush=True)
+    print(f"\n  \"{text}\"", flush=True)
 
     try:
         with requests.post(url, json=payload, stream=True, timeout=300) as resp:
@@ -427,6 +428,7 @@ class SnacDaemon:
 
         try:
             _sock_send_json(conn, {"type": "status", "msg": "Generating..."})
+            _sock_send_json(conn, {"type": "text", "data": text})
 
             with requests.post(url, json=payload, stream=True, timeout=300) as resp:
                 resp.raise_for_status()
@@ -588,6 +590,8 @@ def _try_daemon_speak(socket_path, text, voice, ollama_url, model, frames_per_ch
             msg_type = msg.get("type")
             if msg_type == "status":
                 print(msg.get("msg", ""), end=" ", flush=True)
+            elif msg_type == "text":
+                print(f"  \"{msg.get('data', '')}\"", flush=True)
             elif msg_type == "audio":
                 if stream is not None:
                     pcm = base64.b64decode(msg["data"])

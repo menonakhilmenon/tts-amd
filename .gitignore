@@ -41,6 +41,9 @@ orpheus/training_data*/
 orpheus/ignis_voice_lines/synthetic_clean/
 orpheus/ignis_voice_lines/synthetic_emotion/
 
+# Logs
+*.log
+
 # SNAC daemon socket
 .snac.sock
 
