@@ -19,7 +19,8 @@ apt-get install -y \
     curl \
     ca-certificates \
     gnupg \
-    portaudio19-dev
+    portaudio19-dev \
+    pulseaudio-utils
 
 python3 --version
 pip3 --version

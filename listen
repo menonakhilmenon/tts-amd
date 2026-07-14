@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Record from the microphone and transcribe to text (local Whisper STT).
+#
+#   listen                 record until Enter is pressed, print transcript
+#   listen --toggle        start recording; run again to stop + transcribe
+#                          (for global hotkey use — delivers via --type/--copy)
+#   listen --type          deliver transcript as keystrokes (ydotool)
+#   listen --copy          deliver transcript to clipboard (wl-copy)
+#   listen --notify        show transcript in a desktop notification
+#   listen --stdout        print transcript to stdout (default)
+#
+# Delivery flags combine. Recording state lives in $VOICE_DIR.
+set -euo pipefail
+
+REPO_DIR="/var/mnt/hdd/tts-amd"
+VOICE_DIR="${REPO_DIR}/.voice"
+PIDFILE="${VOICE_DIR}/record.pid"
+WAVFILE="${VOICE_DIR}/last-recording.wav"
+mkdir -p "${VOICE_DIR}"
+
+TOGGLE=0
+DO_TYPE=0
+DO_COPY=0
+DO_NOTIFY=0
+DO_STDOUT=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --toggle) TOGGLE=1; shift ;;
+        --type)   DO_TYPE=1; shift ;;
+        --copy)   DO_COPY=1; shift ;;
+        --notify) DO_NOTIFY=1; shift ;;
+        --stdout) DO_STDOUT=1; shift ;;
+        -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -14; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+
+# Default delivery: stdout
+if [ "$DO_TYPE" -eq 0 ] && [ "$DO_COPY" -eq 0 ] && [ "$DO_NOTIFY" -eq 0 ]; then
+    DO_STDOUT=1
+fi
+
+start_recording() {
+    rm -f "$WAVFILE"
+    # Always pass an explicit NUMERIC node id: on this system WirePlumber
+    # never delivers frames to capture streams that autoconnect (no target)
+    # or target by name — only numeric-id targets work. MIC_TARGET overrides.
+    local target
+    target="${MIC_TARGET:-$(wpctl inspect @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | sed -n 's/^id \([0-9]*\),.*/\1/p')}"
+    # MIC_PULSE_DEVICE: capture via the pulse layer instead (e.g. a sink
+    # monitor like "voiceloop.monitor" — used by the loopback validation;
+    # pw-record cannot capture sink monitors reliably on this system).
+    if [ -n "${MIC_PULSE_DEVICE:-}" ]; then
+        parecord --device="$MIC_PULSE_DEVICE" --rate=16000 --channels=1 --file-format=wav "$WAVFILE" &
+        echo $! > "$PIDFILE"
+        return
+    fi
+    if [ -z "$target" ]; then
+        echo "WARNING: could not resolve default audio source id, recording may be empty" >&2
+        pw-record --rate 16000 --channels 1 "$WAVFILE" &
+    else
+        pw-record --target "$target" --rate 16000 --channels 1 "$WAVFILE" &
+    fi
+    echo $! > "$PIDFILE"
+}
+
+stop_recording() {
+    local pid
+    pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    rm -f "$PIDFILE"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill -INT "$pid" 2>/dev/null || true
+        for _ in $(seq 1 20); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+}
+
+deliver() {
+    local text="$1"
+    if [ -z "$text" ]; then
+        [ "$DO_NOTIFY" -eq 1 ] && notify-send -a "listen" "Voice input" "(nothing transcribed)" || true
+        return 1
+    fi
+    [ "$DO_STDOUT" -eq 1 ] && printf '%s\n' "$text"
+    [ "$DO_COPY" -eq 1 ] && printf '%s' "$text" | wl-copy
+    [ "$DO_NOTIFY" -eq 1 ] && notify-send -a "listen" "Voice input" "$text"
+    if [ "$DO_TYPE" -eq 1 ]; then
+        export YDOTOOL_SOCKET="${YDOTOOL_SOCKET:-/run/user/$(id -u)/.ydotool_socket}"
+        ydotool type -- "$text"
+    fi
+    return 0
+}
+
+transcribe_and_deliver() {
+    if [ ! -s "$WAVFILE" ]; then
+        echo "No recording found." >&2
+        exit 1
+    fi
+    local text
+    text="$("${REPO_DIR}/transcribe" "$WAVFILE" 2>/dev/null)"
+    deliver "$text"
+}
+
+if [ "$TOGGLE" -eq 1 ]; then
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+        # Second press: stop + transcribe + deliver
+        stop_recording
+        notify-send -a "listen" -t 1500 "Voice input" "Transcribing..." 2>/dev/null || true
+        transcribe_and_deliver
+    else
+        # First press: start recording
+        rm -f "$PIDFILE"
+        start_recording
+        notify-send -a "listen" -t 2000 "Voice input" "🎙 Recording... press hotkey again to stop" 2>/dev/null || true
+    fi
+    exit 0
+fi
+
+# Interactive push-to-talk: record until Enter
+start_recording
+trap stop_recording EXIT
+echo "🎙 Recording... press Enter to stop." >&2
+read -r _ </dev/tty
+stop_recording
+trap - EXIT
+echo "Transcribing..." >&2
+transcribe_and_deliver

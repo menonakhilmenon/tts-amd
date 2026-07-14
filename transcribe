@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Transcribe an audio file to text using the local STT daemon (faster-whisper).
+# The daemon runs inside the tts-amd distrobox; this wrapper talks to its
+# Unix socket directly from the host for low latency.
+set -euo pipefail
+
+REPO_DIR="/var/mnt/hdd/tts-amd"
+SOCKET="${REPO_DIR}/orpheus/.stt.sock"
+PYTHON="${REPO_DIR}/MioTTS-Inference/.venv/bin/python"
+STT_PY="${REPO_DIR}/orpheus/transcribe.py"
+STT_MODEL="${STT_MODEL:-small}"
+
+ensure_daemon() {
+    if /usr/bin/python3 - "$SOCKET" <<'EOF' 2>/dev/null
+import sys, os
+sys.path.insert(0, os.path.join("/var/mnt/hdd/tts-amd", "orpheus"))
+from ipc import ping
+sys.exit(0 if ping(sys.argv[1]) else 1)
+EOF
+    then
+        return 0
+    fi
+    echo "Starting STT daemon (model: ${STT_MODEL})..." >&2
+    nohup "${REPO_DIR}/scripts/dbox.sh" run "STT_MODEL=${STT_MODEL} ${PYTHON} ${STT_PY} serve" \
+        > "${REPO_DIR}/orpheus/.stt-daemon.log" 2>&1 &
+    for _ in $(seq 1 240); do
+        if [ -S "$SOCKET" ] && /usr/bin/python3 - "$SOCKET" <<'EOF' 2>/dev/null
+import sys, os
+sys.path.insert(0, os.path.join("/var/mnt/hdd/tts-amd", "orpheus"))
+from ipc import ping
+sys.exit(0 if ping(sys.argv[1]) else 1)
+EOF
+        then
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo "STT daemon failed to start (check orpheus/.stt-daemon.log)" >&2
+    return 1
+}
+
+if [ $# -lt 1 ]; then
+    echo "Usage: transcribe <audio-file> [--json]" >&2
+    exit 1
+fi
+
+ensure_daemon
+exec /usr/bin/python3 "${STT_PY}" "$@"
