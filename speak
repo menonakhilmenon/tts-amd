@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_DIR="/var/mnt/hdd/tts-amd"
 IGNIS=0
+SILENT=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -10,12 +11,22 @@ while [ $# -gt 0 ]; do
             IGNIS=1
             shift
             ;;
+        -s|--silent)
+            SILENT=1
+            shift
+            ;;
+        -v|--verbose)
+            SILENT=0
+            shift
+            ;;
         -h|--help)
-            echo "Usage: speak [-i|--ignis] <text>"
-            echo "       echo <text> | speak [-i|--ignis]"
+            echo "Usage: speak [-i|--ignis] [-s|--silent|-v|--verbose] <text>"
+            echo "       echo <text> | speak [-i|--ignis] [-s|--silent|-v|--verbose]"
             echo ""
             echo "Options:"
             echo "  -i, --ignis    Pre-process text with Ignis mannerisms before speaking"
+            echo "  -s, --silent   Suppress status output (default)"
+            echo "  -v, --verbose  Show status output"
             echo "  -h, --help     Show this help"
             exit 0
             ;;
@@ -38,8 +49,16 @@ else
     exit 1
 fi
 
-if [ "$IGNIS" -eq 1 ]; then
-    exec "${REPO_DIR}/ignisify" "$TEXT"
+if [ "$SILENT" -eq 1 ]; then
+    if [ "$IGNIS" -eq 1 ]; then
+        "${REPO_DIR}/ignisify" "$TEXT" >/dev/null 2>&1
+    else
+        "${REPO_DIR}/_speak_raw" "$TEXT" >/dev/null 2>&1
+    fi
 else
-    exec "${REPO_DIR}/_speak_raw" "$TEXT"
+    if [ "$IGNIS" -eq 1 ]; then
+        exec "${REPO_DIR}/ignisify" "$TEXT"
+    else
+        exec "${REPO_DIR}/_speak_raw" "$TEXT"
+    fi
 fi
