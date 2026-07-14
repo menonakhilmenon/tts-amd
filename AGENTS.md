@@ -43,6 +43,8 @@ orpheus/transcribe.py daemon (faster-whisper "small", CPU int8, .stt.sock)
                              v reply
         agentspeak: one LLM call condenses reply to 1-3 spoken
         sentences in Ignis voice, then _speak_raw speaks it
+        (summarizer runs LOCALLY on Ollama — llama3.2:3b beside
+         Orpheus on the GPU; cloud GLM only as fallback)
 ```
 
 Spoken-reply integrations (all gated by `voicemode on|off`):
@@ -121,6 +123,11 @@ This repo runs inside an Ubuntu 22.04 distrobox container named `tts-amd`.
 # 5. Create the ignis-orpheus model in Ollama
 ./scripts/ollama.sh start-ollama
 cd orpheus && ollama create ignis-orpheus -f Modelfile.ignis
+
+# 6. Voice pipeline extras
+MioTTS-Inference/.venv/bin/python -m pip install faster-whisper   # STT (in container)
+OLLAMA_HOST=localhost:8000 ollama pull llama3.2:3b                # local summarizer
+./scripts/install-voice.sh   # hooks, plugin, hotkey, ydotoold (host)
 ```
 
 ## Daily Usage

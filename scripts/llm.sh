@@ -26,6 +26,20 @@ ensure_opencode() {
     return 1
 }
 
+# llm_run_local <prompt> — one-shot prompt against the LOCAL Ollama server
+# (same GPU that runs Orpheus). Much faster than the cloud path and keeps
+# summaries fully local. Prints nothing on failure.
+OLLAMA_URL="${OLLAMA_URL:-http://localhost:8000}"
+LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-llama3.2:3b}"
+
+llm_run_local() {
+    curl -sf --max-time 60 "${OLLAMA_URL}/api/chat" -d "$(jq -n \
+        --arg model "$LOCAL_LLM_MODEL" --arg prompt "$1" \
+        '{model: $model, stream: false, options: {temperature: 0.6},
+          messages: [{role: "user", content: $prompt}]}')" \
+        | jq -r '.message.content // empty' 2>/dev/null
+}
+
 # llm_run <prompt> — prints the model's reply (ANSI stripped) to stdout
 llm_run() {
     ensure_opencode || return 1

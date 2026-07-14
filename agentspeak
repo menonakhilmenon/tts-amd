@@ -97,12 +97,20 @@ Rules:
 Agent reply:
 ${INPUT}"
 
-SUMMARY="$(llm_run "$PROMPT" || true)"
+# Local summarizer first (fast, no cloud quota); cloud LLM as fallback.
+SUMMARY="$(llm_run_local "$PROMPT" || true)"
+if [ -z "${SUMMARY// /}" ]; then
+    SUMMARY="$(llm_run "$PROMPT" || true)"
+fi
 
 if [ -z "${SUMMARY// /}" ]; then
-    # LLM unavailable — fall back to a generic notification so the user still hears something.
+    # No LLM available — fall back to a generic notification so the user still hears something.
     SUMMARY="The agent has finished its task. Do have a look when you can."
 fi
+
+# Small local models sometimes wrap the reply in quotes — strip them.
+SUMMARY="${SUMMARY#\"}"
+SUMMARY="${SUMMARY%\"}"
 
 printf '[%s] (%s) %s\n' "$(date '+%F %T')" "$SOURCE" "$SUMMARY" >> "${VOICE_DIR}/agentspeak.log"
 speak_locked "$SUMMARY"
