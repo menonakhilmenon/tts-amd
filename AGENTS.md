@@ -1,4 +1,4 @@
-# TTS-AMD: Ignis Voice via Orpheus TTS
+# TTS-AMD: Ignis Voice via Orpheus TTS + Voice ↔ Coding-Agent Pipeline
 
 ## Pipeline Overview
 
@@ -9,8 +9,8 @@ User text
 speak [--ignis] "some text"
    |
    +-- with --ignis --> ignisify (LLM rewrites in Ignis's voice) --> _speak_raw
-   |                                                                     |
-   +-- no flag -------> _speak_raw <------------------------------------+
+   |
+   +-- no flag -------> _speak_raw
                            |
                            +--> Ensures Ollama is running (scripts/ollama.sh)
                            +--> Ensures SNAC daemon is running (orpheus/.snac.sock)
@@ -21,6 +21,71 @@ speak [--ignis] "some text"
                                     +--> SNAC decoder decodes tokens to 24kHz PCM
                                     +--> paplay streams audio to speakers
 ```
+
+## Voice ↔ Coding-Agent Pipeline
+
+Everything runs locally except the coding-agent LLM inference (cloud).
+
+```
+Your voice ──(hotkey Meta+Alt+V, or `listen`)──> pw-record 16kHz WAV
+    │
+    v
+orpheus/transcribe.py daemon (faster-whisper "small", CPU int8, .stt.sock)
+    │
+    v transcript
+    ├── typed into focused window (ydotool) ── hotkey mode
+    ├── printed to stdout ─────────────────── `listen`
+    └── sent to agent ─────────────────────── `voice` REPL
+                             │
+                             v
+        claude -p / opencode run  (cloud inference)
+                             │
+                             v reply
+        agentspeak: one LLM call condenses reply to 1-3 spoken
+        sentences in Ignis voice, then _speak_raw speaks it
+```
+
+Spoken-reply integrations (all gated by `voicemode on|off`):
+
+| Integration | Mechanism |
+|---|---|
+| Claude Code | Global `Stop` + `Notification` hooks in `~/.claude/settings.json` → `scripts/claude-stop-hook.sh` / `claude-notification-hook.sh` → `agentspeak` |
+| OpenCode | Plugin `opencode-plugin/voice.js` (symlinked to `~/.config/opencode/plugin/`) fires on completed assistant messages → `agentspeak` |
+| Any terminal | Global hotkey Meta+Alt+V toggles `listen --toggle --type --notify`: records, transcribes, types the text into the focused window |
+| Standalone | `voice` — full voice REPL against claude or opencode with session continuity |
+
+### Voice commands
+
+```bash
+voice                      # voice REPL with Claude Code (say "quit" to exit)
+voice --agent opencode     # ... with OpenCode
+voice --type               # typed input, spoken replies (mic-less)
+listen                     # record until Enter, print transcript
+listen --toggle --type     # hotkey mode: toggle recording, type transcript
+transcribe file.wav        # STT any audio file
+agentspeak "long reply"    # summarize in Ignis voice + speak
+voicemode on|off|status    # global mute for all agent-speech integrations
+scripts/install-voice.sh   # (re)install hooks, plugin, hotkey, ydotoold
+scripts/validate-voice.sh  # automated end-to-end validation of all flows
+```
+
+### Voice pipeline notes
+
+- **Loop prevention**: `agentspeak` summarization goes through the shared
+  OpenCode server (port 4096) started with `OPENCODE_TTS_DISABLE=1`, and its
+  sessions are titled `voicemode-internal` — the voice plugin skips both.
+  The `voice` REPL passes `--pure` (opencode) / `disableAllHooks` (claude)
+  because it speaks replies itself.
+- **Speech is serialized** via a lock (`.voice/speak.lock`) so concurrent
+  hooks queue instead of talking over each other. Spoken summaries are
+  logged to `.voice/agentspeak.log`.
+- **PipeWire quirk**: capture streams only deliver frames with an explicit
+  *numeric* node-id target (`listen` resolves it via wpctl); default-target
+  and by-name capture silently record nothing. Sink monitors additionally
+  only work through the pulse layer (`parecord`, see `MIC_PULSE_DEVICE`).
+- **STT daemon**: `orpheus/transcribe.py serve` mirrors the SNAC daemon
+  pattern (Unix socket in `orpheus/`, auto-started by `transcribe`).
+  Model via `STT_MODEL` (default `small`).
 
 ## Distrobox Setup
 
@@ -95,9 +160,22 @@ cd orpheus && ollama create ignis-orpheus -f Modelfile.ignis
 | `speak` | Main CLI entry point (`--ignis` flag for Ignis persona) |
 | `ignisify` | Rewrites text in Ignis Scientia's voice via LLM |
 | `_speak_raw` | Low-level TTS orchestrator (starts Ollama + SNAC daemon) |
+| `voice` | Voice REPL against Claude Code or OpenCode |
+| `listen` | Mic recording + transcription (interactive / `--toggle` hotkey mode) |
+| `transcribe` | STT wrapper (auto-starts the faster-whisper daemon) |
+| `agentspeak` | Summarize an agent reply in Ignis voice + speak it |
+| `voicemode` | Global on/off toggle for all spoken-reply integrations |
 | `orpheus/speak.py` | Core TTS engine with streaming real-time synthesis |
+| `orpheus/transcribe.py` | Local STT daemon (faster-whisper, `.stt.sock`) |
+| `orpheus/ipc.py` | Shared Unix-socket JSON protocol helpers |
 | `orpheus/run_orpheus.py` | Alternative one-shot WAV generation |
 | `orpheus/Modelfile.ignis` | Ollama model definition for ignis-orpheus |
+| `opencode-plugin/voice.js` | OpenCode plugin: speak completed replies |
+| `scripts/llm.sh` | Shared one-shot LLM helper (persistent OpenCode server) |
+| `scripts/claude-stop-hook.sh` | Claude Code Stop hook → agentspeak |
+| `scripts/claude-notification-hook.sh` | Claude Code Notification hook → agentspeak |
+| `scripts/install-voice.sh` | Idempotent installer for hooks/plugin/hotkey/ydotoold |
+| `scripts/validate-voice.sh` | Automated end-to-end validation |
 | `scripts/ollama.sh` | Manages Ollama + MioTTS + Gradio services |
 | `scripts/dbox.sh` | Manages the distrobox container |
-| `MioTTS-Inference/.venv/` | Python runtime (torch+ROCm, snac, numpy) |
+| `MioTTS-Inference/.venv/` | Python runtime (torch+ROCm, snac, faster-whisper) |
