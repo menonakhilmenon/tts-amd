@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Toggle spoken agent replies globally (checked by agentspeak and all hooks).
+#   voicemode on | off | status
+set -euo pipefail
+
+FLAG_DIR="${HOME}/.config/voicemode"
+FLAG="${FLAG_DIR}/enabled"
+
+case "${1:-status}" in
+    on)
+        mkdir -p "$FLAG_DIR"
+        touch "$FLAG"
+        echo "voicemode: ON"
+        ;;
+    off)
+        rm -f "$FLAG"
+        echo "voicemode: OFF"
+        ;;
+    status)
+        if [ -f "$FLAG" ]; then echo "voicemode: ON"; else echo "voicemode: OFF"; fi
+        ;;
+    *)
+        echo "Usage: voicemode on|off|status" >&2
+        exit 1
+        ;;
+esac

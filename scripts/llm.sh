@@ -1,0 +1,38 @@
+# Shared helper: run a one-shot LLM prompt through a persistent OpenCode server.
+# Source this file, then call: llm_run "<prompt>"
+# Config via env: OPENCODE_PORT (default 4096), LLM_MODEL (default zai-coding-plan/glm-5.1)
+
+OPENCODE_PORT="${OPENCODE_PORT:-4096}"
+OPENCODE_URL="http://localhost:${OPENCODE_PORT}"
+LLM_MODEL="${LLM_MODEL:-zai-coding-plan/glm-5.1}"
+OPENCODE_LOG="${OPENCODE_LOG:-/var/mnt/hdd/tts-amd/.opencode-serve.log}"
+
+ensure_opencode() {
+    if curl -sf "${OPENCODE_URL}/global/health" >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "Starting OpenCode server on port ${OPENCODE_PORT}..." >&2
+    # OPENCODE_TTS_DISABLE: this server handles our own summarize/ignisify
+    # calls — the voice plugin must not speak those (infinite loop otherwise).
+    OPENCODE_TTS_DISABLE=1 nohup opencode serve --port "${OPENCODE_PORT}" >"${OPENCODE_LOG}" 2>&1 &
+    for _ in $(seq 1 30); do
+        if curl -sf "${OPENCODE_URL}/global/health" >/dev/null 2>&1; then
+            sleep 0.5
+            return 0
+        fi
+        sleep 1
+    done
+    echo "ERROR: OpenCode server failed to start (check ${OPENCODE_LOG})" >&2
+    return 1
+}
+
+# llm_run <prompt> — prints the model's reply (ANSI stripped) to stdout
+llm_run() {
+    ensure_opencode || return 1
+    opencode run \
+        --attach "${OPENCODE_URL}" \
+        --title "voicemode-internal" \
+        -m "${LLM_MODEL}" \
+        "$1" 2>/dev/null \
+        | sed 's/\x1b\[[0-9;]*m//g'
+}

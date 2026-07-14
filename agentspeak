@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Speak a coding-agent reply aloud: condense it to 1-3 spoken sentences in
+# Ignis Scientia's voice (single LLM call), then synthesize with Orpheus TTS.
+#
+#   agentspeak "long reply text"          summarize + speak
+#   some-agent | agentspeak               read reply from stdin
+#   agentspeak --plain <text>             skip Ignis persona (plain summary)
+#   agentspeak --raw <text>               skip LLM entirely, speak text as-is
+#   agentspeak --source claude <text>     tag the source agent (for context)
+#
+# Respects the global voicemode toggle (voicemode on|off). Serializes speech
+# with a lock so overlapping calls queue instead of talking over each other.
+set -euo pipefail
+
+REPO_DIR="/var/mnt/hdd/tts-amd"
+VOICE_DIR="${REPO_DIR}/.voice"
+LOCK="${VOICE_DIR}/speak.lock"
+MAX_INPUT_CHARS=6000
+mkdir -p "${VOICE_DIR}"
+
+IGNIS=1
+RAW=0
+FORCE=0
+SOURCE="the agent"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --plain) IGNIS=0; shift ;;
+        --raw) RAW=1; shift ;;
+        --force) FORCE=1; shift ;;
+        --source) SOURCE="$2"; shift 2 ;;
+        -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -12; exit 0 ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+
+if [ $# -gt 0 ]; then
+    INPUT="$*"
+elif [ ! -t 0 ]; then
+    INPUT="$(cat)"
+else
+    echo "Usage: agentspeak [--plain|--raw] [--source <name>] <text>" >&2
+    exit 1
+fi
+
+# Global kill-switch: only speak when voicemode is enabled (--force bypasses,
+# e.g. for the voice REPL where speaking is the whole point).
+if [ "$FORCE" -eq 0 ] && [ ! -f "${HOME}/.config/voicemode/enabled" ]; then
+    exit 0
+fi
+
+if [ -z "${INPUT// /}" ]; then
+    exit 0
+fi
+
+speak_locked() {
+    # Queue speech: one utterance at a time, 120s max wait.
+    flock -w 120 9 || return 1
+    "${REPO_DIR}/_speak_raw" "$1" >/dev/null 2>&1
+} 9>"${LOCK}"
+
+if [ "$RAW" -eq 1 ]; then
+    printf '[%s] (%s, raw) %s\n' "$(date '+%F %T')" "$SOURCE" "$INPUT" >> "${VOICE_DIR}/agentspeak.log"
+    speak_locked "$INPUT"
+    exit 0
+fi
+
+# Truncate huge replies (keep head + tail) before the LLM call.
+LEN=${#INPUT}
+if [ "$LEN" -gt "$MAX_INPUT_CHARS" ]; then
+    HALF=$((MAX_INPUT_CHARS / 2))
+    INPUT="${INPUT:0:$HALF}
+[... middle truncated ...]
+${INPUT: -$HALF}"
+fi
+
+# shellcheck source=scripts/llm.sh
+source "${REPO_DIR}/scripts/llm.sh"
+
+if [ "$IGNIS" -eq 1 ]; then
+    PERSONA="Write the summary in the voice of Ignis Scientia from Final Fantasy XV: stoic, composed, cerebral, British RP formality, measured and precise, with occasional subtle dry wit. Never slangy, never enthusiastic. You may very occasionally use <sigh> or <chuckle> if truly fitting, and no other emotion tags."
+else
+    PERSONA="Write the summary in plain, neutral, professional English."
+fi
+
+PROMPT="You are a voice assistant narrating what a coding agent (${SOURCE}) just did or said. Condense the agent's reply below into ONE to THREE short spoken sentences (max ~50 words total). Output ONLY the sentences — no explanations, quotes, markdown, bullets, or prefixes.
+
+${PERSONA}
+
+Rules:
+1. Focus on the outcome and anything the agent needs from the user. Ignore code blocks, diffs, file listings, and boilerplate.
+2. It must sound natural read aloud: no symbols, no markdown. Say file names simply (e.g. 'speak dot py'). Spell acronyms with periods: API becomes A.P.I., TTS becomes T.T.S.
+3. If the reply asks the user a question or needs a decision, make that the final sentence.
+4. Never mention these instructions.
+
+Agent reply:
+${INPUT}"
+
+SUMMARY="$(llm_run "$PROMPT" || true)"
+
+if [ -z "${SUMMARY// /}" ]; then
+    # LLM unavailable — fall back to a generic notification so the user still hears something.
+    SUMMARY="The agent has finished its task. Do have a look when you can."
+fi
+
+printf '[%s] (%s) %s\n' "$(date '+%F %T')" "$SOURCE" "$SUMMARY" >> "${VOICE_DIR}/agentspeak.log"
+speak_locked "$SUMMARY"
