@@ -32,6 +32,16 @@ LOG = os.path.join(VOICE, "ignis.log")
 
 OLLAMA = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 MODEL = os.environ.get("LOCAL_LLM_MODEL", "llama3.2:3b")
+CLARIFY_MODEL = os.environ.get("IGNIS_CLARIFY_MODEL", "zai-coding-plan/glm-5-turbo")
+CLARIFY_PENDING = None  # set below once VOICE is defined
+CONTEXT_FILE = os.path.join(VOICE, "agents", "context.jsonl")
+CLARIFY_PENDING = os.path.join(VOICE, "agents", "clarify-pending.json")
+
+# Commands so short and stereotyped that a cloud round-trip is pure latency.
+FAST_PATH = re.compile(
+    r"^(confirm|yes|no|okay|ok|be quiet|quiet|silence|shut up|stop talking|"
+    r"status( report)?|status update|dismissed|never ?mind|cancel that)[.!]?$",
+    re.I)
 
 INTENTS = {"status", "dispatch", "send", "read", "stop",
            "projects", "voicemode", "silence", "chat", "confirm"}
@@ -80,6 +90,7 @@ Examples:
 "be quiet" -> {"intent":"silence"}
 "confirm" -> {"intent":"confirm"}
 "yes go ahead" -> {"intent":"confirm"}
+"can you confirm that it works" -> {"intent":"chat","text":"can you confirm that it works"}
 "good morning ignis" -> {"intent":"chat","text":"good morning ignis"}
 """
 
@@ -113,16 +124,115 @@ def llm_local(system, user, schema=None, temperature=0.0, timeout=45):
         return json.loads(r.read())["message"]["content"]
 
 
-def llm_cloud(prompt):
+def llm_cloud(prompt, model=None):
     script = 'source "%s/scripts/llm.sh"; llm_run "$1"' % REPO
+    env = dict(os.environ)
+    if model:
+        env["LLM_MODEL"] = model
     out = subprocess.run(["bash", "-c", script, "_", prompt],
-                         capture_output=True, text=True, timeout=120)
+                         capture_output=True, text=True, timeout=120, env=env)
     return out.stdout.strip()
 
 
 def extract_json(text):
     m = re.search(r"\{.*\}", text, re.S)
     return json.loads(m.group(0)) if m else None
+
+
+# ----------------------------------------------------- context & clarification
+
+def append_context(user, reply):
+    os.makedirs(os.path.dirname(CONTEXT_FILE), exist_ok=True)
+    with open(CONTEXT_FILE, "a") as f:
+        f.write(json.dumps({"ts": int(time.time()), "user": user[:300],
+                            "ignis": reply[:300]}) + "\n")
+
+
+def recent_context(n=6, max_age=3600):
+    out = []
+    try:
+        lines = open(CONTEXT_FILE).readlines()[-n:]
+        now = time.time()
+        for line in lines:
+            rec = json.loads(line)
+            if now - rec.get("ts", 0) < max_age:
+                out.append(rec)
+    except Exception:
+        pass
+    return out
+
+
+def clarify(text, pending=None):
+    """Repair STT damage with context via GLM turbo; ask when genuinely unclear.
+
+    Returns {"command": "..."} (possibly unchanged) or {"question": "..."}.
+    Fails open: any error means the raw text passes through untouched."""
+    parts = ["You clean up voice commands for Ignis, a controller of coding "
+             "agents. The text comes from speech-to-text and may contain "
+             "mis-recognized words. Use the context to correct it.",
+             "Known agents: claude, opencode (often misheard: 'clod', 'cloud "
+             "code', 'open cold').",
+             "Known projects: " + ", ".join(sorted(load_projects().keys()))]
+    jobs = load_jobs()[:5]
+    if jobs:
+        parts.append("Current tasks: " + "; ".join(
+            "task %d (%s on %s, %s)" % (j["id"], j.get("agent"),
+                                        j.get("project"), j.get("status"))
+            for j in jobs))
+    ctx = recent_context()
+    if ctx:
+        parts.append("Recent exchanges:\n" + "\n".join(
+            "user: %s\nignis: %s" % (c["user"], c["ignis"]) for c in ctx))
+    parts.append(
+        'Reply ONLY with JSON. If the intended command is clear (or clearly '
+        'small talk), output {"command": "<corrected command>"} — correct '
+        'obvious STT errors, otherwise keep the user\'s wording. If the '
+        'instruction is garbled, ambiguous, or missing something essential '
+        '(e.g. which project, or what the task actually is), output '
+        '{"question": "<ONE short spoken clarifying question>"}. Ask only '
+        'when you genuinely cannot proceed; never ask about small talk, '
+        'status requests, or simple controls.\n'
+        'NEVER invent specifics the user did not say — file names, feature '
+        'names, contents. If the words naming WHAT to build, write, or edit '
+        'are garbled and the context does not recover them, you MUST ask.\n'
+        'The controller understands: status reports, dispatching new tasks, '
+        'follow-up instructions to a task, reading a task\'s reply, stopping '
+        'tasks, listing projects, voicemode on/off. When the user\'s intent '
+        'clearly maps to one of these, phrase the command that way (e.g. '
+        '"I don\'t need the clock feature" while a clock task exists -> '
+        '{"command": "stop the clock task"}; "tell the clock session it '
+        'worked" -> {"command": "tell the clock task: the logic worked"}).')
+    if pending:
+        parts.append("You previously asked: %s\nAbout the command: %s\n"
+                     "The user's answer follows — produce the final combined "
+                     "command." % (pending["question"], pending["original"]))
+    parts.append('Voice text: "%s"' % text)
+    try:
+        raw = llm_cloud("\n\n".join(parts), model=CLARIFY_MODEL)
+        parsed = extract_json(raw)
+        if parsed and parsed.get("question"):
+            return {"question": str(parsed["question"])[:300]}
+        if parsed and parsed.get("command"):
+            return {"command": str(parsed["command"])}
+    except Exception as e:
+        log("clarify failed open: %s" % e)
+    return {"command": text}
+
+
+def load_clarify_pending():
+    try:
+        p = json.load(open(CLARIFY_PENDING))
+        if time.time() < p.get("expires", 0):
+            return p
+    except Exception:
+        pass
+    return None
+
+
+def save_clarify_pending(original, question):
+    with open(CLARIFY_PENDING, "w") as f:
+        json.dump({"original": original[:500], "question": question,
+                   "expires": int(time.time()) + 180}, f)
 
 
 # --------------------------------------------------------------------- router
@@ -489,11 +599,15 @@ def do_silence():
 
 def do_chat(intent, original):
     text = intent.get("text") or original
+    ctx = recent_context(4)
+    history = ("Recent exchanges:\n" + "\n".join(
+        "user: %s\nyou: %s" % (c["user"], c["ignis"]) for c in ctx) + "\n"
+        if ctx else "")
     prompt = ("You are Ignis Scientia from Final Fantasy XV, serving as the "
               "user's calm, capable majordomo for their coding agents. Reply "
               "to the user's remark in ONE or TWO short spoken sentences, in "
               "character: composed, precise, subtle dry wit, British RP. No "
-              "stage directions, no quotes.\nUser: " + text)
+              "stage directions, no quotes.\n" + history + "User: " + text)
     try:
         reply = llm_local("You are a voice assistant.", prompt,
                           temperature=0.6).strip().strip('"')
@@ -507,6 +621,30 @@ def do_chat(intent, original):
 # ----------------------------------------------------------------- entrypoint
 
 def handle(text, do_speak=True):
+    spoken_input = text
+    # Clarification layer (GLM turbo): repair STT damage using context; if the
+    # instruction is genuinely unclear, ask instead of guessing. Fails open.
+    if not FAST_PATH.match(text.strip()):
+        pending = load_clarify_pending()
+        if pending:
+            try:
+                os.remove(CLARIFY_PENDING)
+            except OSError:
+                pass
+        res = clarify(text, pending=pending)
+        if "question" in res:
+            save_clarify_pending(
+                text if not pending else "%s (answer: %s)" % (pending["original"], text),
+                res["question"])
+            log("clarify asks: %r for %r" % (res["question"], text))
+            if do_speak:
+                speak(res["question"])
+            print(res["question"])
+            append_context(spoken_input, res["question"])
+            return res["question"]
+        if res["command"].strip() and res["command"] != text:
+            log("clarified %r -> %r" % (text, res["command"]))
+            text = res["command"]
     intent = route(text)
     log("handle %r -> %s" % (text, json.dumps(intent)))
     kind = intent["intent"]
@@ -520,6 +658,7 @@ def handle(text, do_speak=True):
         # do_read speaks the message itself (summarized); don't double-speak.
         reply = do_read(intent)
         print(reply)
+        append_context(spoken_input, reply)
         return reply
     elif kind == "stop":
         reply = do_stop(intent)
@@ -538,6 +677,7 @@ def handle(text, do_speak=True):
     if do_speak:
         speak(reply)
     print(reply)
+    append_context(spoken_input, reply)
     return reply
 
 
@@ -550,6 +690,8 @@ def main(argv):
         handle(" ".join(args))
     elif cmd == "route":
         print(json.dumps(route(" ".join(args))))
+    elif cmd == "clarify":
+        print(json.dumps(clarify(" ".join(args))))
     elif cmd == "dispatch":
         opts = {}
         it = iter(args)

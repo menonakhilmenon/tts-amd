@@ -94,6 +94,17 @@ phrased; a local LLM (llama3.2:3b, cloud fallback) routes them to intents:
 
 Infrastructure:
 
+- **Clarification layer** (GLM turbo, `IGNIS_CLARIFY_MODEL`, default
+  `zai-coding-plan/glm-5-turbo`): every non-trivial command is first
+  repaired against context (known projects/agents, current tasks, recent
+  exchanges in `.voice/agents/context.jsonl`) — STT damage like "clod" →
+  claude, "tee tee es a m d" → tts-amd. If something essential is garbled
+  or missing, Ignis asks ONE clarifying question and treats the next
+  utterance as the answer (state in `.voice/agents/clarify-pending.json`,
+  3 min expiry). It never invents specifics (file/feature names). Fails
+  open: if the cloud is unreachable, the raw text passes through. Short
+  stereotyped commands ("confirm", "status report", "be quiet") skip the
+  cloud round-trip entirely.
 - **Agent registry** (`.voice/agents/registry/`): every Claude Code session
   (SessionStart/Stop/Notification/SessionEnd hooks) and OpenCode session
   (voice plugin) is tracked with status running/idle/needs_input/ended, its

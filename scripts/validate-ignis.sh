@@ -102,6 +102,22 @@ if grep -qi "lapsed" <<<"$OUT" && [ "$(jq -r .status "$PJ")" = "pending" ]; then
 else bad "confirm-lapse" "$OUT"; fi
 rm -f "$PJ" "${PJ%.json}.log"
 
+say "Clarification layer (GLM turbo, cloud)"
+R="$(python3 "$CTL" clarify "status report" 2>/dev/null)"
+if jq -e '.command' <<<"$R" >/dev/null 2>&1 && ! jq -e '.question' <<<"$R" >/dev/null 2>&1; then
+    ok "clarify-passthrough"
+else bad "clarify-passthrough" "$R"; fi
+
+R="$(python3 "$CTL" clarify "How many Claude court sessions are there" 2>/dev/null)"
+if jq -r '.command // ""' <<<"$R" | grep -qi "code"; then
+    ok "clarify-stt-fix"
+else bad "clarify-stt-fix" "$R"; fi
+
+R="$(python3 "$CTL" clarify "have claude implement the feature bob suggested at lunch" 2>/dev/null)"
+if jq -e '.question' <<<"$R" >/dev/null 2>&1; then
+    ok "clarify-asks"
+else bad "clarify-asks" "$R"; fi
+
 say "Status report composition"
 OUT="$(python3 "$CTL" handle "status report" 2>/dev/null)"
 [ -n "${OUT// /}" ] && ok "status-compose" || bad "status-compose" "empty reply"
