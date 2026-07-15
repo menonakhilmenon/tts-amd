@@ -11,7 +11,18 @@ echo "=== Phase 2: generate synthetic audio (current model) ==="
 # --bare: the A/B probe showed bare-text prompts beat the '__ignis__:'
 # prefix on the current model (31 vs 22 clean of 40, 0 vs 2 loops), so
 # v8 trains on the same bare format the deployed speak.py uses.
-$V generate_synthetic_v8.py --retry-count 3 --bare
+# The gfx1201 GPU occasionally throws a hardware exception mid-decode;
+# generation is resumable (metadata tracks done clips), so just retry.
+gen_ok=0
+for attempt in 1 2 3 4 5 6; do
+    if $V generate_synthetic_v8.py --retry-count 3 --bare; then
+        gen_ok=1
+        break
+    fi
+    echo "!! generation crashed (attempt ${attempt}), resuming in 10s..."
+    sleep 10
+done
+[ "$gen_ok" = "1" ] || { echo "generation kept crashing — giving up"; exit 1; }
 
 echo "=== Phase 3: ASR filter (strict, with loop detection) ==="
 $V filter_v8_asr.py --model medium
