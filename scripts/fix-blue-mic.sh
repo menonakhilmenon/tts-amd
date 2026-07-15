@@ -22,6 +22,10 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# Never exit leaving a hub port disabled.
+DISABLED_PORT_FILE=""
+trap '[ -n "$DISABLED_PORT_FILE" ] && echo 0 > "$DISABLED_PORT_FILE" 2>/dev/null' EXIT
+
 find_dev() {
     for d in /sys/bus/usb/devices/*/; do
         [ -f "$d/idVendor" ] || continue
@@ -129,10 +133,19 @@ method_portcycle() {
     hub_and_port "$dev"
     local pdir="/sys/bus/usb/devices/${HUB}:1.0/${HUB}-port${PORT}/disable"
     [ -f "$pdir" ] || { echo "   no sysfs port disable at $pdir"; return 1; }
+    DISABLED_PORT_FILE="$pdir"
     echo 1 > "$pdir"
     sleep 3
     echo 0 > "$pdir"
     sleep 3
+    # Verify the re-enable actually stuck — a disabled port silently ignores
+    # replugs, which is worse than the wedge we're trying to fix.
+    if [ "$(cat "$pdir")" != "0" ]; then
+        echo "   WARNING: port still disabled after re-enable, retrying"
+        echo 0 > "$pdir"
+        sleep 2
+    fi
+    [ "$(cat "$pdir")" = "0" ] && DISABLED_PORT_FILE=""
 }
 
 method_uhubctl() {
