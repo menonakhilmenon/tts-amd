@@ -19,6 +19,14 @@ if [ -z "$TEXT" ]; then
     fi
 fi
 
+# Record the session in the machine-wide agent registry (read by Ignis).
+SID="$(jq -r '.session_id // ""' <<<"$INPUT" 2>/dev/null)"
+CWD="$(jq -r '.cwd // ""' <<<"$INPUT" 2>/dev/null)"
+if [ -n "$SID" ]; then
+    "${REPO_DIR}/scripts/agent-registry.sh" upsert claude "$SID" \
+        "dir=$CWD" "status=idle" "last_message=${TEXT:0:400}" >/dev/null 2>&1 || true
+fi
+
 if [ -n "$TEXT" ]; then
     # setsid -f guarantees the child is detached into its own session before
     # this hook exits — speech must survive the claude process exiting (-p mode),

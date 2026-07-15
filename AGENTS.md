@@ -62,14 +62,52 @@ Spoken-reply integrations (all gated by `voicemode on|off`):
 voice                      # voice REPL with Claude Code (say "quit" to exit)
 voice --agent opencode     # ... with OpenCode
 voice --type               # typed input, spoken replies (mic-less)
+ignis                      # Ignis master-controller REPL (see below)
+ignis --once "<command>"   # one controller command (great for testing)
 listen                     # record until Enter, print transcript
 listen --toggle --type     # hotkey mode: toggle recording, type transcript
 transcribe file.wav        # STT any audio file
 agentspeak "long reply"    # summarize in Ignis voice + speak
 voicemode on|off|status    # global mute for all agent-speech integrations
-scripts/install-voice.sh   # (re)install hooks, plugin, hotkey, ydotoold
-scripts/validate-voice.sh  # automated end-to-end validation of all flows
+scripts/install-voice.sh   # (re)install hooks, plugin, hotkeys, ydotoold
+scripts/validate-voice.sh  # automated end-to-end validation of voice flows
+scripts/validate-ignis.sh  # automated validation of the Ignis controller
 ```
+
+### Ignis master controller
+
+`ignis` (hotkey **Meta+Alt+I**, or the `ignis` REPL) is a voice-driven
+controller for every coding agent on the machine. Commands are freely
+phrased; a local LLM (llama3.2:3b, cloud fallback) routes them to intents:
+
+| You say | It does |
+|---|---|
+| "status report" / "what's everyone doing" | Spoken summary of running tasks, sessions awaiting input, recent replies |
+| "have claude fix the tests in tts amd" | Dispatches a background `claude -p` job in that project |
+| "start an opencode task in X to ..." | Same via `opencode run` |
+| "tell task two to also update the docs" | Follow-up on that job's session |
+| "what did the claude task say" | Reads the last reply aloud (summarized) |
+| "stop task three" | Kills the job's process group |
+| "list projects" | Known projects (`~/.config/voicemode/projects` + learned from sessions) |
+| "voicemode off" / "be quiet" | Mute integrations / stop current speech |
+| anything else | Ignis answers in character |
+
+Infrastructure:
+
+- **Agent registry** (`.voice/agents/registry/`): every Claude Code session
+  (SessionStart/Stop/Notification/SessionEnd hooks) and OpenCode session
+  (voice plugin) is tracked with status running/idle/needs_input/ended, its
+  directory, and last message — Ignis's status reports cover agents you
+  started manually, not just dispatched jobs.
+- **Jobs** (`.voice/agents/jobs/job-N.json` + `.log`): dispatched tasks with
+  pid, session id, status; sessions are resumable via "tell task N ...".
+- **Permissions** (akhil's policy): dispatched claude jobs run with
+  `--permission-mode acceptEdits` (edits autonomous, commands denied). Full
+  permissions require saying "with full permissions" AND answering a spoken
+  confirmation within two minutes (two-step; the pending request lapses
+  otherwise). See `do_confirm` in `scripts/ignis-ctl.py`.
+- Completion/failure of dispatched jobs is announced by the existing Stop
+  hook / plugin speech path; failures are spoken by `ignis-job.sh` itself.
 
 ### Voice pipeline notes
 
@@ -183,6 +221,11 @@ OLLAMA_HOST=localhost:8000 ollama pull llama3.2:3b                # local summar
 | `ignisify` | Rewrites text in Ignis Scientia's voice via LLM |
 | `_speak_raw` | Low-level TTS orchestrator (starts Ollama + SNAC daemon) |
 | `voice` | Voice REPL against Claude Code or OpenCode |
+| `ignis` | Voice master controller for all agents (REPL / `--toggle` hotkey) |
+| `scripts/ignis-ctl.py` | Controller brain: intent routing, registry, job manager |
+| `scripts/ignis-job.sh` | Detached runner for dispatched agent jobs |
+| `scripts/agent-registry.sh` | Machine-wide session registry (fed by hooks/plugin) |
+| `scripts/claude-session-hook.sh` | SessionStart/End hook → registry |
 | `listen` | Mic recording + transcription (interactive / `--toggle` hotkey mode) |
 | `transcribe` | STT wrapper (auto-starts the faster-whisper daemon) |
 | `agentspeak` | Summarize an agent reply in Ignis voice + speak it |

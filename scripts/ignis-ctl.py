@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""Ignis — master controller for coding agents on this machine.
+
+Routes a spoken/typed command to an intent (local LLM first, cloud fallback),
+executes it against the agent registry and job manager, and speaks the reply
+in Ignis's voice.
+
+CLI (used by the `ignis` wrapper and the validation suite):
+  ignis-ctl.py handle "<command>"       route + execute + speak; prints reply
+  ignis-ctl.py route  "<command>"       print the routed intent JSON (debug)
+  ignis-ctl.py dispatch --agent A --project P --instruction I   direct dispatch
+  ignis-ctl.py stop-job <id>            stop a job directly
+  ignis-ctl.py jobs                     list jobs as JSON
+  ignis-ctl.py status                   print (and speak) the status report
+
+Intents: status, dispatch, send, read, stop, projects, voicemode, silence, chat.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+REPO = "/var/mnt/hdd/tts-amd"
+VOICE = os.path.join(REPO, ".voice")
+REG_DIR = os.path.join(VOICE, "agents", "registry")
+JOBS_DIR = os.path.join(VOICE, "agents", "jobs")
+PROJECTS_FILE = os.path.expanduser("~/.config/voicemode/projects")
+LOG = os.path.join(VOICE, "ignis.log")
+
+OLLAMA = os.environ.get("OLLAMA_URL", "http://localhost:8000")
+MODEL = os.environ.get("LOCAL_LLM_MODEL", "llama3.2:3b")
+
+INTENTS = {"status", "dispatch", "send", "read", "stop",
+           "projects", "voicemode", "silence", "chat", "confirm"}
+PENDING = os.path.join(VOICE, "agents", "pending.json")
+
+ROUTER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "intent": {"type": "string", "enum": sorted(INTENTS)},
+        "agent": {"type": ["string", "null"], "enum": ["claude", "opencode", None]},
+        "project": {"type": ["string", "null"]},
+        "target": {"type": ["string", "null"]},
+        "instruction": {"type": ["string", "null"]},
+        "setting": {"type": ["string", "null"], "enum": ["on", "off", None]},
+        "text": {"type": ["string", "null"]},
+        "elevated": {"type": ["boolean", "null"]},
+    },
+    "required": ["intent"],
+}
+
+ROUTER_PROMPT = """You route voice commands for Ignis, a controller of coding agents (claude and opencode) on one machine. Reply ONLY with a JSON object, no prose.
+
+Intents:
+- "status": user asks what the agents are doing, progress, anything running, a report.
+- "dispatch": start a NEW task. Fields: agent ("claude" or "opencode", null if unspecified), project (the project/directory name mentioned, null if none), instruction (the task, imperative), elevated (true ONLY if the user explicitly grants full/all permissions, e.g. "with full permissions").
+- "send": give a follow-up instruction to an EXISTING/most recent task. Fields: target (words identifying which task, null = latest), instruction.
+- "read": read out / repeat what a task or agent said. Fields: target.
+- "stop": stop/cancel/kill a task. Fields: target.
+- "projects": list known projects.
+- "voicemode": mute/unmute spoken agent replies. Fields: setting ("on"/"off").
+- "silence": stop speaking right now / be quiet.
+- "confirm": the user confirms/approves a pending request ("confirm", "yes do it", "approved").
+- "chat": anything else — greetings, questions, remarks. Fields: text (the original words).
+
+Examples:
+"what are you all working on" -> {"intent":"status"}
+"have claude add unit tests in the blog project" -> {"intent":"dispatch","agent":"claude","project":"blog","instruction":"add unit tests"}
+"start an open code task in tts amd to clean up the readme" -> {"intent":"dispatch","agent":"opencode","project":"tts amd","instruction":"clean up the readme"}
+"have claude rebase the blog repo with full permissions" -> {"intent":"dispatch","agent":"claude","project":"blog","instruction":"rebase the repo","elevated":true}
+"tell task two to also update the docs" -> {"intent":"send","target":"task two","instruction":"also update the docs"}
+"what did the claude task say" -> {"intent":"read","target":"claude"}
+"cancel the opencode task" -> {"intent":"stop","target":"opencode"}
+"stop task three" -> {"intent":"stop","target":"task three"}
+"what projects do you know" -> {"intent":"projects"}
+"mute the agents" -> {"intent":"voicemode","setting":"off"}
+"be quiet" -> {"intent":"silence"}
+"confirm" -> {"intent":"confirm"}
+"yes go ahead" -> {"intent":"confirm"}
+"good morning ignis" -> {"intent":"chat","text":"good morning ignis"}
+"""
+
+WORD_NUMS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+             "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+             "to": 2, "too": 2, "for": 4}  # common STT homophones
+
+
+def log(msg):
+    os.makedirs(VOICE, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write("[%s] %s\n" % (time.strftime("%F %T"), msg))
+
+
+# ---------------------------------------------------------------- LLM helpers
+
+def llm_local(system, user, schema=None, temperature=0.0, timeout=45):
+    body = {
+        "model": MODEL,
+        "stream": False,
+        "options": {"temperature": temperature},
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": user}],
+    }
+    if schema:
+        body["format"] = schema
+    req = urllib.request.Request(
+        OLLAMA + "/api/chat", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())["message"]["content"]
+
+
+def llm_cloud(prompt):
+    script = 'source "%s/scripts/llm.sh"; llm_run "$1"' % REPO
+    out = subprocess.run(["bash", "-c", script, "_", prompt],
+                         capture_output=True, text=True, timeout=120)
+    return out.stdout.strip()
+
+
+def extract_json(text):
+    m = re.search(r"\{.*\}", text, re.S)
+    return json.loads(m.group(0)) if m else None
+
+
+# --------------------------------------------------------------------- router
+
+def route(text):
+    user = 'Command: "%s"' % text
+    try:
+        parsed = json.loads(llm_local(ROUTER_PROMPT, user, schema=ROUTER_SCHEMA))
+        if parsed.get("intent") in INTENTS:
+            return parsed
+        raise ValueError("bad intent")
+    except Exception as e:
+        log("local route failed (%s), trying cloud" % e)
+    try:
+        parsed = extract_json(llm_cloud(ROUTER_PROMPT + "\n" + user))
+        if parsed and parsed.get("intent") in INTENTS:
+            return parsed
+    except Exception as e:
+        log("cloud route failed (%s)" % e)
+    return {"intent": "chat", "text": text}
+
+
+# ------------------------------------------------------------------- speaking
+
+def speak(text, summarize=False):
+    """Speak as Ignis. summarize=True routes long agent output through the
+    agentspeak condenser; otherwise the text is spoken verbatim."""
+    if os.environ.get("IGNIS_NO_SPEAK"):
+        log("(no-speak) %s" % text[:120])
+        return
+    args = [os.path.join(REPO, "agentspeak"), "--force", "--source", "ignis"]
+    if not summarize:
+        args.append("--raw")
+    args += ["--", text]
+    try:
+        subprocess.run(args, capture_output=True, timeout=300)
+    except Exception as e:
+        log("speak failed: %s" % e)
+
+
+# ----------------------------------------------------------- registry & jobs
+
+def load_registry():
+    out = []
+    if os.path.isdir(REG_DIR):
+        for f in os.listdir(REG_DIR):
+            if f.endswith(".json"):
+                try:
+                    out.append(json.load(open(os.path.join(REG_DIR, f))))
+                except Exception:
+                    pass
+    return out
+
+
+def load_jobs():
+    out = []
+    if os.path.isdir(JOBS_DIR):
+        for f in os.listdir(JOBS_DIR):
+            if re.fullmatch(r"job-\d+\.json", f):
+                try:
+                    out.append(json.load(open(os.path.join(JOBS_DIR, f))))
+                except Exception:
+                    pass
+    out.sort(key=lambda j: j.get("updated", j.get("started", 0)), reverse=True)
+    return out
+
+
+def job_path(jid):
+    return os.path.join(JOBS_DIR, "job-%d.json" % int(jid))
+
+
+def save_job(job):
+    os.makedirs(JOBS_DIR, exist_ok=True)
+    p = job_path(job["id"])
+    with open(p + ".tmp", "w") as f:
+        json.dump(job, f, indent=1)
+    os.replace(p + ".tmp", p)
+    return p
+
+
+def next_job_id():
+    return max([j["id"] for j in load_jobs()] or [0]) + 1
+
+
+# ------------------------------------------------------------------- projects
+
+def norm(s):
+    return re.sub(r"[^a-z0-9 ]", " ", (s or "").lower()).split()
+
+
+def load_projects():
+    projects = {}  # name -> dir
+    if os.path.isfile(PROJECTS_FILE):
+        for line in open(PROJECTS_FILE):
+            line = line.strip()
+            if line and "\t" in line and not line.startswith("#"):
+                name, d = line.split("\t", 1)
+                if os.path.isdir(d):
+                    projects[name] = d
+    # Learn from wherever agents have been seen working.
+    for rec in load_registry() + load_jobs():
+        d = rec.get("dir", "")
+        if d and os.path.isdir(d):
+            projects.setdefault(os.path.basename(d.rstrip("/")), d)
+    return projects
+
+
+def resolve_project(name):
+    """Fuzzy-match a spoken project name; returns (display_name, dir) or None."""
+    if not name:
+        return None
+    projects = load_projects()
+    want = set(norm(name)) | {"".join(norm(name))}
+    best, best_score = None, 0
+    for pname, pdir in projects.items():
+        have = set(norm(pname)) | {"".join(norm(pname))}
+        score = len(want & have)
+        # substring match on the squashed names catches "tts amd" ~ "tts-amd"
+        if "".join(norm(name)) and "".join(norm(name)) in "".join(norm(pname)):
+            score += 2
+        if score > best_score:
+            best, best_score = (pname, pdir), score
+    return best if best_score > 0 else None
+
+
+# ---------------------------------------------------------------- job control
+
+def resolve_job_target(target):
+    """Find the job the user means. Returns a job dict or None."""
+    jobs = load_jobs()
+    if not jobs:
+        return None
+    if not target or target in ("latest", "last"):
+        running = [j for j in jobs if j.get("status") == "running"]
+        return (running or jobs)[0]
+    words = norm(target)
+    # explicit number ("task 3" / "task three")
+    for w in words:
+        n = int(w) if w.isdigit() else WORD_NUMS.get(w)
+        if n is not None and os.path.isfile(job_path(n)):
+            return json.load(open(job_path(n)))
+    cands = jobs
+    if "claude" in words:
+        cands = [j for j in cands if j.get("agent") == "claude"] or cands
+    if "opencode" in words or ("open" in words and "code" in words):
+        cands = [j for j in cands if j.get("agent") == "opencode"] or cands
+    squashed = "".join(words)
+    scored = []
+    for j in cands:
+        pwords = set(norm(j.get("project", ""))) | set(norm(os.path.basename(j.get("dir", ""))))
+        score = len(set(words) & pwords)
+        if squashed and squashed in "".join(sorted(pwords)):
+            score += 1
+        scored.append((score, j))
+    scored.sort(key=lambda t: (t[0], t[1].get("updated", 0)), reverse=True)
+    return scored[0][1] if scored else None
+
+
+def set_pending(job_id, continue_text):
+    with open(PENDING, "w") as f:
+        json.dump({"job_id": job_id, "continue": continue_text,
+                   "expires": int(time.time()) + 120}, f)
+
+
+def do_confirm():
+    try:
+        p = json.load(open(PENDING))
+    except Exception:
+        return "There is nothing awaiting confirmation."
+    try:
+        os.remove(PENDING)
+    except OSError:
+        pass
+    if time.time() > p.get("expires", 0):
+        return "That request has lapsed — do issue it again."
+    try:
+        job = json.load(open(job_path(p["job_id"])))
+    except Exception:
+        return "The pending task seems to have vanished. Do issue it again."
+    job["perm"] = "full"
+    job["status"] = "starting"
+    job["updated"] = int(time.time())
+    spawn_job(job, continue_text=p.get("continue"))
+    log("confirmed elevated job %d" % job["id"])
+    return "Confirmed. Task %d proceeds with full permissions." % job["id"]
+
+
+def spawn_job(job, continue_text=None):
+    path = save_job(job)
+    args = [os.path.join(REPO, "scripts", "ignis-job.sh"), path]
+    if continue_text is not None:
+        args += ["continue", continue_text]
+    logf = open(os.path.splitext(path)[0] + ".log", "a")
+    subprocess.Popen(args, start_new_session=True, stdout=logf, stderr=logf,
+                     stdin=subprocess.DEVNULL)
+
+
+# ------------------------------------------------------------------ intents
+
+def do_dispatch(intent):
+    instruction = (intent.get("instruction") or "").strip()
+    if not instruction:
+        return "I need to know what the task is. Do say it again with the instruction."
+    agent = intent.get("agent") or "claude"
+    proj = resolve_project(intent.get("project"))
+    if proj is None:
+        if intent.get("project"):
+            return ("I do not know a project called %s. Ask me to list projects."
+                    % intent["project"])
+        proj = ("tts-amd", REPO)
+    name, d = proj
+    jid = next_job_id()
+    # Permission policy (akhil, 2026-07-15): tasks may edit files autonomously
+    # (acceptEdits); full permissions require the two-step spoken confirmation
+    # below — never granted directly off one routed utterance.
+    job = {"id": jid, "agent": agent, "project": name, "dir": d,
+           "prompt": instruction, "status": "starting", "perm": "edits",
+           "started": int(time.time()), "updated": int(time.time())}
+    if intent.get("elevated"):
+        job["status"] = "pending"
+        save_job(job)
+        set_pending(jid, None)
+        return ("Task %d — %s on %s — would run with FULL permissions: edits "
+                "and commands, unattended. The task: %s. Say 'confirm' within "
+                "two minutes to proceed." % (jid, agent, name, instruction))
+    spawn_job(job)
+    log("dispatch job %d: %s @ %s: %s" % (jid, agent, name, instruction))
+    return ("Very well. Task %d — %s on %s. I shall report when it is done."
+            % (jid, agent, name))
+
+
+def do_send(intent):
+    instruction = (intent.get("instruction") or "").strip()
+    if not instruction:
+        return "What shall I tell it? Do repeat the instruction."
+    job = resolve_job_target(intent.get("target"))
+    if job is None:
+        return "I have no tasks on record to send that to."
+    if job.get("status") == "running":
+        return ("Task %d is still at work. Wait for it to finish, or stop it first."
+                % job["id"])
+    job["updated"] = int(time.time())
+    if intent.get("elevated"):
+        job["status"] = "pending"
+        save_job(job)
+        set_pending(job["id"], instruction)
+        return ("That follow-up on task %d would run with FULL permissions. "
+                "Say 'confirm' within two minutes to proceed." % job["id"])
+    job["status"] = "starting"
+    spawn_job(job, continue_text=instruction)
+    return "Understood. Passing that along to task %d on %s." % (job["id"], job.get("project", "?"))
+
+
+def do_read(intent):
+    job = resolve_job_target(intent.get("target"))
+    msg = None
+    label = None
+    if job and job.get("last_message"):
+        msg, label = job["last_message"], "task %d" % job["id"]
+    else:
+        sessions = [s for s in load_registry() if s.get("last_message")]
+        sessions.sort(key=lambda s: s.get("updated", 0), reverse=True)
+        if sessions:
+            s = sessions[0]
+            msg = s["last_message"]
+            label = "the %s session in %s" % (s.get("kind", "agent"),
+                                              os.path.basename(s.get("dir", "?")) or "?")
+    if not msg:
+        return "There is nothing on record to read back yet."
+    speak(msg, summarize=True)
+    return "From %s: %s" % (label, msg[:500])
+
+
+def do_stop(intent):
+    job = resolve_job_target(intent.get("target"))
+    if job is None:
+        return "I have no tasks on record."
+    if job.get("status") != "running" or not job.get("pid"):
+        return "Task %d is not running — nothing to stop." % job["id"]
+    try:
+        os.killpg(int(job["pid"]), 15)
+        time.sleep(1)
+        try:
+            os.killpg(int(job["pid"]), 9)
+        except ProcessLookupError:
+            pass
+    except ProcessLookupError:
+        pass
+    except Exception as e:
+        return "I could not stop task %d: %s" % (job["id"], e)
+    job["status"] = "stopped"
+    job["updated"] = int(time.time())
+    save_job(job)
+    return "Done. Task %d has been stopped." % job["id"]
+
+
+def gather_status_facts():
+    now = time.time()
+    jobs = load_jobs()
+    facts = []
+    for j in jobs:
+        age = int((now - j.get("updated", now)) / 60)
+        if j.get("status") in ("running", "starting"):
+            facts.append("Task %d (%s on %s) is running for %d minutes: %s"
+                         % (j["id"], j["agent"], j.get("project", "?"), age,
+                            j.get("prompt", "")[:80]))
+        elif j.get("status") == "pending" and now - j.get("updated", 0) < 300:
+            facts.append("Task %d is awaiting the user's confirmation for full permissions"
+                         % j["id"])
+        elif now - j.get("updated", 0) < 3600:
+            facts.append("Task %d (%s on %s) finished %d minutes ago with status %s"
+                         % (j["id"], j["agent"], j.get("project", "?"), age,
+                            j.get("status")))
+    for s in load_registry():
+        age_s = now - s.get("updated", 0)
+        proj = os.path.basename(s.get("dir", "").rstrip("/")) or "unknown project"
+        if s.get("status") == "needs_input" and age_s < 4 * 3600:
+            facts.append("A %s session in %s is waiting for the user's input"
+                         % (s.get("kind"), proj))
+        elif s.get("status") == "running" and age_s < 8 * 3600:
+            facts.append("A %s session in %s is active" % (s.get("kind"), proj))
+        elif s.get("status") == "idle" and age_s < 1800:
+            facts.append("A %s session in %s replied %d minutes ago"
+                         % (s.get("kind"), proj, int(age_s / 60)))
+    return facts
+
+
+def do_status():
+    facts = gather_status_facts()
+    if not facts:
+        return "All is quiet. No tasks running, nothing awaiting your attention."
+    prompt = ("You are Ignis Scientia: composed, precise, dry wit, British RP. "
+              "Give a spoken status report of these coding-agent facts in at "
+              "most three short sentences. No markdown, no lists, no quotes. "
+              "Facts:\n" + "\n".join(facts))
+    try:
+        text = llm_local("You produce short spoken reports.", prompt,
+                         temperature=0.4).strip()
+        if text:
+            return text.strip('"')
+    except Exception as e:
+        log("status LLM failed: %s" % e)
+    return " ".join(facts[:3]) + "."
+
+
+def do_projects():
+    names = sorted(load_projects().keys())
+    if not names:
+        return "I know no projects yet. Dispatch a task or run an agent somewhere first."
+    return "I know these projects: %s." % ", ".join(names)
+
+
+def do_voicemode(intent):
+    setting = intent.get("setting") or "on"
+    subprocess.run([os.path.join(REPO, "voicemode"), setting], capture_output=True)
+    return ("Voice mode is on. The agents may speak."
+            if setting == "on" else "Very well — the agents are muted.")
+
+
+def do_silence():
+    subprocess.run(["pkill", "-f", "paplay"], capture_output=True)
+    return "(silenced)"
+
+
+def do_chat(intent, original):
+    text = intent.get("text") or original
+    prompt = ("You are Ignis Scientia from Final Fantasy XV, serving as the "
+              "user's calm, capable majordomo for their coding agents. Reply "
+              "to the user's remark in ONE or TWO short spoken sentences, in "
+              "character: composed, precise, subtle dry wit, British RP. No "
+              "stage directions, no quotes.\nUser: " + text)
+    try:
+        reply = llm_local("You are a voice assistant.", prompt,
+                          temperature=0.6).strip().strip('"')
+        if reply:
+            return reply
+    except Exception as e:
+        log("chat LLM failed: %s" % e)
+    return "At your service."
+
+
+# ----------------------------------------------------------------- entrypoint
+
+def handle(text, do_speak=True):
+    intent = route(text)
+    log("handle %r -> %s" % (text, json.dumps(intent)))
+    kind = intent["intent"]
+    if kind == "status":
+        reply = do_status()
+    elif kind == "dispatch":
+        reply = do_dispatch(intent)
+    elif kind == "send":
+        reply = do_send(intent)
+    elif kind == "read":
+        # do_read speaks the message itself (summarized); don't double-speak.
+        reply = do_read(intent)
+        print(reply)
+        return reply
+    elif kind == "stop":
+        reply = do_stop(intent)
+    elif kind == "projects":
+        reply = do_projects()
+    elif kind == "voicemode":
+        reply = do_voicemode(intent)
+    elif kind == "confirm":
+        reply = do_confirm()
+    elif kind == "silence":
+        reply = do_silence()
+        print(reply)
+        return reply
+    else:
+        reply = do_chat(intent, text)
+    if do_speak:
+        speak(reply)
+    print(reply)
+    return reply
+
+
+def main(argv):
+    if not argv:
+        print(__doc__)
+        return 1
+    cmd, args = argv[0], argv[1:]
+    if cmd == "handle":
+        handle(" ".join(args))
+    elif cmd == "route":
+        print(json.dumps(route(" ".join(args))))
+    elif cmd == "dispatch":
+        opts = {}
+        it = iter(args)
+        for a in it:
+            if a.startswith("--"):
+                opts[a[2:]] = next(it, "")
+        print(do_dispatch({"intent": "dispatch", "agent": opts.get("agent"),
+                           "project": opts.get("project"),
+                           "instruction": opts.get("instruction")}))
+    elif cmd == "stop-job":
+        print(do_stop({"intent": "stop", "target": args[0] if args else None}))
+    elif cmd == "jobs":
+        print(json.dumps(load_jobs(), indent=1))
+    elif cmd == "status":
+        reply = do_status()
+        speak(reply)
+        print(reply)
+    else:
+        print(__doc__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

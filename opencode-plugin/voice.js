@@ -9,6 +9,7 @@
 //   - agentspeak itself honours the global `voicemode on|off` toggle.
 
 const AGENTSPEAK = "/var/mnt/hdd/tts-amd/agentspeak";
+const REGISTRY = "/var/mnt/hdd/tts-amd/scripts/agent-registry.sh";
 
 export const VoiceSpeakPlugin = async ({ client, $ }) => {
   if (process.env.OPENCODE_TTS_DISABLE) return {};
@@ -38,6 +39,12 @@ export const VoiceSpeakPlugin = async ({ client, $ }) => {
           .join("\n")
           .trim();
         if (!text) return;
+
+        // Track the session in the machine-wide agent registry (read by Ignis).
+        const dir = s.data.directory || "";
+        await $`${REGISTRY} upsert opencode ${info.sessionID} ${"dir=" + dir} ${"status=idle"} ${"last_message=" + text.slice(0, 400)}`
+          .quiet()
+          .nothrow();
 
         // Fire and forget via setsid -f: the 20-30s TTS pipeline must not
         // block the event bus, and must survive short-lived `opencode run`

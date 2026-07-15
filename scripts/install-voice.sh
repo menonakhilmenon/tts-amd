@@ -11,11 +11,14 @@ SETTINGS="${HOME}/.claude/settings.json"
 [ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
 cp "$SETTINGS" "${SETTINGS}.bak-voice"
 jq --arg stop "${REPO_DIR}/scripts/claude-stop-hook.sh" \
-   --arg notif "${REPO_DIR}/scripts/claude-notification-hook.sh" '
+   --arg notif "${REPO_DIR}/scripts/claude-notification-hook.sh" \
+   --arg sess "${REPO_DIR}/scripts/claude-session-hook.sh" '
   .hooks = ((.hooks // {}) + {
     "Stop": [{"hooks": [{"type": "command", "command": $stop, "async": true, "timeout": 180}]}],
     "Notification": [{"matcher": "permission_prompt|idle_prompt|agent_needs_input",
-                      "hooks": [{"type": "command", "command": $notif, "async": true, "timeout": 120}]}]
+                      "hooks": [{"type": "command", "command": $notif, "async": true, "timeout": 120}]}],
+    "SessionStart": [{"hooks": [{"type": "command", "command": $sess, "async": true, "timeout": 30}]}],
+    "SessionEnd": [{"hooks": [{"type": "command", "command": $sess, "async": true, "timeout": 30}]}]
   })' "$SETTINGS" > "${SETTINGS}.tmp" && mv "${SETTINGS}.tmp" "$SETTINGS"
 echo "   installed (backup at ${SETTINGS}.bak-voice)"
 
@@ -55,6 +58,29 @@ Terminal=false
 EOF
 kbuildsycoca6 2>/dev/null || true
 echo "   desktop file written; shortcut registers live via ksycoca"
+
+echo "== KDE global hotkey (Meta+Alt+I -> ignis --toggle)"
+cat > "${HOME}/.local/share/applications/net.local.ignis.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Ignis Voice Controller
+Comment=Toggle recording; the transcript is handled by the Ignis agent controller
+Exec=${REPO_DIR}/ignis --toggle
+X-KDE-Shortcuts=Meta+Alt+I
+NoDisplay=true
+StartupNotify=false
+Terminal=false
+EOF
+kbuildsycoca6 2>/dev/null || true
+echo "   desktop file written; shortcut registers live via ksycoca"
+
+echo "== Ignis controller state"
+mkdir -p "${REPO_DIR}/.voice/agents/registry" "${REPO_DIR}/.voice/agents/jobs"
+mkdir -p "${HOME}/.config/voicemode"
+if [ ! -f "${HOME}/.config/voicemode/projects" ]; then
+    printf 'tts-amd\t%s\n' "${REPO_DIR}" > "${HOME}/.config/voicemode/projects"
+    echo "   seeded ~/.config/voicemode/projects (name<TAB>dir per line)"
+fi
 
 echo "== voicemode default"
 "${REPO_DIR}/voicemode" on

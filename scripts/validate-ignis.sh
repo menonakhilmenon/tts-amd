@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Automated validation of the Ignis master controller.
+#
+#   scripts/validate-ignis.sh            full suite (dispatches real agent jobs)
+#   scripts/validate-ignis.sh --quick    skip the slow agent round-trips
+#
+# Most checks run with IGNIS_NO_SPEAK=1; the final check exercises real speech.
+set -uo pipefail
+
+REPO_DIR="/var/mnt/hdd/tts-amd"
+CTL="${REPO_DIR}/scripts/ignis-ctl.py"
+JOBS_DIR="${REPO_DIR}/.voice/agents/jobs"
+REG_DIR="${REPO_DIR}/.voice/agents/registry"
+SPEAK_LOG="${REPO_DIR}/.voice/agentspeak.log"
+QUICK=0
+[ "${1:-}" = "--quick" ] && QUICK=1
+
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+bad()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s — %s\n' "$1" "$2"; }
+say()  { printf '\033[1m== %s\033[0m\n' "$1"; }
+
+export IGNIS_NO_SPEAK=1
+
+say "Intent routing (local LLM)"
+R="$(python3 "$CTL" route "what are my agents up to" 2>/dev/null)"
+[ "$(jq -r .intent <<<"$R")" = "status" ] \
+    && ok "route-status" || bad "route-status" "$R"
+
+R="$(python3 "$CTL" route "have claude write a haiku in tts amd" 2>/dev/null)"
+if [ "$(jq -r .intent <<<"$R")" = "dispatch" ] && [ "$(jq -r .agent <<<"$R")" = "claude" ] \
+    && jq -r '.project // ""' <<<"$R" | grep -qi "tts"; then
+    ok "route-dispatch"
+else bad "route-dispatch" "$R"; fi
+
+R="$(python3 "$CTL" route "stop task three" 2>/dev/null)"
+[ "$(jq -r .intent <<<"$R")" = "stop" ] \
+    && ok "route-stop" || bad "route-stop" "$R"
+
+R="$(python3 "$CTL" route "delete old branches in tts amd with full permissions" 2>/dev/null)"
+[ "$(jq -r '.elevated // false' <<<"$R")" = "true" ] \
+    && ok "route-elevated" || bad "route-elevated" "$R"
+
+R="$(python3 "$CTL" route "good evening ignis" 2>/dev/null)"
+[ "$(jq -r .intent <<<"$R")" = "chat" ] \
+    && ok "route-chat" || bad "route-chat" "$R"
+
+say "Agent registry"
+"${REPO_DIR}/scripts/agent-registry.sh" upsert testkind ses-123 "dir=/tmp" "status=idle" "last_message=hello there"
+if "${REPO_DIR}/scripts/agent-registry.sh" list \
+    | jq -e '.[] | select(.kind == "testkind" and .session_id == "ses-123" and .status == "idle")' >/dev/null; then
+    ok "registry-roundtrip"
+else bad "registry-roundtrip" "record not found after upsert"; fi
+rm -f "${REG_DIR}/testkind-ses-123.json"
+
+say "Claude hooks feed the registry"
+printf '{"session_id":"validate-reg","cwd":"/tmp","last_assistant_message":"registry test reply"}' \
+    | VOICEMODE_TEST=1 bash "${REPO_DIR}/scripts/claude-stop-hook.sh" >/dev/null 2>&1
+if [ -f "${REG_DIR}/claude-validate-reg.json" ] \
+    && [ "$(jq -r .status "${REG_DIR}/claude-validate-reg.json")" = "idle" ]; then
+    ok "stop-hook-registry"
+else bad "stop-hook-registry" "no registry record from stop hook"; fi
+rm -f "${REG_DIR}/claude-validate-reg.json"
+
+printf '{"session_id":"validate-reg2","cwd":"/tmp","hook_event_name":"SessionStart"}' \
+    | bash "${REPO_DIR}/scripts/claude-session-hook.sh" >/dev/null 2>&1
+if [ "$(jq -r .status "${REG_DIR}/claude-validate-reg2.json" 2>/dev/null)" = "running" ]; then
+    ok "session-hook-registry"
+else bad "session-hook-registry" "no running record from SessionStart hook"; fi
+rm -f "${REG_DIR}/claude-validate-reg2.json"
+
+say "Job stop mechanics"
+mkdir -p "$JOBS_DIR"
+setsid sleep 300 &
+SLPID=$!
+cat > "${JOBS_DIR}/job-9999.json" <<EOF
+{"id": 9999, "agent": "claude", "project": "validate", "dir": "/tmp",
+ "prompt": "fake", "status": "running", "pid": ${SLPID},
+ "started": $(date +%s), "updated": $(date +%s)}
+EOF
+OUT="$(python3 "$CTL" stop-job 9999 2>/dev/null)"
+sleep 1
+if ! kill -0 "$SLPID" 2>/dev/null \
+    && [ "$(jq -r .status "${JOBS_DIR}/job-9999.json")" = "stopped" ]; then
+    ok "job-stop"
+else bad "job-stop" "$OUT (pid alive: $(kill -0 "$SLPID" 2>/dev/null && echo yes || echo no))"; fi
+rm -f "${JOBS_DIR}/job-9999.json" "${JOBS_DIR}/job-9999.log"
+
+say "Elevated dispatch requires confirmation"
+OUT="$(python3 "$CTL" handle "have claude delete stale branches in tts amd with full permissions" 2>/dev/null)"
+PJ="$(ls -t "$JOBS_DIR"/job-*.json 2>/dev/null | head -1)"
+if grep -qi "full permissions" <<<"$OUT" && [ -n "$PJ" ] \
+    && [ "$(jq -r .status "$PJ")" = "pending" ] && [ "$(jq -r .perm "$PJ")" = "edits" ]; then
+    ok "elevated-pending"
+else bad "elevated-pending" "$OUT"; fi
+# Expire the pending request and check confirm refuses it (never actually runs).
+jq '.expires = 1' "${REPO_DIR}/.voice/agents/pending.json" > "${REPO_DIR}/.voice/agents/pending.json.tmp" \
+    && mv "${REPO_DIR}/.voice/agents/pending.json.tmp" "${REPO_DIR}/.voice/agents/pending.json"
+OUT="$(python3 "$CTL" handle "confirm" 2>/dev/null)"
+if grep -qi "lapsed" <<<"$OUT" && [ "$(jq -r .status "$PJ")" = "pending" ]; then
+    ok "confirm-lapse"
+else bad "confirm-lapse" "$OUT"; fi
+rm -f "$PJ" "${PJ%.json}.log"
+
+say "Status report composition"
+OUT="$(python3 "$CTL" handle "status report" 2>/dev/null)"
+[ -n "${OUT// /}" ] && ok "status-compose" || bad "status-compose" "empty reply"
+
+say "Chat persona"
+OUT="$(python3 "$CTL" handle "good evening ignis" 2>/dev/null)"
+[ -n "${OUT// /}" ] && ok "chat-reply" || bad "chat-reply" "empty reply"
+
+if [ "$QUICK" -eq 0 ]; then
+    say "End-to-end dispatch (claude, real agent call)"
+    OUT="$(python3 "$CTL" dispatch --agent claude --project tts-amd \
+        --instruction "Reply with exactly the single word: pong" 2>/dev/null)"
+    JID="$(grep -o 'Task [0-9]*' <<<"$OUT" | grep -o '[0-9]*' | head -1)"
+    if [ -z "$JID" ]; then
+        bad "dispatch-e2e" "no job id in: $OUT"
+    else
+        JF="${JOBS_DIR}/job-${JID}.json"
+        ST=""
+        for _ in $(seq 1 60); do
+            ST="$(jq -r .status "$JF" 2>/dev/null)"
+            [ "$ST" = "done" ] || [ "$ST" = "failed" ] && break
+            sleep 3
+        done
+        if [ "$ST" = "done" ] && jq -r .last_message "$JF" | grep -qi "pong"; then
+            ok "dispatch-e2e (job $JID)"
+        else
+            bad "dispatch-e2e" "status=$ST msg=$(jq -r '.last_message // .error // ""' "$JF" | head -c 120)"
+        fi
+        rm -f "$JF" "${JOBS_DIR}/job-${JID}.log"
+    fi
+
+    say "Spoken reply (real speech, requires TTS stack)"
+    BEFORE="$(wc -l < "$SPEAK_LOG" 2>/dev/null || echo 0)"
+    OUT="$(env -u IGNIS_NO_SPEAK "${REPO_DIR}/ignis" --once "status report" 2>/dev/null)"
+    AFTER="$(wc -l < "$SPEAK_LOG" 2>/dev/null || echo 0)"
+    if [ -n "${OUT// /}" ] && [ "$AFTER" -gt "$BEFORE" ]; then
+        ok "ignis-speaks"
+    else bad "ignis-speaks" "out='$(head -c 80 <<<"$OUT")' log ${BEFORE}->${AFTER}"; fi
+fi
+
+echo
+printf '\033[1mResult: %d passed, %d failed\033[0m\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Ignis — voice master controller for the coding agents on this machine.
+#
+#   ignis                     voice REPL (speak a command, hear the reply;
+#                             say "dismissed" to exit)
+#   ignis --type              typed REPL (mic-less)
+#   ignis --once "<text>"     handle one command and exit
+#   ignis --route "<text>"    show how a command would be routed (debug)
+#   ignis --toggle            hotkey mode (Meta+Alt+I): toggle recording,
+#                             the transcript is handled by the controller
+#   ignis --handle "<text>"   internal: handle + desktop-notify the reply
+#
+# Commands Ignis understands (freely phrased): status reports, dispatching
+# tasks ("have claude fix the tests in tts amd"), follow-ups ("tell task two
+# to ..."), reading replies, stopping tasks, listing projects, voicemode
+# on/off, "be quiet", and general chat.
+set -euo pipefail
+
+REPO_DIR="/var/mnt/hdd/tts-amd"
+CTL="${REPO_DIR}/scripts/ignis-ctl.py"
+
+case "${1:-}" in
+    --toggle)
+        exec env LISTEN_NAME=ignis "${REPO_DIR}/listen" --toggle --notify \
+            --exec "${REPO_DIR}/ignis --handle"
+        ;;
+    --handle)
+        shift
+        REPLY="$(python3 "$CTL" handle "$*" 2>>"${REPO_DIR}/.voice/ignis.log" || true)"
+        [ -n "$REPLY" ] && notify-send -a "ignis" "Ignis" "$REPLY" 2>/dev/null || true
+        exit 0
+        ;;
+    --once)
+        shift
+        exec python3 "$CTL" handle "$*"
+        ;;
+    --route)
+        shift
+        exec python3 "$CTL" route "$*"
+        ;;
+    --type)
+        TYPE_MODE=1
+        ;;
+    -h|--help)
+        grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -17; exit 0
+        ;;
+    "")
+        TYPE_MODE=0
+        ;;
+    *)
+        echo "Unknown option: $1" >&2; exit 1
+        ;;
+esac
+
+echo "Ignis at your service — say or type 'dismissed' to end."
+[ "$TYPE_MODE" -eq 0 ] && echo "Press Enter to stop each recording."
+
+while true; do
+    if [ "$TYPE_MODE" -eq 1 ]; then
+        printf '\n\033[1myou>\033[0m ' >&2
+        IFS= read -r TEXT </dev/tty || break
+    else
+        echo "" >&2
+        TEXT="$(LISTEN_NAME=ignis "${REPO_DIR}/listen" 2> >(sed 's/^/  /' >&2))" || break
+    fi
+    TEXT="${TEXT#"${TEXT%%[![:space:]]*}"}"
+    [ -z "$TEXT" ] && { echo "  (heard nothing)" >&2; continue; }
+    printf '\033[36myou:\033[0m %s\n' "$TEXT"
+    case "${TEXT,,}" in
+        dismissed|dismissed.|quit|quit.|exit|exit.|goodbye|goodbye.) break ;;
+    esac
+    printf '\033[35mignis:\033[0m '
+    python3 "$CTL" handle "$TEXT" || echo "(that went awry — check .voice/ignis.log)"
+done
+
+echo "Until next time."

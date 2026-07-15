@@ -7,15 +7,23 @@
 #   listen --type          deliver transcript as keystrokes (ydotool)
 #   listen --copy          deliver transcript to clipboard (wl-copy)
 #   listen --notify        show transcript in a desktop notification
+#   listen --exec "<cmd>"  run <cmd> "<transcript>" detached (e.g. ignis)
 #   listen --stdout        print transcript to stdout (default)
 #
-# Delivery flags combine. Recording state lives in $VOICE_DIR.
+# Delivery flags combine. Recording state lives in $VOICE_DIR; LISTEN_NAME
+# names the state files so independent hotkeys (dictation vs ignis) don't
+# trample each other's toggle recordings.
 set -euo pipefail
 
 REPO_DIR="/var/mnt/hdd/tts-amd"
 VOICE_DIR="${REPO_DIR}/.voice"
-PIDFILE="${VOICE_DIR}/record.pid"
-WAVFILE="${VOICE_DIR}/last-recording.wav"
+NAME="${LISTEN_NAME:-record}"
+PIDFILE="${VOICE_DIR}/${NAME}.pid"
+if [ "$NAME" = "record" ]; then
+    WAVFILE="${VOICE_DIR}/last-recording.wav"
+else
+    WAVFILE="${VOICE_DIR}/${NAME}-recording.wav"
+fi
 mkdir -p "${VOICE_DIR}"
 
 TOGGLE=0
@@ -23,6 +31,7 @@ DO_TYPE=0
 DO_COPY=0
 DO_NOTIFY=0
 DO_STDOUT=0
+EXEC_CMD=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -31,13 +40,14 @@ while [ $# -gt 0 ]; do
         --copy)   DO_COPY=1; shift ;;
         --notify) DO_NOTIFY=1; shift ;;
         --stdout) DO_STDOUT=1; shift ;;
-        -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -14; exit 0 ;;
+        --exec)   EXEC_CMD="$2"; shift 2 ;;
+        -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -15; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
 
 # Default delivery: stdout
-if [ "$DO_TYPE" -eq 0 ] && [ "$DO_COPY" -eq 0 ] && [ "$DO_NOTIFY" -eq 0 ]; then
+if [ "$DO_TYPE" -eq 0 ] && [ "$DO_COPY" -eq 0 ] && [ "$DO_NOTIFY" -eq 0 ] && [ -z "$EXEC_CMD" ]; then
     DO_STDOUT=1
 fi
 
@@ -91,6 +101,11 @@ deliver() {
     if [ "$DO_TYPE" -eq 1 ]; then
         export YDOTOOL_SOCKET="${YDOTOOL_SOCKET:-/run/user/$(id -u)/.ydotool_socket}"
         ydotool type -- "$text"
+    fi
+    if [ -n "$EXEC_CMD" ]; then
+        # Detached: the handler may talk to LLMs and speak — must not block
+        # or die with the hotkey invocation.
+        setsid -f bash -c "$EXEC_CMD \"\$1\"" _ "$text" >/dev/null 2>&1 </dev/null
     fi
     return 0
 }

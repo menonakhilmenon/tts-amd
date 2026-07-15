@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Runs one Ignis-dispatched agent job to completion and records the outcome.
+# Spawned detached (own session) by ignis-ctl.py:
+#
+#   ignis-job.sh <jobfile.json>                 run the job's prompt
+#   ignis-job.sh <jobfile.json> continue "..."  follow-up on the job's session
+#
+# Completion is announced by the existing voice integrations (Claude Stop
+# hook / OpenCode plugin); this script only speaks on failure.
+set -uo pipefail
+export PATH="$PATH:$HOME/.local/bin:$HOME/.opencode/bin:/home/linuxbrew/.linuxbrew/bin"
+
+REPO_DIR="/var/mnt/hdd/tts-amd"
+JOB="$1"
+MODE="${2:-run}"
+EXTRA="${3:-}"
+
+field() { jq -r ".$1 // empty" "$JOB"; }
+upd() {  # upd '<jq filter>' [--arg k v ...]
+    local tmp; tmp="$(mktemp)"
+    jq "$@" "$JOB" > "$tmp" && mv "$tmp" "$JOB"
+}
+
+ID="$(field id)"
+AGENT="$(field agent)"
+DIR="$(field dir)"
+SID="$(field session_id)"
+if [ "$MODE" = "continue" ]; then PROMPT="$EXTRA"; else PROMPT="$(field prompt)"; fi
+LOG="${JOB%.json}.log"
+
+upd --argjson pid "$$" --argjson now "$(date +%s)" \
+    '.pid = $pid | .status = "running" | .updated = $now'
+
+fail() {
+    upd --arg why "$1" --argjson now "$(date +%s)" \
+        '.status = "failed" | .error = $why | .updated = $now'
+    setsid -f "${REPO_DIR}/agentspeak" --force --raw --source ignis -- \
+        "I'm afraid task ${ID} has failed. ${1}" >/dev/null 2>&1 </dev/null
+    exit 1
+}
+
+cd "$DIR" 2>/dev/null || fail "Its project directory is missing."
+
+RESULT=""
+NEW_SID="$SID"
+case "$AGENT" in
+    claude)
+        # Permission policy chosen by akhil: edits are autonomous; anything
+        # elevated is denied unless the spoken command granted "full
+        # permissions" (job.perm=full), which is the explicit user approval.
+        PERM_MODE="acceptEdits"
+        [ "$(field perm)" = "full" ] && PERM_MODE="bypassPermissions"
+        args=(-p --output-format json --permission-mode "$PERM_MODE")
+        [ -n "$SID" ] && args+=(--resume "$SID")
+        OUT="$(claude "${args[@]}" -- "$PROMPT" </dev/null 2>>"$LOG")" \
+            || fail "The claude call returned an error."
+        RESULT="$(jq -r '.result // empty' <<<"$OUT" 2>/dev/null)"
+        NEW_SID="$(jq -r '.session_id // empty' <<<"$OUT" 2>/dev/null)"
+        [ -n "$NEW_SID" ] || NEW_SID="$SID"
+        ;;
+    opencode)
+        if [ -n "$SID" ]; then
+            OUT="$(opencode run -s "$SID" -- "$PROMPT" </dev/null 2>>"$LOG")" \
+                || fail "The opencode call returned an error."
+        else
+            OUT="$(opencode run --title "ignis-job-${ID}" -- "$PROMPT" </dev/null 2>>"$LOG")" \
+                || fail "The opencode call returned an error."
+            NEW_SID="$(opencode session list --format json 2>/dev/null | jq -r \
+                --arg t "ignis-job-${ID}" \
+                '[.[] | select(.title == $t)] | sort_by(.created) | last | .id // empty')"
+        fi
+        RESULT="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$OUT")"
+        ;;
+    *)
+        fail "Unknown agent kind ${AGENT}."
+        ;;
+esac
+
+[ -n "${RESULT// /}" ] || fail "It produced no reply."
+
+upd --arg sid "$NEW_SID" --arg msg "${RESULT:0:4000}" --argjson now "$(date +%s)" \
+    '.status = "done" | .session_id = $sid | .last_message = $msg | .updated = $now | del(.error)'
+
+# Keep the machine-wide registry in the picture for status reports.
+[ -n "$NEW_SID" ] && "${REPO_DIR}/scripts/agent-registry.sh" upsert "$AGENT" "$NEW_SID" \
+    "dir=$DIR" "status=idle" "last_message=${RESULT:0:400}" >/dev/null 2>&1 || true
+
+exit 0
