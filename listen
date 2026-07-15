@@ -100,6 +100,24 @@ transcribe_and_deliver() {
         echo "No recording found." >&2
         exit 1
     fi
+    # Detect the Blue mic's wedged state (streams pure zeros / no frames
+    # until it physically loses power — see scripts/fix-blue-mic.sh).
+    local peak
+    peak="$(python3 - "$WAVFILE" <<'EOF'
+import sys, wave, struct
+try:
+    w = wave.open(sys.argv[1]); n = w.getnframes()
+    s = struct.unpack(f"<{n}h", w.readframes(n)) if n else []
+    print(max((abs(x) for x in s), default=0))
+except Exception:
+    print(0)
+EOF
+)"
+    if [ "${peak:-0}" -le 5 ]; then
+        echo "Mic captured silence — it is likely wedged. Unplug the cable at the mic end and reconnect (or enable ErP in BIOS so this stops recurring)." >&2
+        notify-send -u critical -a "listen" "Voice input" "Mic captured silence — replug the mic cable (wedged firmware)." 2>/dev/null || true
+        exit 1
+    fi
     local text
     text="$("${REPO_DIR}/transcribe" "$WAVFILE" 2>/dev/null)"
     deliver "$text"

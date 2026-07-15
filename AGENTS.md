@@ -88,6 +88,13 @@ scripts/validate-voice.sh  # automated end-to-end validation of all flows
 - **STT daemon**: `orpheus/transcribe.py serve` mirrors the SNAC daemon
   pattern (Unix socket in `orpheus/`, auto-started by `transcribe`).
   Model via `STT_MODEL` (default `small`).
+- **Blue mic wedge**: the mic's firmware wedges across PC shutdown/boot
+  (enumerates fine, streams nothing) and only a real power loss revives
+  it. The ASM1074 hub claims per-port power switching but never cuts
+  VBUS, so `scripts/fix-blue-mic.sh` documents that no software reset
+  works. Permanent fix: enable ErP Ready (S4+S5) in the BIOS so every
+  shutdown cold-starts the mic; stopgap: replug the cable at the mic
+  end. `listen` detects the wedge and warns instead of typing nothing.
 
 ## Distrobox Setup
 
