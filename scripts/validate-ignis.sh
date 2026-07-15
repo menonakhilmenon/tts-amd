@@ -150,7 +150,7 @@ if [ "$QUICK" -eq 0 ]; then
     say "End-to-end dispatch (claude, real agent call)"
     OUT="$(python3 "$CTL" dispatch --agent claude --project tts-amd \
         --instruction "Reply with exactly the single word: pong" 2>/dev/null)"
-    JID="$(grep -o 'Task [0-9]*' <<<"$OUT" | grep -o '[0-9]*' | head -1)"
+    JID="$(grep -oi 'task [0-9]*' <<<"$OUT" | grep -o '[0-9]*' | head -1)"
     if [ -z "$JID" ]; then
         bad "dispatch-e2e" "no job id in: $OUT"
     else

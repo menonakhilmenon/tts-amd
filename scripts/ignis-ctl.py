@@ -153,6 +153,36 @@ def extract_json(text):
 
 # ------------------------------------------------------------ acknowledgment
 
+# Codenames for dispatched tasks — Ignis refers to each agent as a Final
+# Fantasy character ("Prompto has finished") because "task 3" is miserable
+# to say and to hear. "Cloud" is deliberately absent: STT/clarifier would
+# tangle it with "claude"/"cloud". Numbers remain the canonical handle.
+FF_NAMES = [
+    "Noctis", "Gladiolus", "Prompto", "Lunafreya", "Aranea", "Cor", "Iris",
+    "Tifa", "Aerith", "Barret", "Yuffie", "Vincent", "Squall", "Rinoa",
+    "Quistis", "Zell", "Tidus", "Yuna", "Auron", "Wakka", "Lulu", "Rikku",
+    "Terra", "Locke", "Celes", "Edgar", "Sabin", "Setzer", "Vivi", "Zidane",
+    "Garnet", "Steiner", "Freya", "Balthier", "Fran", "Ashe", "Vaan",
+    "Penelo", "Lightning", "Vanille", "Sazh", "Fang", "Hope", "Cecil",
+    "Kain", "Rydia", "Bartz", "Faris", "Galuf",
+]
+
+
+def assign_name():
+    """Pick a codename not used by any recent job."""
+    now = time.time()
+    used = {j.get("name") for j in load_jobs()
+            if j.get("name") and now - j.get("updated", 0) < 48 * 3600}
+    avail = [n for n in FF_NAMES if n not in used]
+    return random.choice(avail or FF_NAMES)
+
+
+def job_label(j):
+    if j.get("name"):
+        return "%s (task %d)" % (j["name"], j["id"])
+    return "task %d" % j["id"]
+
+
 ACK_TEMPLATES = {
     "stop": ["Stopping {t} now.", "Very well — halting {t}.",
              "Consider {t} stopped. One moment.",
@@ -183,12 +213,17 @@ ACK_TEMPLATES = {
 
 def ack_base(text):
     """Deterministically pick a truthful acknowledgment: category from the
-    utterance, task reference from the conversation focus."""
+    utterance, task reference (codename) from the conversation focus."""
     t = text.lower().replace("'", "")
     tlabel = "the task"
     foc = get_focus()
     if foc is not None:
         tlabel = "task %d" % foc
+        try:
+            j = json.load(open(job_path(foc)))
+            tlabel = j.get("name") or tlabel
+        except Exception:
+            pass
     if re.search(r"\b(stop|cancel|kill|halt|abort)\b", t):
         cat = "stop"
     elif re.search(r"\b(status|report|progress|going|doing|hows|how is|how are|coming along)\b", t):
@@ -206,13 +241,34 @@ def ack_base(text):
 
 
 def gen_ack(text):
-    """Instant, truthful, context-anchored acknowledgment. Deliberately NOT
-    LLM-generated: llama3.2:3b was tried three ways (free composition,
-    action-anchored composition, guarded paraphrase) and kept inventing task
-    numbers, stating unverified progress, and even inverting meaning
-    ('stop that one' -> 'we shall proceed'). A wrong ack is worse than a
-    plain one; the category regex + focus task give it the context."""
-    base, _ = ack_base(text)
+    """Context-anchored acknowledgment: GLM turbo rephrases a truthful
+    template, guarded by validation (llama3.2:3b was tried first and kept
+    inverting meaning — 'stop that one' -> 'we shall proceed'; GLM is
+    reliable, akhil accepted its ~5s latency). Falls back to the template
+    on any doubt, so a wrong ack cannot ship."""
+    base, tlabel = ack_base(text)
+    allowed_digits = set(re.findall(r"\d+", base))
+    try:
+        v = llm_cloud(
+            'You are Ignis Scientia from FFXV: composed, precise, British '
+            'RP, subtle dry wit. The user just said: "%s". You are about to '
+            'act on it; the plain acknowledgment is: "%s". Say ONE natural '
+            'in-character line (three to twelve words) with the SAME '
+            'meaning — an acknowledgment only: no results, no progress '
+            'claims, and keep any task name or number exactly as given. '
+            'Output just the line, no quotes.' % (text[:200], base),
+            model=CLARIFY_MODEL, timeout=12).strip().strip('"')
+        v = v.splitlines()[0].strip()
+        name_ok = (tlabel == "the task"
+                   or tlabel.lower() in v.lower()
+                   or tlabel.lower() not in base.lower())
+        if (v and len(v.split()) <= 14 and "?" not in v
+                and set(re.findall(r"\d+", v)) <= allowed_digits
+                and name_ok):
+            return v
+        log("ack paraphrase rejected: %r (base %r)" % (v, base))
+    except Exception as e:
+        log("ack gen failed: %s" % e)
     return base
 
 
@@ -303,10 +359,17 @@ def clarify(text, pending=None):
              "Known projects: " + ", ".join(sorted(load_projects().keys()))]
     jobs = load_jobs()[:5]
     if jobs:
-        parts.append("Current tasks: " + "; ".join(
-            "task %d (%s on %s, %s)" % (j["id"], j.get("agent"),
-                                        j.get("project"), j.get("status"))
+        parts.append("Current tasks (codename = task number): " + "; ".join(
+            '%s = task %d (%s on %s, %s)' % (j.get("name") or "unnamed",
+                                             j["id"], j.get("agent"),
+                                             j.get("project"), j.get("status"))
             for j in jobs))
+        parts.append("Tasks have Final Fantasy codenames; the user may refer "
+                     "to them by name (\"what did Prompto say\"). Codenames "
+                     "may be mis-transcribed by STT — match them loosely "
+                     "(\"promto\" -> Prompto, \"gladio\" -> Gladiolus) and "
+                     "resolve them to the task number in the output command "
+                     "(\"what did Prompto say\" -> \"what did task 3 say\").")
     ctx = recent_context()
     if ctx:
         parts.append("Conversation history (oldest first):\n" + render_context(ctx))
@@ -526,6 +589,10 @@ def resolve_job_target(target):
         n = int(w) if w.isdigit() else WORD_NUMS.get(w)
         if n is not None and os.path.isfile(job_path(n)):
             return json.load(open(job_path(n)))
+    # codename ("what did Prompto say")
+    for j in jobs:
+        if (j.get("name") or "").lower() in words:
+            return j
     cands = jobs
     if "claude" in words:
         cands = [j for j in cands if j.get("agent") == "claude"] or cands
@@ -570,7 +637,7 @@ def do_confirm():
     set_focus(job["id"])
     spawn_job(job, continue_text=p.get("continue"))
     log("confirmed elevated job %d" % job["id"])
-    return "Confirmed. Task %d proceeds with full permissions." % job["id"]
+    return "Confirmed. %s proceeds with full permissions." % job_label(job)
 
 
 def spawn_job(job, continue_text=None):
@@ -601,21 +668,25 @@ def do_dispatch(intent):
     # Permission policy (akhil, 2026-07-15): tasks may edit files autonomously
     # (acceptEdits); full permissions require the two-step spoken confirmation
     # below — never granted directly off one routed utterance.
+    codename = assign_name()
     job = {"id": jid, "agent": agent, "project": name, "dir": d,
            "prompt": instruction, "status": "starting", "perm": "edits",
+           "name": codename,
            "started": int(time.time()), "updated": int(time.time())}
     set_focus(jid)
     if intent.get("elevated"):
         job["status"] = "pending"
         save_job(job)
         set_pending(jid, None)
-        return ("Task %d — %s on %s — would run with FULL permissions: edits "
-                "and commands, unattended. The task: %s. Say 'confirm' within "
-                "two minutes to proceed." % (jid, agent, name, instruction))
+        return ("%s — task %d, %s on %s — would run with FULL permissions: "
+                "edits and commands, unattended. The task: %s. Say 'confirm' "
+                "within two minutes to proceed."
+                % (codename, jid, agent, name, instruction))
     spawn_job(job)
-    log("dispatch job %d: %s @ %s: %s" % (jid, agent, name, instruction))
-    return ("Very well. Task %d — %s on %s. I shall report when it is done."
-            % (jid, agent, name))
+    log("dispatch job %d (%s): %s @ %s: %s"
+        % (jid, codename, agent, name, instruction))
+    return ("Very well. %s takes it — task %d, %s on %s. I shall report "
+            "when it is done." % (codename, jid, agent, name))
 
 
 def do_send(intent):
@@ -627,18 +698,18 @@ def do_send(intent):
         return "I have no tasks on record to send that to."
     set_focus(job["id"])
     if job.get("status") == "running":
-        return ("Task %d is still at work. Wait for it to finish, or stop it first."
-                % job["id"])
+        return ("%s is still at work. Wait for it to finish, or stop it first."
+                % job_label(job))
     job["updated"] = int(time.time())
     if intent.get("elevated"):
         job["status"] = "pending"
         save_job(job)
         set_pending(job["id"], instruction)
-        return ("That follow-up on task %d would run with FULL permissions. "
-                "Say 'confirm' within two minutes to proceed." % job["id"])
+        return ("That follow-up for %s would run with FULL permissions. "
+                "Say 'confirm' within two minutes to proceed." % job_label(job))
     job["status"] = "starting"
     spawn_job(job, continue_text=instruction)
-    return "Understood. Passing that along to task %d on %s." % (job["id"], job.get("project", "?"))
+    return "Understood. %s shall hear of it." % job_label(job)
 
 
 def do_read(intent):
@@ -646,7 +717,7 @@ def do_read(intent):
     msg = None
     label = None
     if job and job.get("last_message"):
-        msg, label = job["last_message"], "task %d" % job["id"]
+        msg, label = job["last_message"], job_label(job)
         set_focus(job["id"])
     else:
         sessions = [s for s in load_registry() if s.get("last_message")]
@@ -668,7 +739,7 @@ def do_stop(intent):
         return "I have no tasks on record."
     set_focus(job["id"])
     if job.get("status") != "running" or not job.get("pid"):
-        return "Task %d is not running — nothing to stop." % job["id"]
+        return "%s is not running — nothing to stop." % job_label(job)
     try:
         os.killpg(int(job["pid"]), 15)
         time.sleep(1)
@@ -683,7 +754,7 @@ def do_stop(intent):
     job["status"] = "stopped"
     job["updated"] = int(time.time())
     save_job(job)
-    return "Done. Task %d has been stopped." % job["id"]
+    return "Done. %s has been stopped." % job_label(job)
 
 
 def gather_status_facts():
@@ -693,16 +764,16 @@ def gather_status_facts():
     for j in jobs:
         age = int((now - j.get("updated", now)) / 60)
         if j.get("status") in ("running", "starting"):
-            facts.append("Task %d (%s on %s) is running for %d minutes: %s"
-                         % (j["id"], j["agent"], j.get("project", "?"), age,
-                            j.get("prompt", "")[:80]))
+            facts.append("%s (%s on %s) is running for %d minutes: %s"
+                         % (job_label(j), j["agent"], j.get("project", "?"),
+                            age, j.get("prompt", "")[:80]))
         elif j.get("status") == "pending" and now - j.get("updated", 0) < 300:
-            facts.append("Task %d is awaiting the user's confirmation for full permissions"
-                         % j["id"])
+            facts.append("%s is awaiting the user's confirmation for full permissions"
+                         % job_label(j))
         elif now - j.get("updated", 0) < 3600:
-            facts.append("Task %d (%s on %s) finished %d minutes ago with status %s"
-                         % (j["id"], j["agent"], j.get("project", "?"), age,
-                            j.get("status")))
+            facts.append("%s (%s on %s) finished %d minutes ago with status %s"
+                         % (job_label(j), j["agent"], j.get("project", "?"),
+                            age, j.get("status")))
     for s in load_registry():
         age_s = now - s.get("updated", 0)
         proj = os.path.basename(s.get("dir", "").rstrip("/")) or "unknown project"

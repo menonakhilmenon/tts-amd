@@ -25,6 +25,8 @@ ID="$(field id)"
 AGENT="$(field agent)"
 DIR="$(field dir)"
 SID="$(field session_id)"
+NAME="$(field name)"
+LABEL="${NAME:-task ${ID}}"
 if [ "$MODE" = "continue" ]; then PROMPT="$EXTRA"; else PROMPT="$(field prompt)"; fi
 LOG="${JOB%.json}.log"
 
@@ -45,9 +47,9 @@ context_event() {
 fail() {
     upd --arg why "$1" --argjson now "$(date +%s)" \
         '.status = "failed" | .error = $why | .updated = $now'
-    context_event "task ${ID} (${AGENT} on $(basename "$DIR")) FAILED: ${1}"
+    context_event "${LABEL} (task ${ID}, ${AGENT} on $(basename "$DIR")) FAILED: ${1}"
     setsid -f "${REPO_DIR}/agentspeak" --force --raw --source ignis -- \
-        "I'm afraid task ${ID} has failed. ${1}" >/dev/null 2>&1 </dev/null
+        "I'm afraid ${LABEL} has failed. ${1}" >/dev/null 2>&1 </dev/null
     exit 1
 }
 
@@ -97,6 +99,6 @@ upd --arg sid "$NEW_SID" --arg msg "${RESULT:0:4000}" --argjson now "$(date +%s)
 [ -n "$NEW_SID" ] && "${REPO_DIR}/scripts/agent-registry.sh" upsert "$AGENT" "$NEW_SID" \
     "dir=$DIR" "status=idle" "last_message=${RESULT:0:400}" >/dev/null 2>&1 || true
 
-context_event "task ${ID} (${AGENT} on $(basename "$DIR")) finished: ${RESULT:0:200}"
+context_event "${LABEL} (task ${ID}, ${AGENT} on $(basename "$DIR")) finished: ${RESULT:0:200}"
 
 exit 0
