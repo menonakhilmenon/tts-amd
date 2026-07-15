@@ -8,7 +8,10 @@ V=/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python
 D=training_data_v8
 
 echo "=== Phase 2: generate synthetic audio (current model) ==="
-$V generate_synthetic_v8.py --retry-count 3
+# --bare: the A/B probe showed bare-text prompts beat the '__ignis__:'
+# prefix on the current model (31 vs 22 clean of 40, 0 vs 2 loops), so
+# v8 trains on the same bare format the deployed speak.py uses.
+$V generate_synthetic_v8.py --retry-count 3 --bare
 
 echo "=== Phase 3: ASR filter (strict, with loop detection) ==="
 $V filter_v8_asr.py --model medium

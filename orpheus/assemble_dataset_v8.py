@@ -109,7 +109,10 @@ def remove_duplicate_frames(codes_list):
 
 
 def create_input_ids(text, audio_codes, tokenizer):
-    text_prompt = f"__ignis__: {text}"
+    # v8 trains on BARE text — the A/B probe showed the '__ignis__:' prefix
+    # HURT the current model (more mismatches, loops, and a name leak), and
+    # deployed inference (speak.py) sends bare text. Train = deploy.
+    text_prompt = text
     text_ids = tokenizer.encode(text_prompt, add_special_tokens=True)
     text_ids.append(END_OF_TEXT)
 

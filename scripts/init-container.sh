@@ -20,7 +20,8 @@ apt-get install -y \
     ca-certificates \
     gnupg \
     portaudio19-dev \
-    pulseaudio-utils
+    pulseaudio-utils \
+    ffmpeg
 
 python3 --version
 pip3 --version
