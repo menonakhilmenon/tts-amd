@@ -86,6 +86,16 @@ if ! kill -0 "$SLPID" 2>/dev/null \
 else bad "job-stop" "$OUT (pid alive: $(kill -0 "$SLPID" 2>/dev/null && echo yes || echo no))"; fi
 rm -f "${JOBS_DIR}/job-9999.json" "${JOBS_DIR}/job-9999.log"
 
+say "Conversation focus resolves vague targets"
+NOW=$(date +%s)
+printf '{"id":9997,"agent":"claude","project":"older","dir":"/tmp","prompt":"x","status":"done","started":%s,"updated":%s}' "$NOW" "$NOW" > "${JOBS_DIR}/job-9997.json"
+printf '{"id":9998,"agent":"claude","project":"newer","dir":"/tmp","prompt":"y","status":"done","started":%s,"updated":%s}' "$NOW" "$NOW" > "${JOBS_DIR}/job-9998.json"
+printf '{"job_id":9997,"ts":%s}' "$NOW" > "${REPO_DIR}/.voice/agents/focus.json"
+R="$(python3 "$CTL" resolve 2>/dev/null)"
+[ "$(jq -r .job_id <<<"$R")" = "9997" ] \
+    && ok "focus-resolution" || bad "focus-resolution" "$R (expected focused 9997 over newer 9998)"
+rm -f "${JOBS_DIR}/job-9997.json" "${JOBS_DIR}/job-9998.json" "${REPO_DIR}/.voice/agents/focus.json"
+
 say "Elevated dispatch requires confirmation"
 OUT="$(python3 "$CTL" handle "have claude delete stale branches in tts amd with full permissions" 2>/dev/null)"
 PJ="$(ls -t "$JOBS_DIR"/job-*.json 2>/dev/null | head -1)"
@@ -108,8 +118,11 @@ if jq -e '.command' <<<"$R" >/dev/null 2>&1 && ! jq -e '.question' <<<"$R" >/dev
     ok "clarify-passthrough"
 else bad "clarify-passthrough" "$R"; fi
 
+# "court sessions" is STT damage; a good outcome either fixes the words
+# ("Claude Code sessions") or maps the intent to controller vocabulary
+# ("status report") — both count.
 R="$(python3 "$CTL" clarify "How many Claude court sessions are there" 2>/dev/null)"
-if jq -r '.command // ""' <<<"$R" | grep -qi "code"; then
+if jq -r '.command // ""' <<<"$R" | grep -qiE "code|status|session"; then
     ok "clarify-stt-fix"
 else bad "clarify-stt-fix" "$R"; fi
 

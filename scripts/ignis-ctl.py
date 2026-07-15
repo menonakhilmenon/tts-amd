@@ -124,13 +124,13 @@ def llm_local(system, user, schema=None, temperature=0.0, timeout=45):
         return json.loads(r.read())["message"]["content"]
 
 
-def llm_cloud(prompt, model=None):
+def llm_cloud(prompt, model=None, timeout=120):
     script = 'source "%s/scripts/llm.sh"; llm_run "$1"' % REPO
     env = dict(os.environ)
     if model:
         env["LLM_MODEL"] = model
     out = subprocess.run(["bash", "-c", script, "_", prompt],
-                         capture_output=True, text=True, timeout=120, env=env)
+                         capture_output=True, text=True, timeout=timeout, env=env)
     return out.stdout.strip()
 
 
@@ -141,6 +141,9 @@ def extract_json(text):
 
 # ----------------------------------------------------- context & clarification
 
+FOCUS_FILE = os.path.join(VOICE, "agents", "focus.json")
+
+
 def append_context(user, reply):
     os.makedirs(os.path.dirname(CONTEXT_FILE), exist_ok=True)
     with open(CONTEXT_FILE, "a") as f:
@@ -148,7 +151,9 @@ def append_context(user, reply):
                             "ignis": reply[:300]}) + "\n")
 
 
-def recent_context(n=6, max_age=3600):
+def recent_context(n=10, max_age=7200):
+    """Last n history records: exchanges ({user, ignis}) and task events
+    ({event}) appended by ignis-job.sh, newest last."""
     out = []
     try:
         lines = open(CONTEXT_FILE).readlines()[-n:]
@@ -160,6 +165,37 @@ def recent_context(n=6, max_age=3600):
     except Exception:
         pass
     return out
+
+
+def render_context(ctx):
+    lines = []
+    for c in ctx:
+        if "event" in c:
+            lines.append("note: %s" % c["event"])
+        else:
+            lines.append("user: %s\nignis: %s" % (c.get("user", ""),
+                                                  c.get("ignis", "")))
+    return "\n".join(lines)
+
+
+def set_focus(jid):
+    """Remember which task the conversation is currently about."""
+    try:
+        with open(FOCUS_FILE, "w") as f:
+            json.dump({"job_id": int(jid), "ts": int(time.time())}, f)
+    except Exception:
+        pass
+
+
+def get_focus(max_age=2700):
+    try:
+        f = json.load(open(FOCUS_FILE))
+        if time.time() - f.get("ts", 0) < max_age \
+                and os.path.isfile(job_path(f["job_id"])):
+            return int(f["job_id"])
+    except Exception:
+        pass
+    return None
 
 
 def clarify(text, pending=None):
@@ -181,8 +217,11 @@ def clarify(text, pending=None):
             for j in jobs))
     ctx = recent_context()
     if ctx:
-        parts.append("Recent exchanges:\n" + "\n".join(
-            "user: %s\nignis: %s" % (c["user"], c["ignis"]) for c in ctx))
+        parts.append("Conversation history (oldest first):\n" + render_context(ctx))
+    foc = get_focus()
+    if foc is not None:
+        parts.append("Task currently under discussion (the default for vague "
+                     "references): task %d" % foc)
     parts.append(
         'Reply ONLY with JSON. If the intended command is clear (or clearly '
         'small talk), output {"command": "<corrected command>"} — correct '
@@ -201,14 +240,23 @@ def clarify(text, pending=None):
         'clearly maps to one of these, phrase the command that way (e.g. '
         '"I don\'t need the clock feature" while a clock task exists -> '
         '{"command": "stop the clock task"}; "tell the clock session it '
-        'worked" -> {"command": "tell the clock task: the logic worked"}).')
+        'worked" -> {"command": "tell the clock task: the logic worked"}).\n'
+        'ALWAYS resolve vague references — "it", "that task", "the session", '
+        '"him" — into explicit task numbers using the focus, the task list, '
+        'and the history. The output command must be self-contained: someone '
+        'reading ONLY the command must know exactly which task is meant. '
+        'Example with focus on task 11: "tell him to also add unit tests" -> '
+        '{"command": "tell task 11 to also add unit tests"}; "what did it '
+        'say" -> {"command": "what did task 11 say"}.')
     if pending:
         parts.append("You previously asked: %s\nAbout the command: %s\n"
                      "The user's answer follows — produce the final combined "
                      "command." % (pending["question"], pending["original"]))
     parts.append('Voice text: "%s"' % text)
     try:
-        raw = llm_cloud("\n\n".join(parts), model=CLARIFY_MODEL)
+        # Voice interaction: a slow clarifier is worse than an unclarified
+        # command — fail open quickly.
+        raw = llm_cloud("\n\n".join(parts), model=CLARIFY_MODEL, timeout=25)
         parsed = extract_json(raw)
         if parsed and parsed.get("question"):
             return {"question": str(parsed["question"])[:300]}
@@ -366,6 +414,13 @@ def resolve_job_target(target):
     if not jobs:
         return None
     if not target or target in ("latest", "last"):
+        # Prefer the task the conversation is currently about.
+        foc = get_focus()
+        if foc is not None:
+            try:
+                return json.load(open(job_path(foc)))
+            except Exception:
+                pass
         running = [j for j in jobs if j.get("status") == "running"]
         return (running or jobs)[0]
     words = norm(target)
@@ -415,6 +470,7 @@ def do_confirm():
     job["perm"] = "full"
     job["status"] = "starting"
     job["updated"] = int(time.time())
+    set_focus(job["id"])
     spawn_job(job, continue_text=p.get("continue"))
     log("confirmed elevated job %d" % job["id"])
     return "Confirmed. Task %d proceeds with full permissions." % job["id"]
@@ -451,6 +507,7 @@ def do_dispatch(intent):
     job = {"id": jid, "agent": agent, "project": name, "dir": d,
            "prompt": instruction, "status": "starting", "perm": "edits",
            "started": int(time.time()), "updated": int(time.time())}
+    set_focus(jid)
     if intent.get("elevated"):
         job["status"] = "pending"
         save_job(job)
@@ -471,6 +528,7 @@ def do_send(intent):
     job = resolve_job_target(intent.get("target"))
     if job is None:
         return "I have no tasks on record to send that to."
+    set_focus(job["id"])
     if job.get("status") == "running":
         return ("Task %d is still at work. Wait for it to finish, or stop it first."
                 % job["id"])
@@ -492,6 +550,7 @@ def do_read(intent):
     label = None
     if job and job.get("last_message"):
         msg, label = job["last_message"], "task %d" % job["id"]
+        set_focus(job["id"])
     else:
         sessions = [s for s in load_registry() if s.get("last_message")]
         sessions.sort(key=lambda s: s.get("updated", 0), reverse=True)
@@ -510,6 +569,7 @@ def do_stop(intent):
     job = resolve_job_target(intent.get("target"))
     if job is None:
         return "I have no tasks on record."
+    set_focus(job["id"])
     if job.get("status") != "running" or not job.get("pid"):
         return "Task %d is not running — nothing to stop." % job["id"]
     try:
@@ -599,10 +659,8 @@ def do_silence():
 
 def do_chat(intent, original):
     text = intent.get("text") or original
-    ctx = recent_context(4)
-    history = ("Recent exchanges:\n" + "\n".join(
-        "user: %s\nyou: %s" % (c["user"], c["ignis"]) for c in ctx) + "\n"
-        if ctx else "")
+    ctx = recent_context(6)
+    history = ("Recent history:\n" + render_context(ctx) + "\n") if ctx else ""
     prompt = ("You are Ignis Scientia from Final Fantasy XV, serving as the "
               "user's calm, capable majordomo for their coding agents. Reply "
               "to the user's remark in ONE or TWO short spoken sentences, in "
@@ -692,6 +750,9 @@ def main(argv):
         print(json.dumps(route(" ".join(args))))
     elif cmd == "clarify":
         print(json.dumps(clarify(" ".join(args))))
+    elif cmd == "resolve":
+        j = resolve_job_target(" ".join(args) or None)
+        print(json.dumps({"job_id": j["id"] if j else None}))
     elif cmd == "dispatch":
         opts = {}
         it = iter(args)

@@ -31,9 +31,19 @@ LOG="${JOB%.json}.log"
 upd --argjson pid "$$" --argjson now "$(date +%s)" \
     '.pid = $pid | .status = "running" | .updated = $now'
 
+# Append a task event to Ignis's conversation history and mark this task
+# as the one under discussion — the user's next words likely refer to it.
+context_event() {
+    jq -nc --arg e "$1" --argjson ts "$(date +%s)" '{ts: $ts, event: $e}' \
+        >> "${REPO_DIR}/.voice/agents/context.jsonl" 2>/dev/null || true
+    jq -nc --argjson id "$ID" --argjson ts "$(date +%s)" '{job_id: $id, ts: $ts}' \
+        > "${REPO_DIR}/.voice/agents/focus.json" 2>/dev/null || true
+}
+
 fail() {
     upd --arg why "$1" --argjson now "$(date +%s)" \
         '.status = "failed" | .error = $why | .updated = $now'
+    context_event "task ${ID} (${AGENT} on $(basename "$DIR")) FAILED: ${1}"
     setsid -f "${REPO_DIR}/agentspeak" --force --raw --source ignis -- \
         "I'm afraid task ${ID} has failed. ${1}" >/dev/null 2>&1 </dev/null
     exit 1
@@ -84,5 +94,7 @@ upd --arg sid "$NEW_SID" --arg msg "${RESULT:0:4000}" --argjson now "$(date +%s)
 # Keep the machine-wide registry in the picture for status reports.
 [ -n "$NEW_SID" ] && "${REPO_DIR}/scripts/agent-registry.sh" upsert "$AGENT" "$NEW_SID" \
     "dir=$DIR" "status=idle" "last_message=${RESULT:0:400}" >/dev/null 2>&1 || true
+
+context_event "task ${ID} (${AGENT} on $(basename "$DIR")) finished: ${RESULT:0:200}"
 
 exit 0
