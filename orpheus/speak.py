@@ -33,6 +33,36 @@ SAMPLE_RATE = 24000
 SOCKET_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".snac.sock")
 
 
+class GenGuard:
+    """Stops runaway generation, the model's known failure mode: it can fall
+    into a loop and babble for minutes. Two tripwires, checked per token:
+    a length budget scaled to the text (~82 tokens per second of audio, with
+    a generous allowance for slow delivery and emotion tags), and detection
+    of the model emitting the exact same audio frames over and over."""
+
+    WINDOWS = (7, 14, 28, 56)  # frames: 1, 2, 4, 8
+
+    def __init__(self, text: str):
+        est_seconds = 6 + len(text) / 8.0
+        self.max_tokens = int(min(est_seconds, 90) * 82)
+        self.repeats = 0
+
+    def check(self, all_tokens: list[int]) -> str | None:
+        n = len(all_tokens)
+        if n >= self.max_tokens:
+            return f"length cap ({self.max_tokens} tokens)"
+        if n % 7 == 0 and n >= 112:
+            for w in self.WINDOWS:
+                if all_tokens[-w:] == all_tokens[-2 * w:-w]:
+                    self.repeats += 1
+                    if self.repeats >= 4:
+                        return "repetition loop"
+                    break
+            else:
+                self.repeats = 0
+        return None
+
+
 def check_gpu():
     if not torch.cuda.is_available():
         print("ERROR: No GPU detected. This script requires a GPU (ROCm/CUDA).", file=sys.stderr)
@@ -152,6 +182,7 @@ def stream_speak(
     all_tokens: list[int] = []
     pending: list[int] = []
     past_start = False
+    guard = GenGuard(text)
 
     t_gen_start = time.time()
     t_first_audio = None
@@ -177,6 +208,7 @@ def stream_speak(
                 elif chunk.get("done"):
                     break
 
+                stop_early = None
                 for match in TOKEN_RE.finditer(content):
                     token_id = int(match.group(1)) + TOKEN_BASE
                     if token_id in START_TOKENS:
@@ -188,6 +220,10 @@ def stream_speak(
                         break
                     pending.append(token_id)
                     all_tokens.append(token_id)
+                    stop_early = guard.check(all_tokens)
+                    if stop_early:
+                        print(f"\n  [guard] cut generation: {stop_early}", flush=True)
+                        break
 
                     if len(pending) >= chunk_size:
                         audio = decode_chunk(snac_model, pending)
@@ -421,6 +457,7 @@ class SnacDaemon:
         all_tokens: list[int] = []
         pending: list[int] = []
         past_start = False
+        guard = GenGuard(text)
 
         t_gen_start = time.time()
         t_first_audio = None
@@ -446,6 +483,7 @@ class SnacDaemon:
                     elif chunk.get("done"):
                         break
 
+                    stop_early = None
                     for match in TOKEN_RE.finditer(content):
                         token_id = int(match.group(1)) + TOKEN_BASE
                         if token_id in START_TOKENS:
@@ -457,6 +495,11 @@ class SnacDaemon:
                             break
                         pending.append(token_id)
                         all_tokens.append(token_id)
+                        stop_early = guard.check(all_tokens)
+                        if stop_early:
+                            _sock_send_json(conn, {"type": "status",
+                                                   "msg": f"guard cut: {stop_early}"})
+                            break
 
                         if len(pending) >= chunk_size:
                             audio = decode_chunk(self.snac_model, pending)

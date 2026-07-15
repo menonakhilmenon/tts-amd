@@ -1,0 +1,63 @@
+# Ignis TTS v8 — Reliability Fine-Tune (mangled words + repetition loops)
+
+## Why v8
+
+Daily use of v7_2 through the Ignis voice controller surfaced two failure
+modes:
+
+1. **Word mangling** — occasional mispronunciations, worst on the
+   vocabulary Ignis actually speaks daily (task codenames, technical
+   terms, controller phrasing).
+2. **Repetition loops** — the model occasionally falls into a loop and
+   babbles for a long time.
+
+Two root causes were identified before training:
+
+- **Train/inference prompt mismatch**: v7_2 was trained on
+  `__ignis__: {text}` prompts, but the deployed `speak.py` sent bare
+  text for the ignis voice — every daily request was out-of-distribution.
+- **The v7_2 filter kept bad clips**: its ASR similarity check only
+  *flagged* mismatches (`low_sim` reason) while still copying the clip
+  into the dataset, so mangled pronunciations were trained on. It had no
+  loop detection at all.
+
+## What v8 changes
+
+| Aspect | v7_2 | v8 |
+|---|---|---|
+| Sentences | 346 generic emotion/plain | 231: real `agentspeak.log` lines, all 49 FF codenames, technical vocab, status phrasing, 30 long loop-stressors, emotion tags, plain |
+| ASR similarity | flag only, clip kept | **reject** < 0.40, borderline 0.40–0.62 excluded from auto-promote |
+| Loop handling | none | filter rejects loops (duration vs text-length bound + repeated-phrase n-gram detection); `speak.py` gained a runtime `GenGuard` (length cap + repeated-frame cutoff) |
+| Prompt format | trained `__ignis__:`, deployed bare | trained AND deployed identically (A/B probe decides; see below) |
+| Review | manual listening pass | strict auto-promote (`ok`/`weak_emotion` only); `manual_review_v8.py` available for an optional listening pass |
+
+## Pipeline (same 7-phase pattern as v7_2)
+
+```bash
+# Phase 1: sentence set
+python3 orpheus/generate_v8_metadata.py
+
+# Prompt-format A/B probe (40 sentences, both formats, ASR-scored)
+./scripts/dbox.sh run scripts/run-v8-probe.sh
+
+# Phases 2-6: generate -> filter -> promote -> assemble -> train (CPU LoRA)
+./scripts/dbox.sh run scripts/run-v8-pipeline.sh
+
+# Phase 7: GGUF convert + quantize + deploy (needs llama.cpp)
+python llama.cpp/convert_hf_to_gguf.py orpheus/ignis_model_merged_v8 \
+    --outfile orpheus/ignis-orpheus-F16-v8.gguf --outtype f16
+llama.cpp/build/bin/llama-quantize orpheus/ignis-orpheus-F16-v8.gguf \
+    orpheus/ignis-orpheus-Q4_K_M-v8.gguf Q4_K_M
+# point Modelfile.ignis at the new GGUF, then:
+ollama create ignis-orpheus -f orpheus/Modelfile.ignis
+```
+
+Training recipe is unchanged from v7_2 (it worked): LoRA r=32 alpha=64 on
+`canopylabs/orpheus-3b-0.1-ft`, all projections, rslora, 5 epochs at 1e-4,
+bf16 **on CPU** (GPU training crashes on RDNA4/gfx1201).
+
+## Rollback
+
+`orpheus/ignis-orpheus-Q4_K_M-v7_2.gguf` stays on disk. To roll back:
+point `Modelfile.ignis` back at it and `ollama create ignis-orpheus -f
+orpheus/Modelfile.ignis`.
