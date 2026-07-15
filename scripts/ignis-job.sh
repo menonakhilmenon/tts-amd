@@ -33,11 +33,13 @@ upd --argjson pid "$$" --argjson now "$(date +%s)" \
 
 # Append a task event to Ignis's conversation history and mark this task
 # as the one under discussion — the user's next words likely refer to it.
+# IGNIS_AGENTS_DIR redirects state for validation runs (see ignis-ctl.py).
+AGENTS_DIR="${IGNIS_AGENTS_DIR:-${REPO_DIR}/.voice/agents}"
 context_event() {
     jq -nc --arg e "$1" --argjson ts "$(date +%s)" '{ts: $ts, event: $e}' \
-        >> "${REPO_DIR}/.voice/agents/context.jsonl" 2>/dev/null || true
+        >> "${AGENTS_DIR}/context.jsonl" 2>/dev/null || true
     jq -nc --argjson id "$ID" --argjson ts "$(date +%s)" '{job_id: $id, ts: $ts}' \
-        > "${REPO_DIR}/.voice/agents/focus.json" 2>/dev/null || true
+        > "${AGENTS_DIR}/focus.json" 2>/dev/null || true
 }
 
 fail() {

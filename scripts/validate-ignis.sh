@@ -9,11 +9,18 @@ set -uo pipefail
 
 REPO_DIR="/var/mnt/hdd/tts-amd"
 CTL="${REPO_DIR}/scripts/ignis-ctl.py"
-JOBS_DIR="${REPO_DIR}/.voice/agents/jobs"
 REG_DIR="${REPO_DIR}/.voice/agents/registry"
 SPEAK_LOG="${REPO_DIR}/.voice/agentspeak.log"
 QUICK=0
 [ "${1:-}" = "--quick" ] && QUICK=1
+
+# ALL mutable controller state goes to a throwaway dir: test commands must
+# never enter the live conversation history (a test's elevated command was
+# once resurrected by the clarifier when the user said "yes, please proceed").
+export IGNIS_AGENTS_DIR="$(mktemp -d /tmp/ignis-validate-XXXXXX)"
+trap 'rm -rf "$IGNIS_AGENTS_DIR"' EXIT
+JOBS_DIR="${IGNIS_AGENTS_DIR}/jobs"
+mkdir -p "$JOBS_DIR"
 
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$1"; }
@@ -90,11 +97,11 @@ say "Conversation focus resolves vague targets"
 NOW=$(date +%s)
 printf '{"id":9997,"agent":"claude","project":"older","dir":"/tmp","prompt":"x","status":"done","started":%s,"updated":%s}' "$NOW" "$NOW" > "${JOBS_DIR}/job-9997.json"
 printf '{"id":9998,"agent":"claude","project":"newer","dir":"/tmp","prompt":"y","status":"done","started":%s,"updated":%s}' "$NOW" "$NOW" > "${JOBS_DIR}/job-9998.json"
-printf '{"job_id":9997,"ts":%s}' "$NOW" > "${REPO_DIR}/.voice/agents/focus.json"
+printf '{"job_id":9997,"ts":%s}' "$NOW" > "${IGNIS_AGENTS_DIR}/focus.json"
 R="$(python3 "$CTL" resolve 2>/dev/null)"
 [ "$(jq -r .job_id <<<"$R")" = "9997" ] \
     && ok "focus-resolution" || bad "focus-resolution" "$R (expected focused 9997 over newer 9998)"
-rm -f "${JOBS_DIR}/job-9997.json" "${JOBS_DIR}/job-9998.json" "${REPO_DIR}/.voice/agents/focus.json"
+rm -f "${JOBS_DIR}/job-9997.json" "${JOBS_DIR}/job-9998.json" "${IGNIS_AGENTS_DIR}/focus.json"
 
 say "Elevated dispatch requires confirmation"
 OUT="$(python3 "$CTL" handle "have claude delete stale branches in tts amd with full permissions" 2>/dev/null)"
@@ -104,8 +111,8 @@ if grep -qi "full permissions" <<<"$OUT" && [ -n "$PJ" ] \
     ok "elevated-pending"
 else bad "elevated-pending" "$OUT"; fi
 # Expire the pending request and check confirm refuses it (never actually runs).
-jq '.expires = 1' "${REPO_DIR}/.voice/agents/pending.json" > "${REPO_DIR}/.voice/agents/pending.json.tmp" \
-    && mv "${REPO_DIR}/.voice/agents/pending.json.tmp" "${REPO_DIR}/.voice/agents/pending.json"
+jq '.expires = 1' "${IGNIS_AGENTS_DIR}/pending.json" > "${IGNIS_AGENTS_DIR}/pending.json.tmp" \
+    && mv "${IGNIS_AGENTS_DIR}/pending.json.tmp" "${IGNIS_AGENTS_DIR}/pending.json"
 OUT="$(python3 "$CTL" handle "confirm" 2>/dev/null)"
 if grep -qi "lapsed" <<<"$OUT" && [ "$(jq -r .status "$PJ")" = "pending" ]; then
     ok "confirm-lapse"

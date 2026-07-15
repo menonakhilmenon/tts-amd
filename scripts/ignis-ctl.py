@@ -25,27 +25,34 @@ import urllib.request
 
 REPO = "/var/mnt/hdd/tts-amd"
 VOICE = os.path.join(REPO, ".voice")
+# IGNIS_AGENTS_DIR redirects ALL mutable controller state (jobs, history,
+# focus, pending) — validation uses a throwaway dir so test commands can
+# never leak into the live conversation history (they did once: a test's
+# "delete stale branches with full permissions" got resurrected by the
+# clarifier from history when akhil said "yes, please proceed").
+AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
 REG_DIR = os.path.join(VOICE, "agents", "registry")
-JOBS_DIR = os.path.join(VOICE, "agents", "jobs")
+JOBS_DIR = os.path.join(AGENTS_DIR, "jobs")
 PROJECTS_FILE = os.path.expanduser("~/.config/voicemode/projects")
 LOG = os.path.join(VOICE, "ignis.log")
 
 OLLAMA = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 MODEL = os.environ.get("LOCAL_LLM_MODEL", "llama3.2:3b")
 CLARIFY_MODEL = os.environ.get("IGNIS_CLARIFY_MODEL", "zai-coding-plan/glm-5-turbo")
-CLARIFY_PENDING = None  # set below once VOICE is defined
-CONTEXT_FILE = os.path.join(VOICE, "agents", "context.jsonl")
-CLARIFY_PENDING = os.path.join(VOICE, "agents", "clarify-pending.json")
+CONTEXT_FILE = os.path.join(AGENTS_DIR, "context.jsonl")
+CLARIFY_PENDING = os.path.join(AGENTS_DIR, "clarify-pending.json")
 
 # Commands so short and stereotyped that a cloud round-trip is pure latency.
 FAST_PATH = re.compile(
     r"^(confirm|yes|no|okay|ok|be quiet|quiet|silence|shut up|stop talking|"
-    r"status( report)?|status update|dismissed|never ?mind|cancel that)[.!]?$",
+    r"status( report)?|status update|dismissed|never ?mind|cancel that|"
+    r"yes,? (please )?(proceed|go ahead|do it)|(please )?(proceed|go ahead)|"
+    r"do it|yes please)[.!]?$",
     re.I)
 
 INTENTS = {"status", "dispatch", "send", "read", "stop",
            "projects", "voicemode", "silence", "chat", "confirm"}
-PENDING = os.path.join(VOICE, "agents", "pending.json")
+PENDING = os.path.join(AGENTS_DIR, "pending.json")
 
 ROUTER_SCHEMA = {
     "type": "object",
@@ -141,7 +148,7 @@ def extract_json(text):
 
 # ----------------------------------------------------- context & clarification
 
-FOCUS_FILE = os.path.join(VOICE, "agents", "focus.json")
+FOCUS_FILE = os.path.join(AGENTS_DIR, "focus.json")
 
 
 def append_context(user, reply):
@@ -247,7 +254,12 @@ def clarify(text, pending=None):
         'reading ONLY the command must know exactly which task is meant. '
         'Example with focus on task 11: "tell him to also add unit tests" -> '
         '{"command": "tell task 11 to also add unit tests"}; "what did it '
-        'say" -> {"command": "what did task 11 say"}.')
+        'say" -> {"command": "what did task 11 say"}.\n'
+        'GROUNDING RULE: the command must be grounded in what the user JUST '
+        'said. History repairs words and resolves references — it must NEVER '
+        'be the source of a new instruction. A bare acknowledgment ("yes", '
+        '"please proceed", "go ahead", "confirm") passes through UNCHANGED; '
+        'do not reconstruct an earlier command from the history for it.')
     if pending:
         parts.append("You previously asked: %s\nAbout the command: %s\n"
                      "The user's answer follows — produce the final combined "
@@ -627,10 +639,13 @@ def do_status():
     prompt = ("You are Ignis Scientia: composed, precise, dry wit, British RP. "
               "Give a spoken status report of these coding-agent facts in at "
               "most three short sentences. No markdown, no lists, no quotes. "
+              "No greetings. Refer to each task by its EXACT number from the "
+              "facts — never invent, merge, or alter task numbers or counts. "
               "Facts:\n" + "\n".join(facts))
+    # Accuracy matters most here: the local 3B model invents task numbers,
+    # so compose via GLM turbo and fall back to reading the facts plainly.
     try:
-        text = llm_local("You produce short spoken reports.", prompt,
-                         temperature=0.4).strip()
+        text = llm_cloud(prompt, model=CLARIFY_MODEL, timeout=30).strip()
         if text:
             return text.strip('"')
     except Exception as e:
@@ -682,8 +697,10 @@ def handle(text, do_speak=True):
     spoken_input = text
     # Clarification layer (GLM turbo): repair STT damage using context; if the
     # instruction is genuinely unclear, ask instead of guessing. Fails open.
-    if not FAST_PATH.match(text.strip()):
-        pending = load_clarify_pending()
+    # Bare acknowledgments skip the cloud — UNLESS they answer a pending
+    # clarification question, which must go through the merge flow.
+    pending = load_clarify_pending()
+    if pending or not FAST_PATH.match(text.strip()):
         if pending:
             try:
                 os.remove(CLARIFY_PENDING)
