@@ -88,13 +88,21 @@ scripts/validate-voice.sh  # automated end-to-end validation of all flows
 - **STT daemon**: `orpheus/transcribe.py serve` mirrors the SNAC daemon
   pattern (Unix socket in `orpheus/`, auto-started by `transcribe`).
   Model via `STT_MODEL` (default `small`).
-- **Blue mic wedge**: the mic's firmware wedges across PC shutdown/boot
-  (enumerates fine, streams nothing) and only a real power loss revives
-  it. The ASM1074 hub claims per-port power switching but never cuts
-  VBUS, so `scripts/fix-blue-mic.sh` documents that no software reset
-  works. Permanent fix: enable ErP Ready (S4+S5) in the BIOS so every
-  shutdown cold-starts the mic; stopgap: replug the cable at the mic
-  end. `listen` detects the wedge and warns instead of typing nothing.
+- **Blue mic wedge** (root cause experimentally verified 2026-07-15):
+  the mic's firmware wedges when it has been enumerated and the xHCI
+  controller then resets underneath it while power stays on — exactly
+  what happens at every boot (BIOS enumerates it during POST, then the
+  kernel's controller takeover resets the bus). Device-level USB resets
+  are harmless, and a mic that powers up on a dead bus and gets its
+  first enumeration afterwards works fine. Once wedged, only real power
+  loss revives it; the ASM1074 hub claims per-port power switching but
+  never cuts VBUS, so `scripts/fix-blue-mic.sh` documents that no
+  software reset works. Permanent fix: BIOS ErP Ready (S4+S5) — cuts
+  power at shutdown — **plus** Fast Boot with USB Support disabled (or
+  partial) so the BIOS never enumerates the mic during POST. Warm
+  reboots still wedge it (no power cut). Stopgap: replug the cable at
+  the mic end. `listen` detects the wedge and warns instead of typing
+  nothing.
 
 ## Distrobox Setup
 

@@ -205,10 +205,14 @@ done
 
 echo "FAILED: no software reset revived the mic (peak still 0)."
 echo
-echo "Known result on this machine (2026-07): the ASM1074 hub claims per-port"
-echo "power switching but does NOT cut VBUS (mic LED stays lit), so no software"
-echo "reset can cold-start the mic's wedged firmware. Fixes:"
+echo "Known result on this machine (2026-07, experimentally verified): the mic"
+echo "firmware wedges when it is enumerated and then the xHCI controller resets"
+echo "underneath it (= the BIOS->kernel handoff at every boot). Once wedged,"
+echo "only real power loss clears it — and the ASM1074 hub claims per-port"
+echo "power switching but never cuts VBUS, so no software reset works. Fixes:"
 echo "  - replug the cable at the MIC end (immediate), or"
-echo "  - enable 'ErP Ready (S4+S5)' in the ASUS BIOS so every shutdown cuts"
-echo "    USB standby power and the mic cold-starts at each boot (permanent)."
+echo "  - in the ASUS BIOS: 'ErP Ready (S4+S5)' AND Fast Boot with"
+echo "    'USB Support: Disabled' (try 'Partial' first) so the BIOS never"
+echo "    enumerates the mic during POST — then the kernel's enumeration is"
+echo "    the first one, same as a replug. Warm reboots still wedge it."
 exit 1

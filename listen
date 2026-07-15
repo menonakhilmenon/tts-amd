@@ -114,7 +114,7 @@ except Exception:
 EOF
 )"
     if [ "${peak:-0}" -le 5 ]; then
-        echo "Mic captured silence — it is likely wedged. Unplug the cable at the mic end and reconnect (or enable ErP in BIOS so this stops recurring)." >&2
+        echo "Mic captured silence — it is likely wedged. Unplug the cable at the mic end and reconnect (or enable ErP + Fast Boot USB-skip in BIOS so this stops recurring)." >&2
         notify-send -u critical -a "listen" "Voice input" "Mic captured silence — replug the mic cable (wedged firmware)." 2>/dev/null || true
         exit 1
     fi
