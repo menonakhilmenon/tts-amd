@@ -146,10 +146,10 @@ Infrastructure:
   counts, job endings read finished/failed/was stopped, "read" uses
   reported speech ("Locke reports: ..."), and stock error lines are
   varied so nothing repeats verbatim thrice in an evening. `llm_cloud`
-  retries once when the shared opencode server stalls a request
-  (clarify/ack stay single-shot — latency beats completeness there);
-  recollection questions ("do you remember ...") route to chat, where
-  archival recall answers them.
+  retries once on a stalled request (clarify/ack stay single-shot —
+  latency beats completeness there; see "One-shot LLM calls" below for
+  the stall root causes and their fixes); recollection questions ("do
+  you remember ...") route to chat, where archival recall answers them.
 - **Task codenames**: every dispatched task gets a Final Fantasy character
   name ("Very well. Locke takes it — task 4 on tts-amd"), reused only
   after 48h of inactivity. Users can say "what did Locke say" / "stop
@@ -211,6 +211,27 @@ Infrastructure:
 - **Speech is serialized** via a lock (`.voice/speak.lock`) so concurrent
   hooks queue instead of talking over each other. Spoken summaries are
   logged to `.voice/agentspeak.log`.
+- **One-shot LLM calls (llm.sh) — stall postmortem 2026-07-16**: a day of
+  intermittent "server stalls" (clarify/status/dream timeouts while a
+  fresh `pong` answered in 3s) had TWO root causes, both fixed. (1) The
+  default opencode agent has bash: GLM sometimes went agentic on
+  task-shaped prompts and literally ran `./speak` itself server-side —
+  phantom speech and minutes-long hangs. `llm_run` now passes `--agent
+  oneshot`, a tool-less agent defined in
+  `~/.config/opencode/opencode.jsonc` (`"tools": {"*": false}`); if that
+  config is missing, every internal LLM call errors, so keep it when
+  reinstalling. (2) On timeout, `subprocess.run` killed only the bash
+  wrapper; the orphaned `opencode run` client kept the request burning
+  the provider's concurrency slot and held the stdout pipe past the
+  timeout — orphans piled up and cascaded into more stalls. Both
+  `llm_cloud`s now spawn with `start_new_session` and `killpg` the whole
+  tree on timeout (dream: 300s per attempt, 30s cooldown, one retry).
+  Diagnostic tell for recurrence: session part histograms via
+  `curl :4096/session/<id>/message | jq '[.[].parts[]?.type]'` — a
+  `"tool"` part in a `voicemode-internal` session means the agent config
+  regressed. Unrelated but real: the server itself degrades after days up
+  (event-listener overflow warnings in `.opencode-serve.log`); killing it
+  is safe — `ensure_opencode` relaunches lazily.
 - **PipeWire quirk**: capture streams only deliver frames with an explicit
   *numeric* node-id target (`listen` resolves it via wpctl); default-target
   and by-name capture silently record nothing. Sink monitors additionally
