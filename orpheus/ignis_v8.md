@@ -81,6 +81,24 @@ by the model being improved — original Ignis voice lines, human
 recordings, or a stronger TTS teacher. Both losing models' artifacts are
 kept on disk (GGUFs, merged dirs, probe CSVs).
 
+## v10 outcome (2026-07-16): lost, 26/40 — and reintroduced loops
+
+v10 anchored the dataset with 88 real FFXV clips (re-cut from the
+original compilation by the recovered prepare_data_v10.py) mixed with
+v8's 186 synthetic vocab clips, 5 epochs. Result: 26/40 ok, 4
+borderline, 6 mismatch, **2 loop + 1 long** — the only model today with
+nonzero loop statuses. The real-audio anchor did not restore articulation
+on controller vocabulary, and the bimodal mix (per-epoch batch losses
+~4.6 real vs ~1.1 synthetic) appears to have destabilized generation.
+
+Final standings: v7_2 **31** > v8 27 > v10 26 > v9 25 (of 40 clean).
+Conclusion after three attempts: v7_2 is not reproducible-from-base with
+the data currently available (its own training set no longer exists);
+every retrain regressed. **v7_2 stays deployed.** A future attempt needs
+materially better data — more and cleaner real Ignis audio (the 88 clips
+carry game noise/music bleed and Whisper-guessed transcripts), or human
+recordings of the problem vocabulary — not another recipe knob.
+
 ## Rollback
 
 `orpheus/ignis-orpheus-Q4_K_M-v7_2.gguf` stays on disk. To roll back:
