@@ -821,6 +821,7 @@ def do_chat(intent, original):
     blocks = ignis_memory.memory_block(working_cap=12)
     blocks = (blocks + "\n\n") if blocks else ""
     # "Do you remember ..." — pull relevant records from archival memory.
+    hits = ""
     if re.search(r"\b(remember|recall|forgot|forget|yesterday|last (week|"
                  r"night|month)|previously|the other day|what happened|"
                  r"(did|have|were) (we|i|you))\b", text, re.I):
@@ -833,16 +834,24 @@ def do_chat(intent, original):
               "to the user's remark in ONE or TWO short spoken sentences, in "
               "character: composed, precise, subtle dry wit, British RP. "
               "Ground anything factual in the memory below — never invent "
-              "events or tasks. No stage directions, no quotes.\n"
-              + blocks + "User: " + text)
+              "events or tasks; if the memory holds nothing relevant, say "
+              "things are quiet rather than improvising. No stage "
+              "directions, no quotes.\n" + blocks + "User: " + text)
+    # Composed by GLM turbo: the local 3B invents events ("you've caught me
+    # in the midst of a task review") — the same failure that disqualified
+    # it for acks and status. Offline fallback is a safe template (or a
+    # plainly-attributed archive hit), never local prose.
     try:
-        reply = llm_local("You are a voice assistant.", prompt,
-                          temperature=0.6).strip().strip('"')
+        reply = llm_cloud(prompt, model=CLARIFY_MODEL, timeout=30).strip().strip('"')
         if reply:
             return reply
     except Exception as e:
         log("chat LLM failed: %s" % e)
-    return "At your service."
+    if hits:
+        return "My full faculties are offline just now, but the record " \
+               "says: %s" % hits.splitlines()[0].lstrip("- ")
+    return random.choice(["At your service.", "I'm listening — do go on.",
+                          "Very good. What next?", "Quite so. I'm here."])
 
 
 # ----------------------------------------------------------------- entrypoint
