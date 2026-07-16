@@ -193,6 +193,16 @@ if grep -qiE "of course|my pleasure|think nothing" <<<"$OUT" && [ $((T1 - T0)) -
     ok "greeting-reflex"
 else bad "greeting-reflex" "out='$OUT' took $((T1 - T0))s"; fi
 
+say "Mid-wait murmur"
+MK="${IGNIS_AGENTS_DIR}/.murmur-test"
+touch "$MK"
+OUT="$(IGNIS_MURMUR_DELAYS=1 python3 "$CTL" murmur "$MK" 2>/dev/null)"
+rm -f "$MK"
+OUT2="$(IGNIS_MURMUR_DELAYS=1 python3 "$CTL" murmur "$MK" 2>/dev/null)"
+if grep -qiE "still|bear with|moment|nearly|wait" <<<"$OUT" && [ -z "$OUT2" ]; then
+    ok "murmur"
+else bad "murmur" "fired='$OUT' silent='$OUT2'"; fi
+
 say "Chat persona"
 OUT="$(python3 "$CTL" handle "good evening ignis" 2>/dev/null)"
 [ -n "${OUT// /}" ] && ok "chat-reply" || bad "chat-reply" "empty reply"

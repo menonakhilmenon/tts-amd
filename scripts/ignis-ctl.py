@@ -304,6 +304,31 @@ def gen_ack(text):
     return base
 
 
+MURMUR_LINES = [
+    ["Still with me — this is taking a moment.",
+     "Bear with me a moment longer.",
+     "A moment more, if you please.",
+     "Nearly there, I should think."],
+    ["The cloud is being rather leisurely today — do bear with me.",
+     "Still at it. The models are dawdling, not I.",
+     "Apologies for the wait — this one is dragging its feet."],
+]
+
+
+def murmur_watch(marker):
+    """Speak a brief mid-wait murmur if the marker still exists after each
+    delay — long dead air after the ack reads as a hang, not a pause.
+    handle() removes the marker just before the real reply speaks."""
+    delays = os.environ.get("IGNIS_MURMUR_DELAYS", "12,18")
+    for i, d in enumerate(float(x) for x in delays.split(",") if x):
+        time.sleep(d)
+        if not os.path.isfile(marker):
+            return
+        line = random.choice(MURMUR_LINES[min(i, len(MURMUR_LINES) - 1)])
+        speak(line)
+        print(line)
+
+
 def greeting_reflex(text):
     """Sub-second reply to a greeting — a human answers 'hello' immediately,
     not after a cloud round-trip. Template only; never an LLM."""
@@ -1060,6 +1085,34 @@ def handle(text, do_speak=True):
     if do_speak and reflex is None \
             and (not is_fast or re.match(r"status", text.strip(), re.I)):
         start_ack(text)
+    # Mid-wait murmur: any cloud-bound path gets a watchdog that speaks a
+    # brief "bear with me" if the reply is still cooking after ~12s.
+    # hush() clears the marker just before the real reply speaks.
+    murmur = None
+    if do_speak and (pending or not is_fast or reflex is not None
+                     or re.match(r"status", text.strip(), re.I)):
+        murmur = os.path.join(AGENTS_DIR, ".murmur-%d" % os.getpid())
+        try:
+            now = time.time()
+            for f in os.listdir(AGENTS_DIR):  # sweep orphans of dead handlers
+                p = os.path.join(AGENTS_DIR, f)
+                if f.startswith(".murmur-") and now - os.path.getmtime(p) > 300:
+                    os.remove(p)
+            open(murmur, "w").close()
+            subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "murmur", murmur],
+                start_new_session=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            log("murmur spawn failed: %s" % e)
+            murmur = None
+
+    def hush():
+        if murmur:
+            try:
+                os.remove(murmur)
+            except OSError:
+                pass
     # Clarification layer (GLM turbo): repair STT damage using context; if the
     # instruction is genuinely unclear, ask instead of guessing. Fails open.
     # Bare acknowledgments skip the cloud — UNLESS they answer a pending
@@ -1076,6 +1129,7 @@ def handle(text, do_speak=True):
                 text if not pending else "%s (answer: %s)" % (pending["original"], text),
                 res["question"])
             log("clarify asks: %r for %r" % (res["question"], text))
+            hush()
             if do_speak:
                 speak(res["question"])
             print(res["question"])
@@ -1095,6 +1149,7 @@ def handle(text, do_speak=True):
         reply = do_send(intent)
     elif kind == "read":
         # do_read speaks the message itself (summarized); don't double-speak.
+        hush()
         reply = do_read(intent)
         print(reply)
         append_context(spoken_input, reply)
@@ -1108,11 +1163,13 @@ def handle(text, do_speak=True):
     elif kind == "confirm":
         reply = do_confirm()
     elif kind == "silence":
+        hush()
         reply = do_silence()
         print(reply)
         return reply
     else:
         reply = do_chat(intent, text, already_said=reflex)
+    hush()
     if do_speak:
         speak(reply)
     full = ("%s %s" % (reflex, reply)) if reflex else reply
@@ -1139,6 +1196,8 @@ def main(argv):
         ack = gen_ack(" ".join(args))
         speak(ack)
         print(ack)
+    elif cmd == "murmur":
+        murmur_watch(args[0])
     elif cmd == "dispatch":
         opts = {}
         it = iter(args)
