@@ -52,6 +52,10 @@ if [ "$DO_TYPE" -eq 0 ] && [ "$DO_COPY" -eq 0 ] && [ "$DO_NOTIFY" -eq 0 ] && [ -
 fi
 
 start_recording() {
+    # Barge-in: starting to talk means Ignis stops talking. Silences the
+    # current utterance and flushes queued/in-flight speech (epoch bump) —
+    # also keeps TTS audio from bleeding into the recording.
+    bash "${REPO_DIR}/scripts/hush.sh" 2>/dev/null || true
     rm -f "$WAVFILE"
     # Always pass an explicit NUMERIC node id: on this system WirePlumber
     # never delivers frames to capture streams that autoconnect (no target)

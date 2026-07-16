@@ -318,11 +318,13 @@ MURMUR_LINES = [
 def murmur_watch(marker):
     """Speak a brief mid-wait murmur if the marker still exists after each
     delay — long dead air after the ack reads as a hang, not a pause.
-    handle() removes the marker just before the real reply speaks."""
+    handle() removes the marker just before the real reply speaks; a
+    barge-in (epoch bump) silences the watchdog too."""
+    epoch0 = speak_epoch()
     delays = os.environ.get("IGNIS_MURMUR_DELAYS", "12,18")
     for i, d in enumerate(float(x) for x in delays.split(",") if x):
         time.sleep(d)
-        if not os.path.isfile(marker):
+        if not os.path.isfile(marker) or speak_epoch() != epoch0:
             return
         line = random.choice(MURMUR_LINES[min(i, len(MURMUR_LINES) - 1)])
         speak(line)
@@ -550,6 +552,18 @@ def route(text):
 
 
 # ------------------------------------------------------------------- speaking
+
+EPOCH_FILE = os.path.join(VOICE, "speak-epoch")
+
+
+def speak_epoch():
+    """Barge-in epoch (bumped by scripts/hush.sh when the user starts
+    talking). Speech composed under an older epoch must stay unspoken."""
+    try:
+        return open(EPOCH_FILE).read().strip()
+    except OSError:
+        return "0"
+
 
 def speak(text, summarize=False):
     """Speak as Ignis. summarize=True routes long agent output through the
@@ -1010,7 +1024,10 @@ def do_voicemode(intent):
 
 
 def do_silence():
-    subprocess.run(["pkill", "-f", "paplay"], capture_output=True)
+    # Full hush: kill the current utterance AND flush the queue/in-flight
+    # speech via the barge-in epoch — "be quiet" means all of it.
+    subprocess.run(["bash", os.path.join(REPO, "scripts", "hush.sh")],
+                   capture_output=True)
     return "(silenced)"
 
 
@@ -1064,6 +1081,18 @@ def do_chat(intent, original, already_said=None):
 
 def handle(text, do_speak=True):
     spoken_input = text
+    # Barge-in: if the user starts talking while this command is still being
+    # processed, its spoken output is stale — mute it (text still logged).
+    epoch0 = speak_epoch()
+
+    def may_speak():
+        if not do_speak:
+            return False
+        if speak_epoch() != epoch0:
+            log("reply muted (barge-in) for %r" % text[:60])
+            return False
+        return True
+
     is_fast = bool(FAST_PATH.match(text.strip()))
     pending = load_clarify_pending()
     reflex = None
@@ -1130,7 +1159,7 @@ def handle(text, do_speak=True):
                 res["question"])
             log("clarify asks: %r for %r" % (res["question"], text))
             hush()
-            if do_speak:
+            if may_speak():
                 speak(res["question"])
             print(res["question"])
             append_context(spoken_input, res["question"])
@@ -1170,7 +1199,7 @@ def handle(text, do_speak=True):
     else:
         reply = do_chat(intent, text, already_said=reflex)
     hush()
-    if do_speak:
+    if may_speak():
         speak(reply)
     full = ("%s %s" % (reflex, reply)) if reflex else reply
     print(full)
@@ -1193,8 +1222,10 @@ def main(argv):
         j = resolve_job_target(" ".join(args) or None)
         print(json.dumps({"job_id": j["id"] if j else None}))
     elif cmd == "ack":
+        epoch0 = speak_epoch()
         ack = gen_ack(" ".join(args))
-        speak(ack)
+        if speak_epoch() == epoch0:  # user hasn't barged in meanwhile
+            speak(ack)
         print(ack)
     elif cmd == "murmur":
         murmur_watch(args[0])

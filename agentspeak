@@ -15,8 +15,15 @@ set -euo pipefail
 REPO_DIR="/var/mnt/hdd/tts-amd"
 VOICE_DIR="${REPO_DIR}/.voice"
 LOCK="${VOICE_DIR}/speak.lock"
+EPOCH_FILE="${VOICE_DIR}/speak-epoch"
 MAX_INPUT_CHARS=6000
 mkdir -p "${VOICE_DIR}"
+
+# Barge-in epoch, captured at enqueue: if the user interrupts (scripts/
+# hush.sh bumps the epoch) while this utterance waits for the lock or
+# composes its summary, it discards itself — a reply to a conversation the
+# user has already moved past must not play over their new recording.
+ENQUEUE_EPOCH="$(cat "$EPOCH_FILE" 2>/dev/null || echo 0)"
 
 IGNIS=1
 RAW=0
@@ -57,6 +64,10 @@ fi
 speak_locked() {
     # Queue speech: one utterance at a time, 120s max wait.
     flock -w 120 9 || { echo "[$(date '+%F %T')] speak_locked: LOCK TIMEOUT" >> "${VOICE_DIR}/speak-debug.log"; return 1; }
+    if [ "$(cat "$EPOCH_FILE" 2>/dev/null || echo 0)" != "$ENQUEUE_EPOCH" ]; then
+        echo "[$(date '+%F %T')] discarded (barge-in): ${1:0:60}" >> "${VOICE_DIR}/speak-debug.log"
+        return 0
+    fi
     # 9>&- : _speak_raw may auto-start daemons (ollama, SNAC); they must NOT
     # inherit the lock fd or they hold the speech lock forever (bug 2026-07-15:
     # every hook/ignis utterance silently timed out for hours).

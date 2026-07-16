@@ -124,6 +124,15 @@ Infrastructure:
   ("Bear with me a moment longer"), a wrier second one at ~30s; a marker
   file cleared just before the real reply speaks silences the watchdog
   (`IGNIS_MURMUR_DELAYS` overrides timing in tests).
+- **Barge-in**: starting to talk interrupts him. Every `listen` recording
+  start runs `scripts/hush.sh`, which kills the active utterance (paplay +
+  its `speak.py --text` driver — never the SNAC daemon) and bumps
+  `.voice/speak-epoch`. Everything queued on the speech lock or still
+  composing (agentspeak enqueue, ignis-ctl replies, acks, murmurs)
+  captured the old epoch and discards itself instead of speaking — a
+  reply to a conversation the user moved past never plays over their new
+  recording (text is still logged/answerable). "Be quiet" uses the same
+  full hush.
 - **Composition rules** (feel-human pass, 2026-07-16): user-facing prose
   is NEVER authored by the local 3B — it invents events ("you've caught
   me in the midst of a task review"); acks, status, and chat each learned

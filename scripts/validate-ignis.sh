@@ -207,6 +207,22 @@ if grep -qiE "still|bear with|moment|nearly|wait" <<<"$OUT" && [ -z "$OUT2" ]; t
     ok "murmur"
 else bad "murmur" "fired='$OUT' silent='$OUT2'"; fi
 
+say "Barge-in (queued speech discards after hush)"
+DEBUG="${REPO_DIR}/.voice/speak-debug.log"
+LOCKF="${REPO_DIR}/.voice/speak.lock"
+( flock 9; sleep 3 ) 9>"$LOCKF" &
+HOLDER=$!
+sleep 0.3
+"${REPO_DIR}/agentspeak" --force --raw --source validation -- "barge test utterance" >/dev/null 2>&1 &
+SPKR=$!
+sleep 0.5
+bash "${REPO_DIR}/scripts/hush.sh"
+wait "$SPKR" 2>/dev/null
+wait "$HOLDER" 2>/dev/null
+if tail -3 "$DEBUG" 2>/dev/null | grep -q "discarded (barge-in)"; then
+    ok "barge-in"
+else bad "barge-in" "queued utterance was not discarded"; fi
+
 say "Chat persona"
 OUT="$(python3 "$CTL" handle "good evening ignis" 2>/dev/null)"
 [ -n "${OUT// /}" ] && ok "chat-reply" || bad "chat-reply" "empty reply"
