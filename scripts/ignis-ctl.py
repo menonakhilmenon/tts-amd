@@ -633,21 +633,36 @@ def set_pending(job_id, continue_text):
                    "expires": int(time.time()) + 120}, f)
 
 
+def canned(*variants):
+    """A human never repeats an error line word-for-word three times in one
+    evening ('That request has lapsed — do issue it again', thrice)."""
+    return random.choice(variants)
+
+
 def do_confirm():
     try:
         p = json.load(open(PENDING))
     except Exception:
-        return "There is nothing awaiting confirmation."
+        return canned("There is nothing awaiting confirmation.",
+                      "Nothing is awaiting your confirmation at present.",
+                      "I have nothing pending for you to confirm.")
     try:
         os.remove(PENDING)
     except OSError:
         pass
     if time.time() > p.get("expires", 0):
-        return "That request has lapsed — do issue it again."
+        return canned("That request has lapsed — do issue it again.",
+                      "Too slow, I'm afraid — the window closed. Say the "
+                      "command once more.",
+                      "That confirmation expired before you got to it. Do "
+                      "give the order again.")
     try:
         job = json.load(open(job_path(p["job_id"])))
     except Exception:
-        return "The pending task seems to have vanished. Do issue it again."
+        return canned("The pending task seems to have vanished. Do issue "
+                      "it again.",
+                      "Odd — that pending task is gone from my records. "
+                      "Issue it afresh, if you would.")
     job["perm"] = "full"
     job["status"] = "starting"
     job["updated"] = int(time.time())
@@ -712,7 +727,9 @@ def do_send(intent):
         return "What shall I tell it? Do repeat the instruction."
     job = resolve_job_target(intent.get("target"))
     if job is None:
-        return "I have no tasks on record to send that to."
+        return canned("I have no tasks on record to send that to.",
+                      "There is no task on my books to receive that, "
+                      "I'm afraid.")
     set_focus(job["id"])
     if job.get("status") == "running":
         return ("%s is still at work. Wait for it to finish, or stop it first."
@@ -753,7 +770,8 @@ def do_read(intent):
 def do_stop(intent):
     job = resolve_job_target(intent.get("target"))
     if job is None:
-        return "I have no tasks on record."
+        return canned("I have no tasks on record.",
+                      "My books are empty — no tasks to speak of.")
     set_focus(job["id"])
     if job.get("status") != "running" or not job.get("pid"):
         return "%s is not running — nothing to stop." % job_label(job)
@@ -830,7 +848,11 @@ def last_status(max_age=3600):
 def do_status():
     facts = gather_status_facts()
     if not facts:
-        return "All is quiet. No tasks running, nothing awaiting your attention."
+        return canned("All is quiet. No tasks running, nothing awaiting "
+                      "your attention.",
+                      "The board is clear — nothing running, nothing "
+                      "waiting on you.",
+                      "Quiet as a library. No tasks in motion at present.")
     prompt = ("You are Ignis Scientia: composed, precise, dry wit, British RP. "
               "Give a spoken status report of these coding-agent facts in at "
               "most three short sentences. No markdown, no lists, no quotes. "

@@ -114,7 +114,7 @@ else bad "elevated-pending" "$OUT"; fi
 jq '.expires = 1' "${IGNIS_AGENTS_DIR}/pending.json" > "${IGNIS_AGENTS_DIR}/pending.json.tmp" \
     && mv "${IGNIS_AGENTS_DIR}/pending.json.tmp" "${IGNIS_AGENTS_DIR}/pending.json"
 OUT="$(python3 "$CTL" handle "confirm" 2>/dev/null)"
-if grep -qi "lapsed" <<<"$OUT" && [ "$(jq -r .status "$PJ")" = "pending" ]; then
+if grep -qiE "lapsed|expired|window closed" <<<"$OUT" && [ "$(jq -r .status "$PJ")" = "pending" ]; then
     ok "confirm-lapse"
 else bad "confirm-lapse" "$OUT"; fi
 rm -f "$PJ" "${PJ%.json}.log"
