@@ -96,15 +96,18 @@ Infrastructure:
 
 - **Clarification layer** (GLM turbo, `IGNIS_CLARIFY_MODEL`, default
   `zai-coding-plan/glm-5-turbo`): every non-trivial command is first
-  repaired against context (known projects/agents, current tasks, recent
-  history in `.voice/agents/context.jsonl`) — STT damage like "clod" →
-  claude, "tee tee es a m d" → tts-amd. If something essential is garbled
-  or missing, Ignis asks ONE clarifying question and treats the next
-  utterance as the answer (state in `.voice/agents/clarify-pending.json`,
-  3 min expiry). It never invents specifics (file/feature names). Fails
-  open (25s cap): if the cloud is slow/unreachable, the raw text passes
-  through. Short stereotyped commands ("confirm", "status report", "be
-  quiet") skip the cloud round-trip entirely.
+  repaired against context (known projects/agents, current tasks,
+  long-term memory, and today's working memory) — STT damage like "clod"
+  → claude, "tee tee es a m d" → tts-amd. If something essential is
+  garbled or missing, Ignis asks ONE clarifying question and treats the
+  next utterance as the answer (state in
+  `.voice/agents/clarify-pending.json`, 3 min expiry). It never invents
+  specifics (file/feature names), and references to knowledge it lacks
+  ("the feature bob suggested at lunch") MUST trigger the question rather
+  than pass through to an agent. Fails open (25s cap): if the cloud is
+  slow/unreachable, the raw text passes through. Short stereotyped
+  commands ("confirm", "status report", "be quiet") and greetings skip
+  the cloud round-trip entirely.
 - **Instant acknowledgment**: slow commands (anything cloud-bound, incl.
   status) get an immediate short in-character line spoken while the real
   work runs; the speech lock queues the actual reply behind it. The line's
@@ -112,6 +115,32 @@ Infrastructure:
   template); GLM turbo rephrases it (~2.5s) behind validation gates, with
   the template as fallback. llama3.2:3b was tried and rejected — it
   inverted meanings. Instant commands (confirm, be quiet) skip the ack.
+- **Greeting reflex & mid-wait murmur** (spoken rhythm): greetings, thanks
+  and "how are you" match `GREETING` and get a template reflex spoken in
+  under a second — time-of-day aware, never an LLM; the composed GLM
+  continuation queues behind it on the speech lock and is told not to
+  re-greet. Bare "thank you" is reflex-only (0.03s, no cloud). Any
+  cloud-bound reply still cooking ~12s after the ack gets a spoken murmur
+  ("Bear with me a moment longer"), a wrier second one at ~30s; a marker
+  file cleared just before the real reply speaks silences the watchdog
+  (`IGNIS_MURMUR_DELAYS` overrides timing in tests).
+- **Composition rules** (feel-human pass, 2026-07-16): user-facing prose
+  is NEVER authored by the local 3B — it invents events ("you've caught
+  me in the midst of a task review"); acks, status, and chat each learned
+  this independently. Chat composes on GLM turbo grounded in the memory
+  block, with safe templates as the offline fallback. Prompts carry the
+  local clock and a greeting rule ("Good morning" was once spoken at
+  21:20; never re-greet mid-conversation). Status reports are delta-aware
+  (`memory/last-status.json` — repeat asks report only what changed),
+  ages are rounded like a human ("about 25 minutes ago", never
+  "twenty-three minutes prior"), duplicate registry sessions aggregate to
+  counts, job endings read finished/failed/was stopped, "read" uses
+  reported speech ("Locke reports: ..."), and stock error lines are
+  varied so nothing repeats verbatim thrice in an evening. `llm_cloud`
+  retries once when the shared opencode server stalls a request
+  (clarify/ack stay single-shot — latency beats completeness there);
+  recollection questions ("do you remember ...") route to chat, where
+  archival recall answers them.
 - **Task codenames**: every dispatched task gets a Final Fantasy character
   name ("Very well. Locke takes it — task 4 on tts-amd"), reused only
   after 48h of inactivity. Users can say "what did Locke say" / "stop
