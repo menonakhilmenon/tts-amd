@@ -800,6 +800,28 @@ def gather_status_facts():
     return facts
 
 
+LAST_STATUS = os.path.join(AGENTS_DIR, "memory", "last-status.json")
+
+
+def save_last_status(text):
+    try:
+        os.makedirs(os.path.dirname(LAST_STATUS), exist_ok=True)
+        with open(LAST_STATUS, "w") as f:
+            json.dump({"ts": int(time.time()), "text": text[:600]}, f)
+    except OSError:
+        pass
+
+
+def last_status(max_age=3600):
+    try:
+        p = json.load(open(LAST_STATUS))
+        if time.time() - p.get("ts", 0) < max_age:
+            return p
+    except Exception:
+        pass
+    return None
+
+
 def do_status():
     facts = gather_status_facts()
     if not facts:
@@ -810,17 +832,29 @@ def do_status():
               "NEVER open with a greeting (no good morning/day/evening) — "
               "begin directly with the report. Refer to each task by its "
               "EXACT number from the facts — never invent, merge, or alter "
-              "task numbers or counts. " + time_context() + "\n"
-              "Facts:\n" + "\n".join(facts))
+              "task numbers or counts. " + time_context() + "\n")
+    prev = last_status()
+    if prev:
+        # Humans answer "anything new?" with the delta, not the whole board
+        # again (four near-identical full reports in one 21:20-21:22 stretch).
+        mins = max(1, int((time.time() - prev["ts"]) / 60))
+        prompt += ("You already reported %d minute%s ago: \"%s\"\nMention "
+                   "only what CHANGED since that report; if nothing "
+                   "meaningful changed, say so in ONE short sentence.\n"
+                   % (mins, "s" if mins != 1 else "", prev["text"]))
+    prompt += "Facts:\n" + "\n".join(facts)
     # Accuracy matters most here: the local 3B model invents task numbers,
     # so compose via GLM turbo and fall back to reading the facts plainly.
     try:
         text = llm_cloud(prompt, model=CLARIFY_MODEL, timeout=30).strip()
         if text:
+            save_last_status(text.strip('"'))
             return text.strip('"')
     except Exception as e:
         log("status LLM failed: %s" % e)
-    return " ".join(facts[:3]) + "."
+    fallback = ". ".join(facts[:3]) + "."
+    save_last_status(fallback)
+    return fallback
 
 
 def do_projects():
