@@ -763,8 +763,10 @@ def do_read(intent):
                                               os.path.basename(s.get("dir", "?")) or "?")
     if not msg:
         return "There is nothing on record to read back yet."
-    speak(msg, summarize=True)
-    return "From %s: %s" % (label, msg[:500])
+    # Reported speech: "Locke reports: ..." — the condenser then speaks it
+    # as Ignis relaying the agent, not as raw agent-transcript playback.
+    speak("%s reports the following. %s" % (label, msg), summarize=True)
+    return "%s reports: %s" % (label, msg[:500])
 
 
 def do_stop(intent):
