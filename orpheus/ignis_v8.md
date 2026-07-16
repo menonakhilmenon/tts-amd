@@ -66,10 +66,20 @@ hypotheses: overfit (5 epochs on 186 clips, final-epoch loss 0.54),
 strict filter skewing the set, self-distillation drift (v8 trains on
 v7_2's own output; v7 clips no longer exist to mix back in).
 
-**v9** tests the overfit hypothesis alone: `train_v9.py` = same tokenized
+**v9** tested the overfit hypothesis alone: `train_v9.py` = same tokenized
 v8 dataset, 3 epochs instead of 5, nothing else changed. Same phase-7 +
 A/B gate (probe vs the preserved `probe_bare_results_v7_2.csv` baseline;
 deploy only if it beats 31/40).
+
+**v9 outcome (2026-07-16): lost, 25/40 — worse than v8's 27.** Fewer
+epochs did not help, so overfitting is falsified. The monotonic decline
+v7_2 (31) -> v8@5ep (27) -> v9@3ep (25) points at the DATA: training on
+v7_2's own synthetic output degrades articulation regardless of epoch
+count (self-distillation drift), possibly compounded by the strict
+filter's skew. A future v10 needs training audio that is NOT generated
+by the model being improved — original Ignis voice lines, human
+recordings, or a stronger TTS teacher. Both losing models' artifacts are
+kept on disk (GGUFs, merged dirs, probe CSVs).
 
 ## Rollback
 
