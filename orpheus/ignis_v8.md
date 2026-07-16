@@ -56,6 +56,21 @@ Training recipe is unchanged from v7_2 (it worked): LoRA r=32 alpha=64 on
 `canopylabs/orpheus-3b-0.1-ft`, all projections, rslora, 5 epochs at 1e-4,
 bf16 **on CPU** (GPU training crashes on RDNA4/gfx1201).
 
+## Outcome (2026-07-16) and v9
+
+v8 **lost** the 40-sentence bare A/B to v7_2: 27/40 ok vs 31/40
+(borderline 8 vs 4, mismatch 5=5, loops 0=0 — GenGuard covers loops at
+runtime anyway). Word mangling regressed ("Prompto" -> "prompt turn",
+"tts-amd" -> "Dwayse are blamed"). Rolled back to v7_2. Untested
+hypotheses: overfit (5 epochs on 186 clips, final-epoch loss 0.54),
+strict filter skewing the set, self-distillation drift (v8 trains on
+v7_2's own output; v7 clips no longer exist to mix back in).
+
+**v9** tests the overfit hypothesis alone: `train_v9.py` = same tokenized
+v8 dataset, 3 epochs instead of 5, nothing else changed. Same phase-7 +
+A/B gate (probe vs the preserved `probe_bare_results_v7_2.csv` baseline;
+deploy only if it beats 31/40).
+
 ## Rollback
 
 `orpheus/ignis-orpheus-Q4_K_M-v7_2.gguf` stays on disk. To roll back:
