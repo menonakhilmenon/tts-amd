@@ -143,14 +143,26 @@ def llm_local(system, user, schema=None, temperature=0.0, timeout=45,
         return json.loads(r.read())["message"]["content"]
 
 
-def llm_cloud(prompt, model=None, timeout=120):
+def llm_cloud(prompt, model=None, timeout=120, retries=1):
+    # The shared opencode server intermittently stalls one request while a
+    # fresh one answers in seconds — a single retry beats dropping to the
+    # robotic fallback voice mid-conversation.
     script = 'source "%s/scripts/llm.sh"; llm_run "$1"' % REPO
     env = dict(os.environ)
     if model:
         env["LLM_MODEL"] = model
-    out = subprocess.run(["bash", "-c", script, "_", prompt],
-                         capture_output=True, text=True, timeout=timeout, env=env)
-    return out.stdout.strip()
+    for attempt in range(retries + 1):
+        try:
+            out = subprocess.run(["bash", "-c", script, "_", prompt],
+                                 capture_output=True, text=True,
+                                 timeout=timeout, env=env)
+            if out.stdout.strip():
+                return out.stdout.strip()
+        except subprocess.TimeoutExpired:
+            if attempt >= retries:
+                raise
+            log("llm_cloud stalled (%ss), retrying" % timeout)
+    return ""
 
 
 def extract_json(text):
@@ -264,7 +276,7 @@ def gen_ack(text):
             'meaning — an acknowledgment only: no results, no progress '
             'claims, and keep any task name or number exactly as given. '
             'Output just the line, no quotes.' % (text[:200], base),
-            model=CLARIFY_MODEL, timeout=12).strip().strip('"')
+            model=CLARIFY_MODEL, timeout=12, retries=0).strip().strip('"')
         v = v.splitlines()[0].strip()
         name_ok = (tlabel == "the task"
                    or tlabel.lower() in v.lower()
@@ -297,6 +309,19 @@ def start_ack(text):
 # ----------------------------------------------------- context & clarification
 
 FOCUS_FILE = os.path.join(AGENTS_DIR, "focus.json")
+
+
+def time_context():
+    """Clock + greeting rule for spoken prompts. Without a clock the models
+    guess the time of day (a status report opened with 'Good morning' at
+    21:20); mid-conversation they must not greet at all."""
+    line = "Current local time: %s." % time.strftime("%A %H:%M")
+    last = ignis_memory.last_activity_ts()
+    if last and time.time() - last < 7200:
+        return line + (" You are mid-conversation — do NOT greet; answer "
+                       "directly.")
+    return line + (" Greet only if the user just greeted you, and match "
+                   "the actual time of day.")
 
 
 def append_context(user, reply):
@@ -402,7 +427,8 @@ def clarify(text, pending=None):
     try:
         # Voice interaction: a slow clarifier is worse than an unclarified
         # command — fail open quickly.
-        raw = llm_cloud("\n\n".join(parts), model=CLARIFY_MODEL, timeout=25)
+        raw = llm_cloud("\n\n".join(parts), model=CLARIFY_MODEL, timeout=25,
+                        retries=0)
         parsed = extract_json(raw)
         if parsed and parsed.get("question"):
             return {"question": str(parsed["question"])[:300]}
@@ -781,8 +807,10 @@ def do_status():
     prompt = ("You are Ignis Scientia: composed, precise, dry wit, British RP. "
               "Give a spoken status report of these coding-agent facts in at "
               "most three short sentences. No markdown, no lists, no quotes. "
-              "No greetings. Refer to each task by its EXACT number from the "
-              "facts — never invent, merge, or alter task numbers or counts. "
+              "NEVER open with a greeting (no good morning/day/evening) — "
+              "begin directly with the report. Refer to each task by its "
+              "EXACT number from the facts — never invent, merge, or alter "
+              "task numbers or counts. " + time_context() + "\n"
               "Facts:\n" + "\n".join(facts))
     # Accuracy matters most here: the local 3B model invents task numbers,
     # so compose via GLM turbo and fall back to reading the facts plainly.
@@ -836,7 +864,8 @@ def do_chat(intent, original):
               "Ground anything factual in the memory below — never invent "
               "events or tasks; if the memory holds nothing relevant, say "
               "things are quiet rather than improvising. No stage "
-              "directions, no quotes.\n" + blocks + "User: " + text)
+              "directions, no quotes. " + time_context() + "\n"
+              + blocks + "User: " + text)
     # Composed by GLM turbo: the local 3B invents events ("you've caught me
     # in the midst of a task review") — the same failure that disqualified
     # it for acks and status. Offline fallback is a safe template (or a

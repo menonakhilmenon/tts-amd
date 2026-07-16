@@ -192,6 +192,20 @@ def render_working(cap=WORKING_CAP):
     return "\n".join(render_record(r) for r in working_records(cap))
 
 
+def last_activity_ts():
+    """Timestamp of the most recent context record, or None."""
+    last = None
+    try:
+        for line in open(CONTEXT_FILE):
+            try:
+                last = json.loads(line).get("ts") or last
+            except ValueError:
+                pass
+    except OSError:
+        pass
+    return last
+
+
 def memory_block(working_cap=WORKING_CAP):
     """The block injected into Ignis's prompts: long-term + today's working."""
     parts = []
