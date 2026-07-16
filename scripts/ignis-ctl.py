@@ -59,6 +59,14 @@ FAST_PATH = re.compile(
     r")[.!?]?$",
     re.I)
 
+# Greetings answered by an instant spoken reflex (template, no LLM) while
+# the composed continuation queues behind it on the speech lock.
+GREETING = re.compile(
+    r"^((hello|hi|hey)( there)?( ignis)?|good (morning|afternoon|evening|"
+    r"night)( ignis)?|(thanks|thank you)( very much| ignis)?|"
+    r"how are you( doing)?)[.!?]?$",
+    re.I)
+
 INTENTS = {"status", "dispatch", "send", "read", "stop",
            "projects", "voicemode", "silence", "chat", "confirm"}
 PENDING = os.path.join(AGENTS_DIR, "pending.json")
@@ -294,6 +302,38 @@ def gen_ack(text):
     except Exception as e:
         log("ack gen failed: %s" % e)
     return base
+
+
+def greeting_reflex(text):
+    """Sub-second reply to a greeting — a human answers 'hello' immediately,
+    not after a cloud round-trip. Template only; never an LLM."""
+    t = text.lower()
+    if "thank" in t:
+        return random.choice(["Of course.", "My pleasure.",
+                              "Think nothing of it."])
+    if "how are you" in t:
+        return random.choice(["Quite well, thank you.",
+                              "In fine form, as ever."])
+    hour = time.localtime().tm_hour
+    part = ("morning" if 5 <= hour < 12 else
+            "afternoon" if 12 <= hour < 18 else "evening")
+    return random.choice(["Good %s." % part, "Good %s, sir." % part,
+                          "Good %s. At your service." % part])
+
+
+def speak_bg(text):
+    """Speak immediately in the background (raw, no summarizer); later
+    speak() calls queue behind it on the speech lock."""
+    if os.environ.get("IGNIS_NO_SPEAK"):
+        return
+    try:
+        subprocess.Popen(
+            [os.path.join(REPO, "agentspeak"), "--force", "--raw",
+             "--source", "ignis", "--", text],
+            start_new_session=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        log("reflex speak failed: %s" % e)
 
 
 def start_ack(text):
@@ -945,7 +985,7 @@ def do_silence():
     return "(silenced)"
 
 
-def do_chat(intent, original):
+def do_chat(intent, original, already_said=None):
     # Prefer the user's actual words: the local router sometimes writes its
     # own (hallucinated) ANSWER into the text field instead of copying them.
     text = original or intent.get("text") or ""
@@ -969,7 +1009,11 @@ def do_chat(intent, original):
               "things are quiet rather than improvising. No flattery, and "
               "do not end with a question unless you genuinely need an "
               "answer. No stage directions, no quotes. " + time_context()
-              + "\n" + blocks + "User: " + text)
+              + "\n"
+              + ("You already answered instantly with: \"%s\" — continue "
+                 "with ONE short sentence of substance; no greeting, do "
+                 "not repeat it.\n" % already_said if already_said else "")
+              + blocks + "User: " + text)
     # Composed by GLM turbo: the local 3B invents events ("you've caught me
     # in the midst of a task review") — the same failure that disqualified
     # it for acks and status. Offline fallback is a safe template (or a
@@ -992,16 +1036,30 @@ def do_chat(intent, original):
 def handle(text, do_speak=True):
     spoken_input = text
     is_fast = bool(FAST_PATH.match(text.strip()))
+    pending = load_clarify_pending()
+    reflex = None
+    if is_fast and not pending and GREETING.match(text.strip()):
+        # A human answers "hello" within a second: speak the template reflex
+        # now; the composed continuation queues behind it on the speech lock.
+        reflex = greeting_reflex(text)
+        if do_speak:
+            speak_bg(reflex)
+        if re.search(r"\bthank", text, re.I):
+            # Thanks needs no continuation — and no cloud at all.
+            print(reflex)
+            append_context(spoken_input, reflex)
+            return reflex
     # Fill the dead air: slow paths (cloud clarify/compose) get an immediate
     # spoken acknowledgment from the fast local model. Instant commands
-    # (confirm, be quiet) skip it — the real reply would race the filler.
-    if do_speak and (not is_fast or re.match(r"status", text.strip(), re.I)):
+    # (confirm, be quiet) and reflexed greetings skip it — the real reply
+    # would race the filler.
+    if do_speak and reflex is None \
+            and (not is_fast or re.match(r"status", text.strip(), re.I)):
         start_ack(text)
     # Clarification layer (GLM turbo): repair STT damage using context; if the
     # instruction is genuinely unclear, ask instead of guessing. Fails open.
     # Bare acknowledgments skip the cloud — UNLESS they answer a pending
     # clarification question, which must go through the merge flow.
-    pending = load_clarify_pending()
     if pending or not is_fast:
         if pending:
             try:
@@ -1050,12 +1108,13 @@ def handle(text, do_speak=True):
         print(reply)
         return reply
     else:
-        reply = do_chat(intent, text)
+        reply = do_chat(intent, text, already_said=reflex)
     if do_speak:
         speak(reply)
-    print(reply)
-    append_context(spoken_input, reply)
-    return reply
+    full = ("%s %s" % (reflex, reply)) if reflex else reply
+    print(full)
+    append_context(spoken_input, full)
+    return full
 
 
 def main(argv):

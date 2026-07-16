@@ -185,6 +185,14 @@ say "Status report composition"
 OUT="$(python3 "$CTL" handle "status report" 2>/dev/null)"
 [ -n "${OUT// /}" ] && ok "status-compose" || bad "status-compose" "empty reply"
 
+say "Greeting reflex (instant, no cloud)"
+T0=$(date +%s)
+OUT="$(python3 "$CTL" handle "thank you" 2>/dev/null)"
+T1=$(date +%s)
+if grep -qiE "of course|my pleasure|think nothing" <<<"$OUT" && [ $((T1 - T0)) -le 3 ]; then
+    ok "greeting-reflex"
+else bad "greeting-reflex" "out='$OUT' took $((T1 - T0))s"; fi
+
 say "Chat persona"
 OUT="$(python3 "$CTL" handle "good evening ignis" 2>/dev/null)"
 [ -n "${OUT// /}" ] && ok "chat-reply" || bad "chat-reply" "empty reply"
