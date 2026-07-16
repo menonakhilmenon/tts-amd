@@ -79,13 +79,13 @@ Intents:
 - "status": user asks what the agents are doing, progress, anything running, a report.
 - "dispatch": start a NEW task. Fields: agent ("claude" or "opencode", null if unspecified), project (the project/directory name mentioned, null if none), instruction (the task, imperative), elevated (true ONLY if the user explicitly grants full/all permissions, e.g. "with full permissions").
 - "send": give a follow-up instruction to an EXISTING/most recent task. Fields: target (words identifying which task, null = latest), instruction.
-- "read": read out / repeat what a task or agent said. Fields: target.
+- "read": read out / repeat what a task or agent SAID (its reply). Fields: target. NOT for memory/recollection questions.
 - "stop": stop/cancel/kill a task. Fields: target.
 - "projects": list known projects.
 - "voicemode": mute/unmute spoken agent replies. Fields: setting ("on"/"off").
 - "silence": stop speaking right now / be quiet.
 - "confirm": the user confirms/approves a pending request ("confirm", "yes do it", "approved").
-- "chat": anything else — greetings, questions, remarks. Fields: text (the original words).
+- "chat": anything else — greetings, questions, remarks, and memory/recollection questions ("do you remember ...", "what happened yesterday/last week", "what did we do ..."). Fields: text (the user's words copied VERBATIM — never your own answer).
 
 Examples:
 "what are you all working on" -> {"intent":"status"}
@@ -103,6 +103,8 @@ Examples:
 "yes go ahead" -> {"intent":"confirm"}
 "can you confirm that it works" -> {"intent":"chat","text":"can you confirm that it works"}
 "good morning ignis" -> {"intent":"chat","text":"good morning ignis"}
+"do you remember the qwen branch from yesterday" -> {"intent":"chat","text":"do you remember the qwen branch from yesterday"}
+"what happened last week with the blog project" -> {"intent":"chat","text":"what happened last week with the blog project"}
 """
 
 WORD_NUMS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
@@ -813,7 +815,9 @@ def do_silence():
 
 
 def do_chat(intent, original):
-    text = intent.get("text") or original
+    # Prefer the user's actual words: the local router sometimes writes its
+    # own (hallucinated) ANSWER into the text field instead of copying them.
+    text = original or intent.get("text") or ""
     blocks = ignis_memory.memory_block(working_cap=12)
     blocks = (blocks + "\n\n") if blocks else ""
     # "Do you remember ..." — pull relevant records from archival memory.
