@@ -126,6 +126,23 @@ Infrastructure:
   "tell him to add tests" → "tell task 11 to add tests", "what did it
   say" reads the focused task. Untargeted commands prefer the focused
   task over merely-latest.
+- **Three-tier memory + nightly dream** (`scripts/ignis_memory.py`, state in
+  `.voice/agents/memory/`): *working* memory is the day's context.jsonl
+  records since the last dream; *long-term* memory (`long-term.json`) is a
+  size-capped (3500 chars) durable store; both are injected into the
+  clarifier and chat prompts, so Ignis always knows the day so far and the
+  lasting background. Each night at 03:30 (systemd user timer, installed by
+  `scripts/install-dream-timer.sh`; manually: `ignis --dream`) Ignis
+  *dreams*: cloud GLM (`IGNIS_DREAM_MODEL`, default glm-5.1 — never the
+  local 3B, it invents facts) summarizes the day, writes durable items to
+  long-term memory and key details to *archival* memory
+  (`memory/archive/`: per-day dream reports, searchable `facts.jsonl`,
+  rotated raw context). Long-term entries age: after 14 days they are
+  condensed together; when stale (45 d, low importance) or over budget they
+  are evicted INTO the archive — memory fades, it is never destroyed.
+  "Do you remember ..." chat questions trigger keyword recall over the
+  archive (`ignis --recall "<q>"`; `ignis --memory` shows the injected
+  block). A failed dream aborts cleanly and retries the next night.
 - **Agent registry** (`.voice/agents/registry/`): every Claude Code session
   (SessionStart/Stop/Notification/SessionEnd hooks) and OpenCode session
   (voice plugin) is tracked with status running/idle/needs_input/ended, its

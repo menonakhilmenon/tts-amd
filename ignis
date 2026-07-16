@@ -9,6 +9,9 @@
 #   ignis --toggle            hotkey mode (Meta+Alt+I): toggle recording,
 #                             the transcript is handled by the controller
 #   ignis --handle "<text>"   internal: handle + desktop-notify the reply
+#   ignis --dream             run the nightly memory consolidation now
+#   ignis --memory            print the memory block Ignis sees (debug)
+#   ignis --recall "<query>"  search Ignis's archival memory
 #
 # Commands Ignis understands (freely phrased): status reports, dispatching
 # tasks ("have claude fix the tests in tts amd"), follow-ups ("tell task two
@@ -38,11 +41,21 @@ case "${1:-}" in
         shift
         exec python3 "$CTL" route "$*"
         ;;
+    --dream)
+        exec python3 "${REPO_DIR}/scripts/ignis_memory.py" dream
+        ;;
+    --memory)
+        exec python3 "${REPO_DIR}/scripts/ignis_memory.py" render
+        ;;
+    --recall)
+        shift
+        exec python3 "${REPO_DIR}/scripts/ignis_memory.py" recall "$*"
+        ;;
     --type)
         TYPE_MODE=1
         ;;
     -h|--help)
-        grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -17; exit 0
+        grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -20; exit 0
         ;;
     "")
         TYPE_MODE=0

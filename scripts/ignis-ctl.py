@@ -24,6 +24,9 @@ import sys
 import time
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ignis_memory  # working/long-term/archival memory (see its docstring)
+
 REPO = "/var/mnt/hdd/tts-amd"
 VOICE = os.path.join(REPO, ".voice")
 # IGNIS_AGENTS_DIR redirects ALL mutable controller state (jobs, history,
@@ -117,7 +120,9 @@ def log(msg):
 
 def llm_local(system, user, schema=None, temperature=0.0, timeout=45,
               num_predict=None):
-    options = {"temperature": temperature}
+    # num_ctx: memory injection makes prompts outgrow Ollama's default
+    # window, which silently truncates from the front — the persona first.
+    options = {"temperature": temperature, "num_ctx": 8192}
     if num_predict:
         options["num_predict"] = num_predict
     body = {
@@ -299,33 +304,6 @@ def append_context(user, reply):
                             "ignis": reply[:300]}) + "\n")
 
 
-def recent_context(n=10, max_age=7200):
-    """Last n history records: exchanges ({user, ignis}) and task events
-    ({event}) appended by ignis-job.sh, newest last."""
-    out = []
-    try:
-        lines = open(CONTEXT_FILE).readlines()[-n:]
-        now = time.time()
-        for line in lines:
-            rec = json.loads(line)
-            if now - rec.get("ts", 0) < max_age:
-                out.append(rec)
-    except Exception:
-        pass
-    return out
-
-
-def render_context(ctx):
-    lines = []
-    for c in ctx:
-        if "event" in c:
-            lines.append("note: %s" % c["event"])
-        else:
-            lines.append("user: %s\nignis: %s" % (c.get("user", ""),
-                                                  c.get("ignis", "")))
-    return "\n".join(lines)
-
-
 def set_focus(jid):
     """Remember which task the conversation is currently about."""
     try:
@@ -370,9 +348,15 @@ def clarify(text, pending=None):
                      "(\"promto\" -> Prompto, \"gladio\" -> Gladiolus) and "
                      "resolve them to the task number in the output command "
                      "(\"what did Prompto say\" -> \"what did task 3 say\").")
-    ctx = recent_context()
+    lt = ignis_memory.render_long_term()
+    if lt:
+        parts.append("Ignis's long-term memory (background knowledge about "
+                     "the user and projects — use it for vocabulary and "
+                     "context only, never as the source of a command):\n" + lt)
+    ctx = ignis_memory.render_working(14)
     if ctx:
-        parts.append("Conversation history (oldest first):\n" + render_context(ctx))
+        parts.append("Working memory — today's conversation and task "
+                     "events, oldest first:\n" + ctx)
     foc = get_focus()
     if foc is not None:
         parts.append("Task currently under discussion (the default for vague "
@@ -830,13 +814,23 @@ def do_silence():
 
 def do_chat(intent, original):
     text = intent.get("text") or original
-    ctx = recent_context(6)
-    history = ("Recent history:\n" + render_context(ctx) + "\n") if ctx else ""
+    blocks = ignis_memory.memory_block(working_cap=12)
+    blocks = (blocks + "\n\n") if blocks else ""
+    # "Do you remember ..." — pull relevant records from archival memory.
+    if re.search(r"\b(remember|recall|forgot|forget|yesterday|last (week|"
+                 r"night|month)|previously|the other day|what happened|"
+                 r"(did|have|were) (we|i|you))\b", text, re.I):
+        hits = ignis_memory.recall(text)
+        if hits:
+            blocks += ("From Ignis's archival memory (possibly relevant "
+                       "records):\n" + hits + "\n\n")
     prompt = ("You are Ignis Scientia from Final Fantasy XV, serving as the "
               "user's calm, capable majordomo for their coding agents. Reply "
               "to the user's remark in ONE or TWO short spoken sentences, in "
-              "character: composed, precise, subtle dry wit, British RP. No "
-              "stage directions, no quotes.\n" + history + "User: " + text)
+              "character: composed, precise, subtle dry wit, British RP. "
+              "Ground anything factual in the memory below — never invent "
+              "events or tasks. No stage directions, no quotes.\n"
+              + blocks + "User: " + text)
     try:
         reply = llm_local("You are a voice assistant.", prompt,
                           temperature=0.6).strip().strip('"')

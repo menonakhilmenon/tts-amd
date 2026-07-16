@@ -138,6 +138,49 @@ if jq -e '.question' <<<"$R" >/dev/null 2>&1; then
     ok "clarify-asks"
 else bad "clarify-asks" "$R"; fi
 
+say "Memory system (working / long-term / archival)"
+MEMPY="${REPO_DIR}/scripts/ignis_memory.py"
+MEM_DIR="${IGNIS_AGENTS_DIR}/memory"
+mkdir -p "${MEM_DIR}/archive"
+NOW=$(date +%s)
+cat > "${MEM_DIR}/long-term.json" <<EOF
+{"entries": [{"id": 1, "created": ${NOW}, "updated": ${NOW},
+ "text": "akhil's cat is named Biscuit", "importance": 4, "tier": "recent"}]}
+EOF
+printf '{"ts":%s,"user":"good morning ignis","ignis":"Good morning."}\n' "$NOW" \
+    >> "${IGNIS_AGENTS_DIR}/context.jsonl"
+R="$(python3 "$MEMPY" render 2>/dev/null)"
+if grep -q "Biscuit" <<<"$R" && grep -q "good morning ignis" <<<"$R"; then
+    ok "memory-render"
+else bad "memory-render" "$(head -c 200 <<<"$R")"; fi
+
+printf '{"ts":%s,"day":"2026-07-01","topic":"gpu driver fix","text":"ROCm 6.4.1 stopped the gfx1201 resets"}\n' \
+    "$NOW" > "${MEM_DIR}/archive/facts.jsonl"
+R="$(python3 "$MEMPY" recall "what stopped the gfx1201 resets" 2>/dev/null)"
+grep -q "ROCm 6.4.1" <<<"$R" && ok "memory-recall" || bad "memory-recall" "$R"
+
+# Eviction: overfill long-term with stale filler; compact (no LLM) must shed
+# it to the archive, stay under budget, and keep the important fresh entry.
+python3 - "$MEM_DIR" "$NOW" <<'PYEOF'
+import json, sys
+mem, now = sys.argv[1], int(sys.argv[2])
+old = now - 90 * 86400
+entries = [{"id": i, "created": old, "updated": old,
+            "text": ("filler memory %d " % i) + "x" * 300,
+            "importance": 1, "tier": "condensed"} for i in range(1, 15)]
+entries.append({"id": 99, "created": now, "updated": now,
+                "text": "akhil's cat is named Biscuit",
+                "importance": 5, "tier": "recent"})
+json.dump({"entries": entries}, open(mem + "/long-term.json", "w"))
+PYEOF
+python3 "$MEMPY" compact >/dev/null 2>&1
+CH="$(python3 "$MEMPY" status 2>/dev/null | jq -r .long_term_chars)"
+if [ "${CH:-99999}" -le 3500 ] \
+    && grep -q "Biscuit" "${MEM_DIR}/long-term.json" \
+    && grep -q "filler memory" "${MEM_DIR}/archive/facts.jsonl"; then
+    ok "memory-evict"
+else bad "memory-evict" "chars=${CH:-?}"; fi
+
 say "Status report composition"
 OUT="$(python3 "$CTL" handle "status report" 2>/dev/null)"
 [ -n "${OUT// /}" ] && ok "status-compose" || bad "status-compose" "empty reply"
@@ -168,6 +211,25 @@ if [ "$QUICK" -eq 0 ]; then
         fi
         rm -f "$JF" "${JOBS_DIR}/job-${JID}.log"
     fi
+
+    say "Nightly dream (cloud consolidation)"
+    OLD=$((NOW - 14400))
+    cat >> "${IGNIS_AGENTS_DIR}/context.jsonl" <<EOF
+{"ts": ${OLD}, "user": "have claude add a dark mode toggle in the blog project", "ignis": "Very well. Tifa takes it - task 7."}
+{"ts": ${OLD}, "event": "Tifa (task 7, claude on blog) finished: added the dark mode toggle"}
+{"ts": ${OLD}, "user": "from now on always run the blog tests before finishing a task there", "ignis": "Noted."}
+EOF
+    R="$(python3 "$MEMPY" dream 2>/dev/null)"
+    TODAY="$(date +%F)"
+    if grep -q "Dream complete" <<<"$R" && [ -s "${MEM_DIR}/archive/${TODAY}.md" ] \
+        && jq -e '.last_dream_ts' "${MEM_DIR}/state.json" >/dev/null 2>&1; then
+        ok "dream-run"
+    else bad "dream-run" "$(head -c 160 <<<"$R")"; fi
+    # Rotation: the 4h-old records left the live context for the raw archive.
+    if ! grep -q "dark mode toggle in the blog" "${IGNIS_AGENTS_DIR}/context.jsonl" \
+        && grep -q "dark mode" "${MEM_DIR}"/archive/raw/context-*.jsonl 2>/dev/null; then
+        ok "dream-rotate"
+    else bad "dream-rotate" "old records still live or missing from archive"; fi
 
     say "Spoken reply (real speech, requires TTS stack)"
     BEFORE="$(wc -l < "$SPEAK_LOG" 2>/dev/null || echo 0)"
