@@ -47,11 +47,16 @@ CONTEXT_FILE = os.path.join(AGENTS_DIR, "context.jsonl")
 CLARIFY_PENDING = os.path.join(AGENTS_DIR, "clarify-pending.json")
 
 # Commands so short and stereotyped that a cloud round-trip is pure latency.
+# Greetings and thanks are here too: nothing in them needs STT repair, and a
+# human answers "hello" fast — the clarifier cap alone could add 25s.
 FAST_PATH = re.compile(
     r"^(confirm|yes|no|okay|ok|be quiet|quiet|silence|shut up|stop talking|"
     r"status( report)?|status update|dismissed|never ?mind|cancel that|"
     r"yes,? (please )?(proceed|go ahead|do it)|(please )?(proceed|go ahead)|"
-    r"do it|yes please)[.!]?$",
+    r"do it|yes please|"
+    r"(hello|hi|hey)( there)?( ignis)?|good (morning|afternoon|evening|night)"
+    r"( ignis)?|(thanks|thank you)( very much| ignis)?|how are you( doing)?"
+    r")[.!?]?$",
     re.I)
 
 INTENTS = {"status", "dispatch", "send", "read", "stop",
