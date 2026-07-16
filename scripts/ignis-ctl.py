@@ -157,24 +157,32 @@ def llm_local(system, user, schema=None, temperature=0.0, timeout=45,
 
 
 def llm_cloud(prompt, model=None, timeout=120, retries=1):
-    # The shared opencode server intermittently stalls one request while a
-    # fresh one answers in seconds — a single retry beats dropping to the
-    # robotic fallback voice mid-conversation.
+    # A retry beats dropping to the robotic fallback voice — but on timeout
+    # the WHOLE process group must die: killing just the bash wrapper
+    # orphans the opencode client, which keeps burning a provider slot and
+    # holds the stdout pipe past our timeout. A day of such orphans was the
+    # root of the recurring "server stalls" (2026-07-16).
     script = 'source "%s/scripts/llm.sh"; llm_run "$1"' % REPO
     env = dict(os.environ)
     if model:
         env["LLM_MODEL"] = model
     for attempt in range(retries + 1):
+        p = subprocess.Popen(["bash", "-c", script, "_", prompt],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, env=env, start_new_session=True)
         try:
-            out = subprocess.run(["bash", "-c", script, "_", prompt],
-                                 capture_output=True, text=True,
-                                 timeout=timeout, env=env)
-            if out.stdout.strip():
-                return out.stdout.strip()
+            out, _ = p.communicate(timeout=timeout)
+            if out.strip():
+                return out.strip()
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, 9)
+            except ProcessLookupError:
+                pass
+            p.communicate()
             if attempt >= retries:
                 raise
-            log("llm_cloud stalled (%ss), retrying" % timeout)
+            log("llm_cloud stalled (%ss), tree killed, retrying" % timeout)
     return ""
 
 

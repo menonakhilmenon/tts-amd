@@ -76,23 +76,36 @@ def day_of(ts):
 
 # ------------------------------------------------------------------ LLM (cloud)
 
-def llm_cloud(prompt, timeout=120, retries=2):
-    # The shared opencode server intermittently stalls a single request
-    # while a fresh one answers in seconds — retry rather than lose a
-    # whole night's dream to one wedged call.
+def llm_cloud(prompt, timeout=300, retries=1):
+    # Nightly job — patience over snappiness: glm-5.1's reasoning time is
+    # high-variance (usually ~20s, occasionally minutes). On timeout, kill
+    # the WHOLE process group: killing just the bash wrapper orphans the
+    # opencode client, which keeps the request burning a provider slot and
+    # holds the stdout pipe (Python then blocks past its own timeout) —
+    # today's cascade of "server stalls" was exactly these orphans piling
+    # up. Cool down before retrying so the provider slot clears.
     script = 'source "%s/scripts/llm.sh"; llm_run "$1"' % REPO
     env = dict(os.environ, LLM_MODEL=DREAM_MODEL)
     for attempt in range(retries + 1):
+        p = subprocess.Popen(["bash", "-c", script, "_", prompt],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, env=env, start_new_session=True)
         try:
-            out = subprocess.run(["bash", "-c", script, "_", prompt],
-                                 capture_output=True, text=True,
-                                 timeout=timeout, env=env)
-            if out.stdout.strip():
-                return out.stdout.strip()
+            out, _ = p.communicate(timeout=timeout)
+            if out.strip():
+                return out.strip()
+            log("llm_cloud attempt %d returned empty" % (attempt + 1))
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, 9)
+            except ProcessLookupError:
+                pass
+            p.communicate()
+            log("llm_cloud attempt %d timed out (%ss), tree killed"
+                % (attempt + 1, timeout))
             if attempt >= retries:
                 raise
-        log("llm_cloud attempt %d empty/stalled, retrying" % (attempt + 1))
+        time.sleep(30)
     return ""
 
 
