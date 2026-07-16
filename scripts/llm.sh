@@ -40,12 +40,17 @@ llm_run_local() {
         | jq -r '.message.content // empty' 2>/dev/null
 }
 
-# llm_run <prompt> — prints the model's reply (ANSI stripped) to stdout
+# llm_run <prompt> — prints the model's reply (ANSI stripped) to stdout.
+# --agent oneshot (defined in ~/.config/opencode/opencode.jsonc): a
+# TOOL-LESS agent. The default agent has bash, and GLM sometimes went
+# agentic on prompt-shaped tasks — it literally ran `./speak` itself
+# server-side (phantom speech, minutes-long stalls, 2026-07-16).
 llm_run() {
     ensure_opencode || return 1
     opencode run \
         --attach "${OPENCODE_URL}" \
         --title "voicemode-internal" \
+        --agent oneshot \
         -m "${LLM_MODEL}" \
         "$1" 2>/dev/null \
         | sed 's/\x1b\[[0-9;]*m//g'

@@ -178,6 +178,11 @@ Infrastructure:
   rotated raw context). Long-term entries age: after 14 days they are
   condensed together; when stale (45 d, low importance) or over budget they
   are evicted INTO the archive — memory fades, it is never destroyed.
+  The dream also *tunes* existing entries (≤4/night, ids validated): when
+  the day contradicts, supersedes, or duplicates one it may update, drop,
+  or reweight it — grounded in a stated reason, with retired/superseded
+  text archived to the facts ledger and every revision listed in the
+  dream report.
   "Do you remember ..." chat questions trigger keyword recall over the
   archive (`ignis --recall "<q>"`; `ignis --memory` shows the injected
   block). A failed dream aborts cleanly and retries the next night.

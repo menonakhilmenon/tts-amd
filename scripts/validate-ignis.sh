@@ -185,6 +185,35 @@ if [ "${CH:-99999}" -le 3500 ] \
     ok "memory-evict"
 else bad "memory-evict" "chars=${CH:-?}"; fi
 
+# Dream revisions: update/drop applied conservatively, junk ignored,
+# nothing destroyed (retired/superseded text lands in the facts ledger).
+R="$(python3 - "$REPO_DIR" <<'PYEOF'
+import sys, os
+sys.path.insert(0, os.path.join(sys.argv[1], "scripts"))
+import ignis_memory as m
+entries = [
+    {"id": 1, "created": 1, "updated": 1, "text": "akhil prefers tabs", "importance": 4, "tier": "recent"},
+    {"id": 2, "created": 1, "updated": 1, "text": "obsolete fact", "importance": 3, "tier": "recent"},
+    {"id": 3, "created": 1, "updated": 1, "text": "untouched", "importance": 3, "tier": "recent"},
+]
+applied = m.apply_revisions(entries, [
+    {"id": 1, "action": "update", "text": "akhil prefers spaces", "importance": 5, "reason": "reversed today"},
+    {"id": 2, "action": "drop", "reason": "no longer true"},
+    {"id": 99, "action": "drop", "reason": "bad id must be ignored"},
+    {"id": 3, "action": "explode", "reason": "bad action must be ignored"},
+])
+assert len(applied) == 2, applied
+assert [e["id"] for e in entries] == [1, 3]
+assert entries[0]["text"] == "akhil prefers spaces" and entries[0]["importance"] == 5
+assert entries[1]["text"] == "untouched"
+print("OK")
+PYEOF
+)"
+if [ "$R" = "OK" ] && grep -q "retired memory" "${MEM_DIR}/archive/facts.jsonl" \
+    && grep -q "superseded memory" "${MEM_DIR}/archive/facts.jsonl"; then
+    ok "memory-revise"
+else bad "memory-revise" "$R"; fi
+
 say "Status report composition"
 OUT="$(python3 "$CTL" handle "status report" 2>/dev/null)"
 [ -n "${OUT// /}" ] && ok "status-compose" || bad "status-compose" "empty reply"

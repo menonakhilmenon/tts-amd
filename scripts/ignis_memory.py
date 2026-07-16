@@ -76,13 +76,24 @@ def day_of(ts):
 
 # ------------------------------------------------------------------ LLM (cloud)
 
-def llm_cloud(prompt, timeout=240):
+def llm_cloud(prompt, timeout=120, retries=2):
+    # The shared opencode server intermittently stalls a single request
+    # while a fresh one answers in seconds — retry rather than lose a
+    # whole night's dream to one wedged call.
     script = 'source "%s/scripts/llm.sh"; llm_run "$1"' % REPO
     env = dict(os.environ, LLM_MODEL=DREAM_MODEL)
-    out = subprocess.run(["bash", "-c", script, "_", prompt],
-                         capture_output=True, text=True, timeout=timeout,
-                         env=env)
-    return out.stdout.strip()
+    for attempt in range(retries + 1):
+        try:
+            out = subprocess.run(["bash", "-c", script, "_", prompt],
+                                 capture_output=True, text=True,
+                                 timeout=timeout, env=env)
+            if out.stdout.strip():
+                return out.stdout.strip()
+        except subprocess.TimeoutExpired:
+            if attempt >= retries:
+                raise
+        log("llm_cloud attempt %d empty/stalled, retrying" % (attempt + 1))
+    return ""
 
 
 def extract_json(text):
@@ -131,6 +142,15 @@ def add_long_term(entries, items, now=None):
         added.append(e)
         nid += 1
     return added
+
+
+def render_for_dream(entries):
+    """Long-term entries with ids — the dream may revise them by id."""
+    return "\n".join(
+        "- [id %d, importance %d, %s] %s"
+        % (e.get("id", 0), e.get("importance", 3),
+           day_of(e.get("created", 0)), e["text"])
+        for e in sorted(entries, key=lambda e: e.get("created", 0)))
 
 
 def render_long_term(entries=None):
@@ -358,12 +378,14 @@ DREAM_PROMPT = """You are the nightly memory consolidation ("dream") of Ignis, a
 
 {"summary": "<2-4 sentence narrative of the day, past tense>",
  "long_term": [{"text": "<one durable fact worth knowing weeks from now>", "importance": 1-5}],
- "facts": [{"topic": "<2-4 words>", "text": "<one specific detail worth archiving for later recall>"}]}
+ "facts": [{"topic": "<2-4 words>", "text": "<one specific detail worth archiving for later recall>"}],
+ "revisions": [{"id": <id of an existing entry>, "action": "update"|"drop"|"reweight", "text": "<new one-sentence text, update only>", "importance": 1-5, "reason": "<why, grounded in today>"}]}
 
 Rules:
 - long_term: 0-5 items, one sentence each — only things with lasting value: user preferences and corrections, project state changes, recurring problems, decisions, lessons. NEVER repeat or rephrase anything already in the current long-term memory. Small talk and routine status checks do not belong here.
 - facts: 0-10 items — specific details (names, task outcomes, numbers, error messages) that may matter for later recall but not for every conversation.
 - Importance: 5 = user preference/standing instruction, 4 = significant project event or lesson, 3 = ordinary durable fact, 1-2 = marginal.
+- revisions: 0-4 items — maintenance of EXISTING long-term entries (listed below with their ids), ONLY when today's working memory contradicts, supersedes, or duplicates one. "update" rewrites the entry to one current sentence (e.g. a preference reversed, project state moved on); "drop" retires an entry that no longer holds; "reweight" changes only its importance. Always give a short reason grounded in today's events. If two entries became redundant, update one and drop the other. An entry today said nothing about is left alone — when in doubt, do not revise.
 - An uneventful day yields empty lists. Never invent anything not present below.
 
 Current long-term memory:
@@ -371,6 +393,54 @@ Current long-term memory:
 
 Today's working memory (oldest first):
 %s"""
+
+
+def apply_revisions(entries, revisions, now=None):
+    """Apply the dream's revisions to existing long-term entries —
+    conservatively: at most 4 per night, ids must exist, and nothing is
+    destroyed (dropped/superseded text goes to the archival facts ledger).
+    Returns human-readable lines describing what was applied."""
+    now = now or int(time.time())
+    applied = []
+    by_id = {e.get("id"): e for e in entries}
+    for r in (revisions or [])[:4]:
+        try:
+            e = by_id.get(int(r.get("id")))
+        except (TypeError, ValueError):
+            continue
+        action = r.get("action")
+        if e is None or action not in ("update", "drop", "reweight"):
+            continue
+        reason = str(r.get("reason", "")).strip()[:200] or "no reason given"
+        imp = r.get("importance")
+        imp = int(imp) if str(imp).lstrip("-").isdigit() else None
+        imp = imp if imp is not None and 1 <= imp <= 5 else None
+        if action == "drop":
+            entries.remove(e)
+            by_id.pop(e.get("id"), None)
+            append_facts([{"topic": "retired memory",
+                           "text": "%s (retired: %s)" % (e["text"], reason)}])
+            applied.append("dropped id %d (%s): %s"
+                           % (e["id"], reason, e["text"][:80]))
+        elif action == "update":
+            text = str(r.get("text", "")).strip()[:300]
+            if not text or text.lower() == e["text"].lower():
+                continue
+            append_facts([{"topic": "superseded memory",
+                           "text": "%s (superseded: %s)" % (e["text"], reason)}])
+            applied.append("updated id %d (%s): %r -> %r"
+                           % (e["id"], reason, e["text"][:60], text[:60]))
+            e["text"] = text
+            e["updated"] = now
+            if imp is not None:
+                e["importance"] = imp
+        elif action == "reweight" and imp is not None \
+                and imp != e.get("importance"):
+            applied.append("reweighted id %d: %d -> %d (%s)"
+                           % (e["id"], e.get("importance", 3), imp, reason))
+            e["importance"] = imp
+            e["updated"] = now
+    return applied
 
 
 def rotate_context(now=None):
@@ -410,7 +480,8 @@ def dream():
     day = day_of(now)
     records = working_records()
     notes = []
-    added, facts, summary = [], [], ""
+    added, facts, revised = [], [], []
+    summary = ""
     if len(records) < 2:
         notes.append("an uneventful day — nothing to dream about")
     else:
@@ -418,7 +489,7 @@ def dream():
                                for r in records)[-14000:]
         entries = load_long_term()
         try:
-            raw = llm_cloud(DREAM_PROMPT % (render_long_term(entries)
+            raw = llm_cloud(DREAM_PROMPT % (render_for_dream(entries)
                                             or "(empty)", transcript))
             parsed = extract_json(raw) if raw else None
         except Exception as e:
@@ -431,8 +502,12 @@ def dream():
             return "The dream failed — the cloud model gave no usable " \
                    "reply. Working memory left untouched for the next night."
         summary = str(parsed.get("summary", "")).strip()[:1200]
+        revised = apply_revisions(entries, parsed.get("revisions"), now=now)
         added = add_long_term(entries, parsed.get("long_term") or [], now=now)
         save_long_term(entries)
+        if revised:
+            notes.append("revised %d long-term entr%s"
+                         % (len(revised), "y" if len(revised) == 1 else "ies"))
         facts = [f for f in (parsed.get("facts") or [])
                  if str(f.get("text", "")).strip()]
         append_facts(facts, day=day)
@@ -456,6 +531,9 @@ def dream():
             f.write("Written to long-term memory:\n%s\n\n" % "\n".join(
                 "- (importance %d) %s" % (e["importance"], e["text"])
                 for e in added))
+        if revised:
+            f.write("Long-term revisions:\n%s\n\n"
+                    % "\n".join("- %s" % r for r in revised))
         if facts:
             f.write("Archived facts:\n%s\n\n" % "\n".join(
                 "- %s: %s" % (fa.get("topic", "?"), fa.get("text", ""))
