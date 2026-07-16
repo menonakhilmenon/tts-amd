@@ -792,34 +792,74 @@ def do_stop(intent):
     return "Done. %s has been stopped." % job_label(job)
 
 
+def fuzzy_age(seconds):
+    """'about 25 minutes ago' — a human rounds; exact minute counts read
+    as machine ('concluded twenty-three minutes prior')."""
+    m = seconds / 60.0
+    if m < 2:
+        return "moments ago"
+    if m < 10:
+        return "a few minutes ago"
+    if m < 35:
+        return "about %d minutes ago" % (5 * round(m / 5))
+    if m < 90:
+        return "about an hour ago"
+    return "about %d hours ago" % max(2, round(m / 60.0))
+
+
+def fuzzy_span(seconds):
+    m = seconds / 60.0
+    if m < 2:
+        return "a minute or so"
+    if m < 10:
+        return "a few minutes"
+    if m < 35:
+        return "about %d minutes" % (5 * round(m / 5))
+    if m < 90:
+        return "about an hour"
+    return "about %d hours" % max(2, round(m / 60.0))
+
+
 def gather_status_facts():
     now = time.time()
-    jobs = load_jobs()
     facts = []
-    for j in jobs:
-        age = int((now - j.get("updated", now)) / 60)
+    for j in load_jobs():
+        age_s = now - j.get("updated", now)
         if j.get("status") in ("running", "starting"):
-            facts.append("%s (%s on %s) is running for %d minutes: %s"
+            facts.append("%s (%s on %s) has been at work for %s: %s"
                          % (job_label(j), j["agent"], j.get("project", "?"),
-                            age, j.get("prompt", "")[:80]))
-        elif j.get("status") == "pending" and now - j.get("updated", 0) < 300:
+                            fuzzy_span(now - j.get("started", now)),
+                            j.get("prompt", "")[:80]))
+        elif j.get("status") == "pending" and age_s < 300:
             facts.append("%s is awaiting the user's confirmation for full permissions"
                          % job_label(j))
-        elif now - j.get("updated", 0) < 3600:
-            facts.append("%s (%s on %s) finished %d minutes ago with status %s"
+        elif age_s < 3600:
+            verb = {"done": "finished", "failed": "failed",
+                    "stopped": "was stopped"}.get(j.get("status"),
+                                                  j.get("status", "ended"))
+            facts.append("%s (%s on %s) %s %s"
                          % (job_label(j), j["agent"], j.get("project", "?"),
-                            age, j.get("status")))
+                            verb, fuzzy_age(age_s)))
+    # Registry sessions, aggregated: "A claude session in tts-amd is active"
+    # three times over is noise a human would count, not repeat.
+    active, idle = {}, {}
     for s in load_registry():
         age_s = now - s.get("updated", 0)
         proj = os.path.basename(s.get("dir", "").rstrip("/")) or "unknown project"
+        key = (s.get("kind"), proj)
         if s.get("status") == "needs_input" and age_s < 4 * 3600:
             facts.append("A %s session in %s is waiting for the user's input"
                          % (s.get("kind"), proj))
         elif s.get("status") == "running" and age_s < 8 * 3600:
-            facts.append("A %s session in %s is active" % (s.get("kind"), proj))
+            active[key] = active.get(key, 0) + 1
         elif s.get("status") == "idle" and age_s < 1800:
-            facts.append("A %s session in %s replied %d minutes ago"
-                         % (s.get("kind"), proj, int(age_s / 60)))
+            idle[key] = min(idle.get(key, age_s), age_s)
+    for (kind, proj), n in active.items():
+        facts.append("One %s session in %s is active" % (kind, proj) if n == 1
+                     else "%d %s sessions in %s are active" % (n, kind, proj))
+    for (kind, proj), age_s in idle.items():
+        facts.append("A %s session in %s replied %s"
+                     % (kind, proj, fuzzy_age(age_s)))
     return facts
 
 
@@ -924,9 +964,10 @@ def do_chat(intent, original):
               "character: composed, precise, subtle dry wit, British RP. "
               "Ground anything factual in the memory below — never invent "
               "events or tasks; if the memory holds nothing relevant, say "
-              "things are quiet rather than improvising. No stage "
-              "directions, no quotes. " + time_context() + "\n"
-              + blocks + "User: " + text)
+              "things are quiet rather than improvising. No flattery, and "
+              "do not end with a question unless you genuinely need an "
+              "answer. No stage directions, no quotes. " + time_context()
+              + "\n" + blocks + "User: " + text)
     # Composed by GLM turbo: the local 3B invents events ("you've caught me
     # in the midst of a task review") — the same failure that disqualified
     # it for acks and status. Offline fallback is a safe template (or a
