@@ -298,6 +298,16 @@ EOF
         ok "dream-rotate"
     else bad "dream-rotate" "old records still live or missing from archive"; fi
 
+    say "STT daemon (real transcription + history append)"
+    HIST="${REPO_DIR}/.voice/stt-history.jsonl"
+    H_BEFORE="$(wc -l < "$HIST" 2>/dev/null || echo 0)"
+    TXT="$("${REPO_DIR}/transcribe" "${REPO_DIR}/.voice/stt-test.wav" 2>/dev/null | tail -1)"
+    H_AFTER="$(wc -l < "$HIST" 2>/dev/null || echo 0)"
+    if grep -qi "voice pipeline" <<<"$TXT" && [ "$H_AFTER" -gt "$H_BEFORE" ] \
+        && tail -1 "$HIST" | jq -e '.text and (.avg_logprob != null)' >/dev/null 2>&1; then
+        ok "stt-daemon-history"
+    else bad "stt-daemon-history" "txt='$(head -c 60 <<<"$TXT")' hist ${H_BEFORE}->${H_AFTER}"; fi
+
     say "Spoken reply (real speech, requires TTS stack)"
     BEFORE="$(wc -l < "$SPEAK_LOG" 2>/dev/null || echo 0)"
     OUT="$(env -u IGNIS_NO_SPEAK "${REPO_DIR}/ignis" --once "status report" 2>/dev/null)"
