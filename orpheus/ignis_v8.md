@@ -133,9 +133,23 @@ Raw intermediates kept for re-filtering: `training_data_v11/wav/`
 (all 25k English clips, 6.4GB), `earc_audio_index.tsv`,
 `speaker_scores*.tsv`, `embeddings.pt`, `decode_manifest.tsv`.
 
-Training v11 on this data is INTENTIONALLY not done yet — same gate
-as always when it happens: 40-sentence bare A/B vs
-`probe_bare_results_v7_2.csv` (31/40); deploy only on a win.
+## v11 outcome (2026-07-17): WON, 35/40 — DEPLOYED
+
+First win in four attempts. Trained 3 epochs on the 1,609 game clips
+alone (no synthetic — avoiding both prior failure modes), **on GPU**:
+gfx1201 training works under ROCm 7.2 + torch 2.12 with gradient
+checkpointing (`train_v11_gpu.py`; the CPU-only workaround is
+obsolete, ~1.5-2x slower). Train loss ~4.0 throughout — normal for
+real audio; loss level has been anti-correlated with A/B results
+across this campaign. One post-training quirk: run the LoRA merge in
+a fresh CPU-only process (`merge_v11.py`) — merging in the training
+process OOMs the 16GB card.
+
+A/B (bare probe, ASR-scored): **35 ok / 4 borderline / 1 mismatch /
+0 loops** vs v7_2's 31/4/5/0. Final standings:
+**v11 35 > v7_2 31 > v8 27 > v10 26 > v9 25.**
+Deployed as `ignis-orpheus` (digest b7b8731e714b); v7_2 GGUF stays on
+disk as the rollback (see below).
 
 ## Rollback
 
