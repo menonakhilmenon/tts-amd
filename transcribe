@@ -28,8 +28,11 @@ ensure_daemon() {
     if flock -n 8; then
         check_daemon || {
             echo "Starting STT daemon (model: ${STT_MODEL})..." >&2
-            nohup "${REPO_DIR}/scripts/dbox.sh" run "STT_MODEL=${STT_MODEL} ${PYTHON} ${STT_PY} serve" \
-                > "${REPO_DIR}/orpheus/.stt-daemon.log" 2>&1 &
+            # setsid -f, not nohup&: a caller that tears down its process
+            # group (timeouts, Claude tool sessions) must not take the
+            # daemon down with it.
+            setsid -f "${REPO_DIR}/scripts/dbox.sh" run "STT_MODEL=${STT_MODEL} ${PYTHON} ${STT_PY} serve" \
+                > "${REPO_DIR}/orpheus/.stt-daemon.log" 2>&1 8>&- </dev/null
         }
     fi
     for _ in $(seq 1 240); do
