@@ -42,7 +42,19 @@ LOG = os.path.join(VOICE, "ignis.log")
 
 OLLAMA = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 MODEL = os.environ.get("LOCAL_LLM_MODEL", "llama3.2:3b")
-CLARIFY_MODEL = os.environ.get("IGNIS_CLARIFY_MODEL", "zai-coding-plan/glm-5-turbo")
+# The "smart" local model: clarify, routing, and all user-facing prose run
+# here first, cloud only as fallback — kills both the cloud round-trip and
+# the stall exposure (glm-5-turbo spent an evening at 90s/call, 2026-07-17).
+# Qwen3-30B-A3B is MoE (3B active): num_gpu=26 leaves room for the resident
+# Orpheus TTS model on the 16GB card at ~37 tok/s. Do not raise num_gpu
+# without checking `ollama ps` still shows BOTH models after a speak, and
+# keep num_ctx identical across ALL call sites (a mismatch makes ollama
+# reload the model every call).
+SMART_MODEL = os.environ.get(
+    "IGNIS_SMART_MODEL",
+    "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M")
+SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "26"))
+CLARIFY_MODEL = os.environ.get("IGNIS_CLARIFY_MODEL", "zai-coding-plan/glm-5.1")
 CONTEXT_FILE = os.path.join(AGENTS_DIR, "context.jsonl")
 CLARIFY_PENDING = os.path.join(AGENTS_DIR, "clarify-pending.json")
 
@@ -58,6 +70,33 @@ FAST_PATH = re.compile(
     r"( ignis)?|(thanks|thank you)( very much| ignis)?|how are you( doing)?"
     r")[.!?]?$",
     re.I)
+
+# References the clarifier exists to resolve ("tell him", "stop that
+# task") — their presence disqualifies a transcript from the confident
+# clarify-skip, however clean the audio was.
+VAGUE_REF = re.compile(
+    r"\b(it|him|her|them|this|that one|that task|the task|the session|"
+    r"the thing|the last one)\b", re.I)
+STT_LAST = os.path.join(VOICE, "stt-last.json")
+
+
+def stt_confidence(text):
+    """avg_logprob of the utterance IF the STT daemon's last result is
+    fresh and matches this text word-for-word — else None (unknown)."""
+    try:
+        d = json.load(open(STT_LAST))
+        if time.time() - d.get("ts", 0) > 45:
+            return None
+
+        def norm(s):
+            return re.sub(r"[^a-z0-9 ]+", "", s.lower()).split()
+
+        if norm(d.get("text", "")) == norm(text):
+            return float(d["avg_logprob"])
+    except Exception:
+        pass
+    return None
+
 
 # Greetings answered by an instant spoken reflex (template, no LLM) while
 # the composed continuation queues behind it on the speech lock.
@@ -133,27 +172,117 @@ def log(msg):
 
 # ---------------------------------------------------------------- LLM helpers
 
-def llm_local(system, user, schema=None, temperature=0.0, timeout=45,
-              num_predict=None):
+def _llm_body(system, user, schema, temperature, num_predict, model, num_gpu):
     # num_ctx: memory injection makes prompts outgrow Ollama's default
     # window, which silently truncates from the front — the persona first.
     options = {"temperature": temperature, "num_ctx": 8192}
     if num_predict:
         options["num_predict"] = num_predict
+    if num_gpu is not None:
+        options["num_gpu"] = num_gpu
+    messages = [{"role": "user", "content": user}]
+    if system:
+        messages.insert(0, {"role": "system", "content": system})
     body = {
-        "model": MODEL,
+        "model": model or MODEL,
         "stream": False,
         "options": options,
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": user}],
+        "messages": messages,
     }
     if schema:
         body["format"] = schema
+    return body
+
+
+def llm_local(system, user, schema=None, temperature=0.0, timeout=45,
+              num_predict=None, model=None, num_gpu=None):
+    body = _llm_body(system, user, schema, temperature, num_predict,
+                     model, num_gpu)
     req = urllib.request.Request(
         OLLAMA + "/api/chat", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())["message"]["content"]
+
+
+def llm_smart(system, user, schema=None, temperature=0.0, timeout=60,
+              num_predict=None):
+    """The strong local model (SMART_MODEL). Raises on failure — callers
+    decide whether to fall back to the cloud."""
+    return llm_local(system, user, schema=schema, temperature=temperature,
+                     timeout=timeout, num_predict=num_predict,
+                     model=SMART_MODEL, num_gpu=SMART_NUM_GPU)
+
+
+def llm_smart_stream(system, user, temperature=0.6, timeout=90):
+    """Yield content tokens from the smart model as they generate."""
+    body = _llm_body(system, user, None, temperature, None,
+                     SMART_MODEL, SMART_NUM_GPU)
+    body["stream"] = True
+    req = urllib.request.Request(
+        OLLAMA + "/api/chat", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for line in r:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            tok = d.get("message", {}).get("content", "")
+            if tok:
+                yield tok
+            if d.get("done"):
+                break
+
+
+_SENTENCE_END = re.compile(r"[.!?…][\"')\]]*\s")
+_stream_spoke = [False]
+
+
+def speak_stream(token_iter):
+    """Speak sentences as they stream in — first audio starts while the
+    rest is still composing. Returns the full text. Honors barge-in: an
+    epoch bump mid-stream drops the remaining sentences (the text is still
+    returned for the log/context). Sets _stream_spoke[0] when it spoke."""
+    epoch0 = speak_epoch()
+    no_speak = bool(os.environ.get("IGNIS_NO_SPEAK"))
+    buf = ""
+    parts = []
+    muted = False
+
+    def flush(chunk):
+        nonlocal muted
+        chunk = chunk.strip().strip('"')
+        if not chunk:
+            return
+        parts.append(chunk)
+        if no_speak or muted:
+            return
+        if speak_epoch() != epoch0:
+            muted = True
+            log("stream muted (barge-in) at: %r" % chunk[:60])
+            return
+        _stream_spoke[0] = True
+        speak(chunk)
+
+    try:
+        for tok in token_iter:
+            buf += tok
+            while True:
+                # Cut at the first sentence end past a speakable length —
+                # tiny fragments ("No.") ride along with the next sentence.
+                cut = None
+                for m in _SENTENCE_END.finditer(buf):
+                    if m.end() >= 25:
+                        cut = m.end()
+                        break
+                if cut is None:
+                    break
+                flush(buf[:cut])
+                buf = buf[cut:]
+    finally:
+        flush(buf)
+    return " ".join(parts).strip()
 
 
 def llm_cloud(prompt, model=None, timeout=120, retries=1):
@@ -283,13 +412,14 @@ def ack_base(text):
 def gen_ack(text):
     """Context-anchored acknowledgment: GLM turbo rephrases a truthful
     template, guarded by validation (llama3.2:3b was tried first and kept
-    inverting meaning — 'stop that one' -> 'we shall proceed'; GLM is
-    reliable, akhil accepted its ~5s latency). Falls back to the template
-    on any doubt, so a wrong ack cannot ship."""
+    inverting meaning — 'stop that one' -> 'we shall proceed'; the smart
+    local model replaced cloud GLM here 2026-07-17, ~2s). Falls back to
+    the template on any doubt, so a wrong ack cannot ship."""
     base, tlabel = ack_base(text)
     allowed_digits = set(re.findall(r"\d+", base))
     try:
-        v = llm_cloud(
+        v = llm_smart(
+            None,
             'You are Ignis Scientia from FFXV: composed, precise, British '
             'RP, subtle dry wit. The user just said: "%s". You are about to '
             'act on it; the plain acknowledgment is: "%s". Say ONE natural '
@@ -297,7 +427,7 @@ def gen_ack(text):
             'meaning — an acknowledgment only: no results, no progress '
             'claims, and keep any task name or number exactly as given. '
             'Output just the line, no quotes.' % (text[:200], base),
-            model=CLARIFY_MODEL, timeout=12, retries=0).strip().strip('"')
+            temperature=0.6, timeout=12).strip().strip('"')
         v = v.splitlines()[0].strip()
         name_ok = (tlabel == "the task"
                    or tlabel.lower() in v.lower()
@@ -508,18 +638,28 @@ def clarify(text, pending=None):
                      "The user's answer follows — produce the final combined "
                      "command." % (pending["question"], pending["original"]))
     parts.append('Voice text: "%s"' % text)
+    schema = {"type": "object",
+              "properties": {"command": {"type": "string"},
+                             "question": {"type": "string"}}}
+    raw = None
     try:
-        # Voice interaction: a slow clarifier is worse than an unclarified
-        # command — fail open quickly.
-        raw = llm_cloud("\n\n".join(parts), model=CLARIFY_MODEL, timeout=25,
-                        retries=0)
+        raw = llm_smart("\n\n".join(parts[:-1]), parts[-1], schema=schema,
+                        timeout=25)
+    except Exception as e:
+        log("local clarify failed (%s), trying cloud" % e)
+        try:
+            # Voice interaction: a slow clarifier is worse than an
+            # unclarified command — fail open quickly.
+            raw = llm_cloud("\n\n".join(parts), model=CLARIFY_MODEL,
+                            timeout=25, retries=0)
+        except Exception as e2:
+            log("clarify failed open: %s" % e2)
+    if raw:
         parsed = extract_json(raw)
         if parsed and parsed.get("question"):
             return {"question": str(parsed["question"])[:300]}
         if parsed and parsed.get("command"):
             return {"command": str(parsed["command"])}
-    except Exception as e:
-        log("clarify failed open: %s" % e)
     return {"command": text}
 
 
@@ -543,13 +683,20 @@ def save_clarify_pending(original, question):
 
 def route(text):
     user = 'Command: "%s"' % text
-    try:
-        parsed = json.loads(llm_local(ROUTER_PROMPT, user, schema=ROUTER_SCHEMA))
-        if parsed.get("intent") in INTENTS:
-            return parsed
-        raise ValueError("bad intent")
-    except Exception as e:
-        log("local route failed (%s), trying cloud" % e)
+    # Smart local model first (routes better than the 3B and stays off the
+    # cloud); 3B as the quick local fallback; cloud only as a last resort.
+    for name, call in (
+            ("smart", lambda: llm_smart(ROUTER_PROMPT, user,
+                                        schema=ROUTER_SCHEMA, timeout=30)),
+            ("local", lambda: llm_local(ROUTER_PROMPT, user,
+                                        schema=ROUTER_SCHEMA))):
+        try:
+            parsed = json.loads(call())
+            if parsed.get("intent") in INTENTS:
+                return parsed
+            raise ValueError("bad intent")
+        except Exception as e:
+            log("%s route failed (%s)" % (name, e))
     try:
         parsed = extract_json(llm_cloud(ROUTER_PROMPT + "\n" + user))
         if parsed and parsed.get("intent") in INTENTS:
@@ -1003,8 +1150,16 @@ def do_status():
                    "meaningful changed, say so in ONE short sentence.\n"
                    % (mins, "s" if mins != 1 else "", prev["text"]))
     prompt += "Facts:\n" + "\n".join(facts)
-    # Accuracy matters most here: the local 3B model invents task numbers,
-    # so compose via GLM turbo and fall back to reading the facts plainly.
+    # Accuracy matters most here: the local 3B invents task numbers. The
+    # smart local model composes (streamed — first sentence speaks while
+    # the rest generates); cloud GLM is the fallback, plain facts last.
+    try:
+        text = speak_stream(llm_smart_stream(None, prompt)).strip()
+        if text:
+            save_last_status(text.strip('"'))
+            return text.strip('"')
+    except Exception as e:
+        log("smart status failed (%s), trying cloud" % e)
     try:
         text = llm_cloud(prompt, model=CLARIFY_MODEL, timeout=30).strip()
         if text:
@@ -1068,10 +1223,19 @@ def do_chat(intent, original, already_said=None):
                  "with ONE short sentence of substance; no greeting, do "
                  "not repeat it.\n" % already_said if already_said else "")
               + blocks + "User: " + text)
-    # Composed by GLM turbo: the local 3B invents events ("you've caught me
-    # in the midst of a task review") — the same failure that disqualified
-    # it for acks and status. Offline fallback is a safe template (or a
-    # plainly-attributed archive hit), never local prose.
+    # The local 3B invents events ("you've caught me in the midst of a
+    # task review") — the same failure that disqualified it for acks and
+    # status; the SMART local model is grounded enough and streams (first
+    # sentence speaks while the rest composes). Cloud GLM as fallback;
+    # offline fallback is a safe template (or a plainly-attributed archive
+    # hit), never 3B prose.
+    try:
+        reply = speak_stream(
+            llm_smart_stream(None, prompt)).strip().strip('"')
+        if reply:
+            return reply
+    except Exception as e:
+        log("smart chat failed (%s), trying cloud" % e)
     try:
         reply = llm_cloud(prompt, model=CLARIFY_MODEL, timeout=30).strip().strip('"')
         if reply:
@@ -1150,11 +1314,20 @@ def handle(text, do_speak=True):
                 os.remove(murmur)
             except OSError:
                 pass
-    # Clarification layer (GLM turbo): repair STT damage using context; if the
-    # instruction is genuinely unclear, ask instead of guessing. Fails open.
-    # Bare acknowledgments skip the cloud — UNLESS they answer a pending
-    # clarification question, which must go through the merge flow.
-    if pending or not is_fast:
+    # Clarification layer (smart local model, cloud fallback): repair STT
+    # damage using context; if the instruction is genuinely unclear, ask
+    # instead of guessing. Fails open. Bare acknowledgments skip it —
+    # UNLESS they answer a pending clarification question, which must go
+    # through the merge flow. Confident clean transcripts skip it too:
+    # when Whisper scored the utterance high and it contains no vague
+    # references for the clarifier to resolve, repair has nothing to do.
+    skip_clarify = False
+    if not pending and not is_fast:
+        conf = stt_confidence(text)
+        if conf is not None and conf >= -0.30 and not VAGUE_REF.search(text):
+            skip_clarify = True
+            log("clarify skipped (stt conf %.2f): %r" % (conf, text[:60]))
+    if (pending or not is_fast) and not skip_clarify:
         if pending:
             try:
                 os.remove(CLARIFY_PENDING)
@@ -1207,7 +1380,7 @@ def handle(text, do_speak=True):
     else:
         reply = do_chat(intent, text, already_said=reflex)
     hush()
-    if may_speak():
+    if may_speak() and not _stream_spoke[0]:
         speak(reply)
     full = ("%s %s" % (reflex, reply)) if reflex else reply
     print(full)

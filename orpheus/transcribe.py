@@ -207,17 +207,42 @@ class SttDaemon:
                 vad_parameters={"min_silence_duration_ms": 300},
                 hotwords=hotwords or None,
             )
-            text = " ".join(seg.text.strip() for seg in segments).strip()
+            segs = list(segments)
+            text = " ".join(s.text.strip() for s in segs).strip()
+            # Duration-weighted confidence — downstream (ignis-ctl) skips
+            # the clarifier when this is high and the text has no vague
+            # references to resolve.
+            wsum = sum(s.end - s.start for s in segs)
+            conf = (sum(s.avg_logprob * (s.end - s.start) for s in segs)
+                    / wsum) if wsum else None
             elapsed = time.time() - t0
-            sock_send_json(conn, {
+            resp = {
                 "type": "done",
                 "text": text,
                 "duration": round(info.duration, 2),
                 "elapsed": round(elapsed, 2),
                 "hotwords": hotwords,
-            })
+            }
+            if conf is not None:
+                resp["avg_logprob"] = round(conf, 3)
+            self._save_last(text, conf)
+            sock_send_json(conn, resp)
         except Exception as e:
             sock_send_json(conn, {"type": "error", "msg": str(e)})
+
+    @staticmethod
+    def _save_last(text, conf):
+        """Side-channel for callers that only see the transcript text
+        (listen -> ignis --handle passes a bare string)."""
+        if not text or conf is None:
+            return
+        try:
+            path = os.path.join(REPO_ROOT, ".voice", "stt-last.json")
+            with open(path, "w") as f:
+                json.dump({"text": text, "avg_logprob": round(conf, 3),
+                           "ts": time.time()}, f)
+        except OSError:
+            pass
 
 
 def autostart_daemon(socket_path: str, model_name: str, timeout: float = 120) -> bool:

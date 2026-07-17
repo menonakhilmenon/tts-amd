@@ -29,13 +29,19 @@ ensure_opencode() {
 # llm_run_local <prompt> — one-shot prompt against the LOCAL Ollama server
 # (same GPU that runs Orpheus). Much faster than the cloud path and keeps
 # summaries fully local. Prints nothing on failure.
+# Default is the "smart" local model (Qwen3-30B-A3B). num_gpu/num_ctx MUST
+# match ignis-ctl.py's SMART settings — a mismatch makes ollama reload the
+# 19GB model on every call and can evict the TTS model from the 16GB card.
 OLLAMA_URL="${OLLAMA_URL:-http://localhost:8000}"
-LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-llama3.2:3b}"
+LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M}"
+LOCAL_LLM_NUM_GPU="${LOCAL_LLM_NUM_GPU:-26}"
 
 llm_run_local() {
     curl -sf --max-time 60 "${OLLAMA_URL}/api/chat" -d "$(jq -n \
         --arg model "$LOCAL_LLM_MODEL" --arg prompt "$1" \
-        '{model: $model, stream: false, options: {temperature: 0.6},
+        --argjson ngpu "$LOCAL_LLM_NUM_GPU" \
+        '{model: $model, stream: false,
+          options: {temperature: 0.6, num_ctx: 8192, num_gpu: $ngpu},
           messages: [{role: "user", content: $prompt}]}')" \
         | jq -r '.message.content // empty' 2>/dev/null
 }

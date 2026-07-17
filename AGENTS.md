@@ -43,7 +43,7 @@ orpheus/transcribe.py daemon (faster-whisper "small", CPU int8, .stt.sock)
                              v reply
         agentspeak: one LLM call condenses reply to 1-3 spoken
         sentences in Ignis voice, then _speak_raw speaks it
-        (summarizer runs LOCALLY on Ollama — llama3.2:3b beside
+        (summarizer runs LOCALLY on Ollama — Qwen3-30B-A3B beside
          Orpheus on the GPU; cloud GLM only as fallback)
 ```
 
@@ -81,7 +81,8 @@ scripts/validate-ignis.sh  # automated validation of the Ignis controller
 
 `ignis` (hotkey **Meta+Alt+I**, or the `ignis` REPL) is a voice-driven
 controller for every coding agent on the machine. Commands are freely
-phrased; a local LLM (llama3.2:3b, cloud fallback) routes them to intents:
+phrased; the smart local LLM (Qwen3-30B-A3B; llama3.2:3b then cloud as
+fallbacks) routes them to intents:
 
 | You say | It does |
 |---|---|
@@ -111,8 +112,8 @@ Infrastructure:
   `HANDSFREE_DEVICE=<sink>.monitor` + `IGNIS_AGENTS_DIR` sandbox — but
   keep the sink fed (play silence), an idle monitor suspends and clips
   segment starts.
-- **Clarification layer** (GLM turbo, `IGNIS_CLARIFY_MODEL`, default
-  `zai-coding-plan/glm-5-turbo`): every non-trivial command is first
+- **Clarification layer** (smart local model first, cloud
+  `IGNIS_CLARIFY_MODEL` fallback): every non-trivial command is first
   repaired against context (known projects/agents, current tasks,
   long-term memory, and today's working memory) — STT damage like "clod"
   → claude, "tee tee es a m d" → tts-amd. If something essential is
@@ -121,17 +122,20 @@ Infrastructure:
   `.voice/agents/clarify-pending.json`, 3 min expiry). It never invents
   specifics (file/feature names), and references to knowledge it lacks
   ("the feature bob suggested at lunch") MUST trigger the question rather
-  than pass through to an agent. Fails open (25s cap): if the cloud is
+  than pass through to an agent. Fails open: if both models are
   slow/unreachable, the raw text passes through. Short stereotyped
   commands ("confirm", "status report", "be quiet") and greetings skip
-  the cloud round-trip entirely.
+  it entirely — as does any transcript the STT daemon scored confidently
+  (`.voice/stt-last.json`, avg_logprob ≥ -0.30) that contains no vague
+  references ("tell him", "that task") for the clarifier to resolve.
 - **Instant acknowledgment**: slow commands (anything cloud-bound, incl.
   status) get an immediate short in-character line spoken while the real
   work runs; the speech lock queues the actual reply behind it. The line's
   MEANING comes from code (category regex + focused task -> truthful
-  template); GLM turbo rephrases it (~2.5s) behind validation gates, with
-  the template as fallback. llama3.2:3b was tried and rejected — it
-  inverted meanings. Instant commands (confirm, be quiet) skip the ack.
+  template); the smart local model rephrases it (~2s) behind validation
+  gates, with the template as fallback. llama3.2:3b was tried and
+  rejected — it inverted meanings. Instant commands (confirm, be quiet)
+  skip the ack.
 - **Greeting reflex & mid-wait murmur** (spoken rhythm): greetings, thanks
   and "how are you" match `GREETING` and get a template reflex spoken in
   under a second — time-of-day aware, never an LLM; the composed GLM
@@ -150,11 +154,25 @@ Infrastructure:
   reply to a conversation the user moved past never plays over their new
   recording (text is still logged/answerable). "Be quiet" uses the same
   full hush.
+- **Local-first brain** (latency pass, 2026-07-17): clarify, routing,
+  acks, status, chat, and the agentspeak summarizer all run on the smart
+  local model first — `IGNIS_SMART_MODEL`, default Qwen3-30B-A3B Q4_K_M
+  via ollama at `num_gpu=26` so it coexists with the resident Orpheus
+  TTS model on the 16GB card (~37 tok/s; check `ollama ps` shows BOTH
+  models after a speak before changing it, and keep num_ctx=8192
+  identical at every call site or ollama reloads per call). Cloud GLM
+  (`IGNIS_CLARIFY_MODEL`, now default glm-5.1 — turbo spent an evening
+  at 90s/call) is fallback only. Status and chat replies STREAM:
+  sentences speak as they compose (`speak_stream`), with per-sentence
+  barge-in epoch checks. Typical end-to-end: status ~2s, chat ~4s,
+  dispatch ~4s, confident "stop task N" ~1.3s (was 60-86s on the
+  degraded cloud).
 - **Composition rules** (feel-human pass, 2026-07-16): user-facing prose
   is NEVER authored by the local 3B — it invents events ("you've caught
   me in the midst of a task review"); acks, status, and chat each learned
-  this independently. Chat composes on GLM turbo grounded in the memory
-  block, with safe templates as the offline fallback. Prompts carry the
+  this independently. Chat composes on the smart local model grounded in
+  the memory block, with safe templates as the offline fallback (the 3B
+  ban stands — Qwen3-30B is not the 3B). Prompts carry the
   local clock and a greeting rule ("Good morning" was once spoken at
   21:20; never re-greet mid-conversation). Status reports are delta-aware
   (`memory/last-status.json` — repeat asks report only what changed),
@@ -314,7 +332,9 @@ cd orpheus && ollama create ignis-orpheus -f Modelfile.ignis
 
 # 6. Voice pipeline extras
 MioTTS-Inference/.venv/bin/python -m pip install faster-whisper   # STT (in container)
-OLLAMA_HOST=localhost:8000 ollama pull llama3.2:3b                # local summarizer
+OLLAMA_HOST=localhost:8000 ollama pull llama3.2:3b                # small local fallback
+OLLAMA_HOST=localhost:8000 ollama pull \
+    hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M         # smart local model
 ./scripts/install-voice.sh   # hooks, plugin, hotkey, ydotoold (host)
 ```
 
