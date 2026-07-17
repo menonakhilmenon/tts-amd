@@ -10,32 +10,46 @@ reply to finish, then re-opens the mic for a follow-up window so the
 conversation continues naturally. "Dismissed" (or window timeout) returns
 to wake-word watch.
 
-No wake-word model to train: VAD + STT-gate. The wake check only runs on
-segments that survive VAD, and never while Ignis himself is speaking
-(speech lock / paplay check — the mic hears him too; true voice barge-in
-needs echo cancellation and stays on the roadmap).
+No wake-word model to train: VAD + STT-gate.
+
+Echo cancellation & voice barge-in: at startup we load PipeWire's
+echo-cancel module (runtime `pactl load-module` — never restart pipewire
+for this, a partial restart without wireplumber leaves the whole graph
+unscheduled). The listener then captures from `ignis_aec_source` and
+routes all of Ignis's own speech through `ignis_aec_sink` (PULSE_SINK is
+exported, so every child — ignis-ctl, agentspeak, paplay acks — plays
+into the cancellation reference). With AEC active his voice is subtracted
+from the mic, so segments during his speech are real user speech:
+in-conversation they hush him instantly (barge-in), and in idle watch a
+wake word spoken over a job announcement works. Without AEC (module
+failed to load, or IGNIS_AEC=0) behavior falls back to the old
+discard-while-speaking rule.
 
 Run via `ignis --handsfree` (foreground) or the ignis-handsfree systemd
 user service (scripts/install-handsfree.sh). Needs the MioTTS venv python
 (numpy + faster-whisper's bundled silero ONNX), works on the host.
 
 Env overrides (mainly for the sandboxed validation):
-  HANDSFREE_DEVICE   parecord --device (default: default pulse source;
+  HANDSFREE_DEVICE   parecord --device (default: ignis_aec_source when
+                     AEC is up, else default pulse source;
                      e.g. voiceloop.monitor for loopback tests)
   HANDSFREE_LOG      log path (default .voice/handsfree.log)
   IGNIS_AGENTS_DIR   passed through to ignis-ctl (state sandbox)
   HANDSFREE_NO_ACK   1 = skip the spoken "Sir?" acknowledgements
+  IGNIS_AEC          0 = do not load/use echo cancellation
 """
 
 import json
 import os
 import re
+import select
 import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 
@@ -79,6 +93,47 @@ def log(msg):
             f.write(line + "\n")
     except OSError:
         pass
+
+
+# ------------------------------------------------------------- echo cancel
+
+AEC = False                      # set by setup_aec()
+AEC_SOURCE = "ignis_aec_source"
+AEC_SINK = "ignis_aec_sink"
+
+
+def setup_aec():
+    """Load PipeWire's echo-cancel module (idempotent) and route our own
+    speech through its sink so it becomes the cancellation reference.
+    NEVER restart pipewire for this — a restart that misses wireplumber
+    leaves the whole audio graph unscheduled (learned 2026-07-17)."""
+    global AEC
+    if os.environ.get("IGNIS_AEC") == "0":
+        log("AEC disabled by IGNIS_AEC=0")
+        return
+    try:
+        out = subprocess.run(["pactl", "list", "sources", "short"],
+                             capture_output=True, text=True, timeout=10).stdout
+        if AEC_SOURCE not in out:
+            subprocess.run(
+                ["pactl", "load-module", "module-echo-cancel",
+                 "aec_method=webrtc source_name=%s sink_name=%s" % (AEC_SOURCE, AEC_SINK)],
+                capture_output=True, timeout=10)
+            out = subprocess.run(["pactl", "list", "sources", "short"],
+                                 capture_output=True, text=True, timeout=10).stdout
+        if AEC_SOURCE in out:
+            AEC = True
+            # Children (ignis-ctl → agentspeak → paplay, and our acks)
+            # inherit this: Ignis's voice plays into the reference sink.
+            os.environ["PULSE_SINK"] = AEC_SINK
+            if not os.environ.get("HANDSFREE_DEVICE"):
+                os.environ["HANDSFREE_DEVICE"] = AEC_SOURCE
+            log("AEC active: capture=%s reference=%s"
+                % (os.environ["HANDSFREE_DEVICE"], AEC_SINK))
+        else:
+            log("AEC unavailable (module load failed) — barge-in disabled")
+    except Exception as e:
+        log("AEC setup error: %s — barge-in disabled" % e)
 
 
 # ---------------------------------------------------------------- TTS state
@@ -174,8 +229,11 @@ class Mic:
     native pipewire path needs numeric node targets and is already used by
     the hotkey flows; running both concurrently is fine)."""
 
+    DEAF_S = 20.0                # no frames at all for this long = deaf
+
     def __init__(self):
         self.proc = None
+        self._last_notify = 0.0
 
     def start(self):
         cmd = ["parecord", "--raw", "--rate=%d" % SR, "--channels=1",
@@ -186,12 +244,38 @@ class Mic:
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL)
 
+    def _deaf_alert(self):
+        """A wedged mic (Blue firmware wedge after every warm reboot)
+        delivers no frames AT ALL — distinct from streaming zeros, and
+        invisible to the zero-sample watchdog because reads just block.
+        Log it and push to the phone (rate-limited) so deafness is never
+        silent again."""
+        log("mic delivers NO frames (wedged? unplugged?) — "
+            "replug the Blue mic at the mic end")
+        now = time.time()
+        if now - self._last_notify > 1800:
+            self._last_notify = now
+            subprocess.run(
+                ["bash", os.path.join(REPO, "scripts", "notify-phone.sh"),
+                 "Ignis", "I seem to have gone deaf — the microphone "
+                 "delivers no audio. A replug at the mic end should fix it."],
+                capture_output=True, timeout=30)
+
     def read_chunk(self):
-        """One CHUNK of samples, or None if the stream died."""
+        """One CHUNK of samples, or None if the stream died/starved."""
         need = CHUNK * 2
         buf = b""
+        waited = 0.0
         while len(buf) < need:
-            data = self.proc.stdout.read(need - len(buf))
+            fd = self.proc.stdout.fileno()
+            r, _, _ = select.select([fd], [], [], 5.0)
+            if not r:
+                waited += 5.0
+                if waited >= self.DEAF_S:
+                    self._deaf_alert()
+                    return None
+                continue
+            data = os.read(fd, need - len(buf))
             if not data:
                 return None
             buf += data
@@ -211,6 +295,7 @@ class Listener:
         self.window = np.zeros(CHUNK * VAD_WINDOW, dtype=np.float32)
         self.zero_run = 0.0
         self._tts_check = 0.0
+        self._deaths = 0
 
     def prob(self, chunk):
         f = chunk.astype(np.float32) / 32768.0
@@ -223,10 +308,16 @@ class Listener:
         self.mic.start()
         self.window[:] = 0.0
 
-    def capture_segment(self, sil_ms, max_s, armed_s=None, preroll=None):
+    def capture_segment(self, sil_ms, max_s, armed_s=None, preroll=None,
+                        barge=False, busy=None):
         """Wait for speech and record until `sil_ms` of silence (or max_s).
         Returns int16 samples, or None if `armed_s` elapsed with no speech.
-        Discards segments that start while Ignis is speaking."""
+
+        Speech that starts while Ignis is talking: without AEC it is his
+        own voice and is discarded; with AEC it is the user — kept, and
+        with `barge` set Ignis is hushed the moment it starts. `busy` is
+        an extra callable (e.g. thread.is_alive) that pauses the armed
+        window while a reply is still composing."""
         pre = list(preroll or [])
         frames = []
         in_speech = False
@@ -236,10 +327,18 @@ class Listener:
         while True:
             chunk = self.mic.read_chunk()
             if chunk is None:
-                log("mic stream ended — restarting")
+                # A wedged/unplugged mic makes parecord die instantly —
+                # back off instead of spinning, and alert like the
+                # no-frames path does.
+                self._deaths += 1
+                if self._deaths % 20 == 0:
+                    self.mic._deaf_alert()
+                if self._deaths <= 3:
+                    log("mic stream ended — restarting")
                 self.flush()
-                time.sleep(0.5)
+                time.sleep(min(0.5 * self._deaths, 10.0))
                 continue
+            self._deaths = 0
             self._watch_wedge(chunk)
             p = self.prob(chunk)
             if not in_speech:
@@ -248,18 +347,23 @@ class Listener:
                     pre.pop(0)
                 if p >= SPEECH_ON:
                     if tts_active():
-                        # His own voice — not a command.
-                        pre.clear()
-                        continue
+                        if not AEC:
+                            # His own voice — not a command.
+                            pre.clear()
+                            continue
+                        if barge:
+                            log("barge-in: user speaking over Ignis — hush")
+                            hush()
                     in_speech = True
                     frames = list(pre)
                     t0 = time.time()
                 elif armed_s is not None:
                     now = time.time()
-                    # Don't let the window tick down while Ignis talks.
+                    # Don't let the window tick down while Ignis talks
+                    # or a reply is still composing.
                     if now - self._tts_check > 0.5:
                         self._tts_check = now
-                        if tts_active():
+                        if tts_active() or (busy and busy()):
                             t0 = now
                     if now - t0 > armed_s:
                         return None
@@ -323,10 +427,12 @@ def duck(state):
 
 def main():
     os.makedirs(ACK_DIR, exist_ok=True)
+    setup_aec()
     lst = Listener()
     lst.mic.start()
-    log("hands-free listener up (device=%s)"
-        % (os.environ.get("HANDSFREE_DEVICE") or "default source"))
+    log("hands-free listener up (device=%s, barge-in=%s)"
+        % (os.environ.get("HANDSFREE_DEVICE") or "default source",
+           "on" if AEC else "off"))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
     while True:
@@ -357,7 +463,7 @@ def _converse(lst, command):
             if not command:
                 play_ack("ack-wake.wav")
                 seg = lst.capture_segment(CMD_SIL_MS, CMD_MAX_S,
-                                          armed_s=FOLLOWUP_S)
+                                          armed_s=FOLLOWUP_S, barge=AEC)
                 if seg is None:
                     log("follow-up window expired — back to watch")
                     break
@@ -369,12 +475,26 @@ def _converse(lst, command):
                 log("dismissed")
                 play_ack("ack-dismiss.wav")
                 break
-            handle_command(command)
-            command = ""
-            wait_tts_done()
-            lst.flush()
-            seg = lst.capture_segment(CMD_SIL_MS, CMD_MAX_S,
-                                      armed_s=FOLLOWUP_S)
+            if AEC:
+                # Reply runs in a thread so the mic stays open THROUGH it:
+                # speaking over Ignis hushes him (capture_segment barge)
+                # and what was said becomes the next command. Anything the
+                # reply still had queued discards itself via the
+                # speak-epoch bump.
+                th = threading.Thread(target=handle_command,
+                                      args=(command,), daemon=True)
+                th.start()
+                command = ""
+                seg = lst.capture_segment(CMD_SIL_MS, CMD_MAX_S,
+                                          armed_s=FOLLOWUP_S, barge=True,
+                                          busy=th.is_alive)
+            else:
+                handle_command(command)
+                command = ""
+                wait_tts_done()
+                lst.flush()
+                seg = lst.capture_segment(CMD_SIL_MS, CMD_MAX_S,
+                                          armed_s=FOLLOWUP_S)
             if seg is None:
                 log("conversation over — back to watch")
                 break

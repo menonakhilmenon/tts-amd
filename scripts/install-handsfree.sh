@@ -10,7 +10,8 @@ mkdir -p "${HOME}/.config/systemd/user"
 cat > "${HOME}/.config/systemd/user/ignis-handsfree.service" <<EOF
 [Unit]
 Description=Ignis hands-free listener (wake word + VAD conversation loop)
-After=pipewire.service
+After=pipewire.service ignis-voicestack.service
+Wants=ignis-voicestack.service
 
 [Service]
 ExecStart=${REPO_DIR}/ignis --handsfree
