@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -122,22 +123,50 @@ def audio_to_pcm16(audio: np.ndarray) -> bytes:
 
 
 class PaplayStream:
+    # A healthy sink drains the pipe in real time. When the default sink
+    # never runs (no speakers / unplugged HDMI), paplay accepts one pipe
+    # buffer and then stops reading — a blocking write would hang this
+    # process FOREVER and, through the speech lock, wedge every speech
+    # request behind it (a validate-suite murmur once sat 16 minutes on
+    # a 15-second sentence, 2026-07-18). So: never block more than
+    # STALL_S without progress; a stalled sink kills playback and the
+    # rest of the utterance is dropped.
+    STALL_S = 10.0
+
     def __init__(self):
         if not shutil.which("paplay"):
             print("ERROR: paplay not found. Install pulseaudio-utils.", file=sys.stderr)
             sys.exit(1)
+        self.dead = False
         self.proc = subprocess.Popen(
             ["paplay", "--raw", f"--rate={SAMPLE_RATE}", "--channels=1", "--format=s16le"],
             stdin=subprocess.PIPE,
         )
 
-    def write(self, audio: np.ndarray):
-        pcm = audio_to_pcm16(audio)
+    def _abort(self):
+        print("playback stalled (sink not draining) — dropping audio",
+              file=sys.stderr)
+        self.dead = True
         try:
-            self.proc.stdin.write(pcm)
-            self.proc.stdin.flush()
-        except BrokenPipeError:
+            self.proc.kill()
+        except OSError:
             pass
+
+    def write(self, audio: np.ndarray):
+        if self.dead:
+            return
+        fd = self.proc.stdin.fileno()
+        view = memoryview(audio_to_pcm16(audio))
+        while view:
+            if not select.select([], [fd], [], self.STALL_S)[1]:
+                self._abort()
+                return
+            try:
+                n = os.write(fd, view[:65536])
+            except (BrokenPipeError, OSError):
+                self.dead = True
+                return
+            view = view[n:]
 
     def close(self):
         if self.proc.stdin:
@@ -145,7 +174,12 @@ class PaplayStream:
                 self.proc.stdin.close()
             except BrokenPipeError:
                 pass
-        self.proc.wait(timeout=5)
+        try:
+            # Generous: pipe + pulse buffers hold a few seconds at most.
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self._abort()
+            self.proc.wait()
 
 
 def _play_chunk(stream, audio: np.ndarray, t_first_audio, total_audio_samples):
