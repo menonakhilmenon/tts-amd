@@ -130,8 +130,8 @@ ROUTER_PROMPT = """You route voice commands for Ignis, a controller of coding ag
 Intents:
 - "status": user asks what the agents are doing, progress, anything running, a report.
 - "dispatch": start a NEW task. Fields: agent ("claude" or "opencode", null if unspecified), project (the project/directory name mentioned, null if none), instruction (the task, imperative), elevated (true ONLY if the user explicitly grants full/all permissions, e.g. "with full permissions").
-- "send": give a follow-up instruction to an EXISTING/most recent task. Fields: target (words identifying which task, null = latest), instruction.
-- "read": read out / repeat what a task or agent SAID (its reply). Fields: target. NOT for memory/recollection questions.
+- "send": give a follow-up instruction to an EXISTING/most recent task, or to an active agent SESSION ("tell the claude session in tts amd to ..."). Fields: target (words identifying which task or session, null = latest), instruction.
+- "read": read out / repeat what a task, session, or agent SAID (its reply). Fields: target. NOT for memory/recollection questions.
 - "stop": stop/cancel/kill a task. Fields: target.
 - "projects": list known projects.
 - "voicemode": mute/unmute spoken agent replies. Fields: setting ("on"/"off").
@@ -589,6 +589,17 @@ def clarify(text, pending=None):
                      "(\"promto\" -> Prompto, \"gladio\" -> Gladiolus) and "
                      "resolve them to the task number in the output command "
                      "(\"what did Prompto say\" -> \"what did task 3 say\").")
+    active = [s for s in load_registry()
+              if s.get("kind") == "claude" and s.get("session_id")
+              and time.time() - s.get("updated", 0) < 12 * 3600]
+    if active:
+        parts.append(
+            "Active agent sessions (separate from tasks; the user can relay "
+            "instructions to them — keep the word 'session' in the command): "
+            + "; ".join("claude session in %s (%s)"
+                        % (os.path.basename((s.get("dir") or "").rstrip("/"))
+                           or "?", s.get("status", "?"))
+                        for s in active[:5]))
     lt = ignis_memory.render_long_term()
     if lt:
         parts.append("Ignis's long-term memory (background knowledge about "
@@ -873,6 +884,68 @@ def resolve_job_target(target):
     return scored[0][1] if scored else None
 
 
+INBOX_DIR = os.path.join(AGENTS_DIR, "inbox")
+
+
+def session_label(sess):
+    return "the %s session in %s" % (
+        sess.get("kind", "agent"),
+        os.path.basename((sess.get("dir") or "").rstrip("/")) or "somewhere")
+
+
+def resolve_session_target(target):
+    """Find an ACTIVE registry session (claude, not one of Ignis's own
+    jobs, seen in the last 12h) the user might mean. Returns the registry
+    record or None."""
+    job_sids = {j.get("session_id") for j in load_jobs()}
+    now = time.time()
+    sessions = [s for s in load_registry()
+                if s.get("kind") == "claude" and s.get("session_id")
+                and s["session_id"] not in job_sids
+                and now - s.get("updated", 0) < 12 * 3600]
+    if not sessions:
+        return None
+    sessions.sort(key=lambda s: s.get("updated", 0), reverse=True)
+    words = set(norm(target or ""))
+    if words:
+        scored = []
+        for s in sessions:
+            pwords = set(norm(os.path.basename((s.get("dir") or "").rstrip("/"))))
+            score = len(words & pwords)
+            if "".join(sorted(words)) and pwords and \
+                    "".join(norm(target)) in "".join(sorted(pwords)):
+                score += 1
+            scored.append((score, s))
+        scored.sort(key=lambda t: (t[0], t[1].get("updated", 0)), reverse=True)
+        if scored[0][0] > 0:
+            return scored[0][1]
+    return sessions[0]
+
+
+def send_to_session(sess, instruction):
+    """Queue an instruction in the session's inbox; the global Stop hook
+    delivers it (as a blocked-stop reason) when the session next finishes
+    a turn. Idle sessions hold it until they run again."""
+    os.makedirs(INBOX_DIR, exist_ok=True)
+    label = session_label(sess)
+    path = os.path.join(
+        INBOX_DIR, "claude-%s.json" % sess["session_id"].replace("/", "_"))
+    prev = ""
+    try:
+        prev = json.load(open(path)).get("text", "")
+    except Exception:
+        pass
+    text = ("%s; also: %s" % (prev, instruction)) if prev else instruction
+    with open(path + ".tmp", "w") as f:
+        json.dump({"text": text, "ts": int(time.time()), "from": "akhil"}, f)
+    os.replace(path + ".tmp", path)
+    log("inbox queued for %s: %r" % (sess["session_id"][:12], instruction[:80]))
+    if sess.get("status") == "running":
+        return "Relayed to %s — it will take it up as it wraps its current step." % label
+    return ("Noted for %s. It is %s just now, so it will hear of it the "
+            "next time it works a turn." % (label, sess.get("status") or "idle"))
+
+
 def set_pending(job_id, continue_text):
     with open(PENDING, "w") as f:
         json.dump({"job_id": job_id, "continue": continue_text,
@@ -971,7 +1044,18 @@ def do_send(intent):
     instruction = (intent.get("instruction") or "").strip()
     if not instruction:
         return "What shall I tell it? Do repeat the instruction."
-    job = resolve_job_target(intent.get("target"))
+    target = intent.get("target") or ""
+    # "the session" targets a live interactive/background session (inbox
+    # relay); anything else prefers Ignis's own tasks, with sessions as
+    # the fallback when no task matches.
+    prefer_session = "session" in target.lower()
+    job = None if prefer_session else resolve_job_target(target)
+    if job is None:
+        sess = resolve_session_target(target)
+        if sess is not None:
+            return send_to_session(sess, instruction)
+        if prefer_session:
+            job = resolve_job_target(target)
     if job is None:
         return canned("I have no tasks on record to send that to.",
                       "There is no task on my books to receive that, "
@@ -993,20 +1077,26 @@ def do_send(intent):
 
 
 def do_read(intent):
-    job = resolve_job_target(intent.get("target"))
+    target = intent.get("target") or ""
+    prefer_session = "session" in target.lower()
+    job = None if prefer_session else resolve_job_target(target)
     msg = None
     label = None
     if job and job.get("last_message"):
         msg, label = job["last_message"], job_label(job)
         set_focus(job["id"])
     else:
-        sessions = [s for s in load_registry() if s.get("last_message")]
-        sessions.sort(key=lambda s: s.get("updated", 0), reverse=True)
-        if sessions:
-            s = sessions[0]
-            msg = s["last_message"]
-            label = "the %s session in %s" % (s.get("kind", "agent"),
-                                              os.path.basename(s.get("dir", "?")) or "?")
+        # Active sessions: last_reply is the full reply captured by the
+        # Stop hook (last_message gets clobbered by notifications).
+        s = resolve_session_target(target)
+        if s is None:
+            sessions = [x for x in load_registry()
+                        if x.get("last_reply") or x.get("last_message")]
+            sessions.sort(key=lambda x: x.get("updated", 0), reverse=True)
+            s = sessions[0] if sessions else None
+        if s is not None:
+            msg = s.get("last_reply") or s.get("last_message")
+            label = session_label(s)
     if not msg:
         return "There is nothing on record to read back yet."
     # Reported speech: "Locke reports: ..." — the condenser then speaks it

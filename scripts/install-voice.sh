@@ -6,6 +6,11 @@ set -euo pipefail
 
 REPO_DIR="/var/mnt/hdd/tts-amd"
 
+# NOTE: the Stop hook is deliberately SYNCHRONOUS (no "async") — it can
+# return {"decision":"block"} to deliver Ignis inbox relays into the
+# session, and async hook output is discarded. It stays fast: speech is
+# detached inside the script. Hooks are snapshotted at session start, so
+# already-running sessions keep the old behavior until restarted.
 echo "== Claude Code hooks (global ~/.claude/settings.json)"
 SETTINGS="${HOME}/.claude/settings.json"
 [ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
@@ -14,7 +19,7 @@ jq --arg stop "${REPO_DIR}/scripts/claude-stop-hook.sh" \
    --arg notif "${REPO_DIR}/scripts/claude-notification-hook.sh" \
    --arg sess "${REPO_DIR}/scripts/claude-session-hook.sh" '
   .hooks = ((.hooks // {}) + {
-    "Stop": [{"hooks": [{"type": "command", "command": $stop, "async": true, "timeout": 180}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": $stop, "timeout": 20}]}],
     "Notification": [{"matcher": "permission_prompt|idle_prompt|agent_needs_input",
                       "hooks": [{"type": "command", "command": $notif, "async": true, "timeout": 120}]}],
     "SessionStart": [{"hooks": [{"type": "command", "command": $sess, "async": true, "timeout": 30}]}],
