@@ -647,6 +647,33 @@ def dream():
         if summary:
             append_facts([{"topic": "day summary", "text": summary}], day=day)
         notes.append("digested %d working-memory records" % len(records))
+    # STT flywheel: fold the day's mishear mining into the archive so
+    # findings become recallable memory ("what does the mic mishear?")
+    # and surface in the dream report. Independent of the LLM paths.
+    try:
+        mine = subprocess.run(
+            [sys.executable, os.path.join(REPO, "scripts", "stt-mine.py"),
+             "--days", "1", "--json"],
+            capture_output=True, text=True, timeout=60)
+        m = json.loads(mine.stdout) if mine.returncode == 0 else None
+    except Exception:
+        m = None
+    if m and (m.get("suspected_mishears") or m.get("candidate_hotwords")):
+        parts = []
+        if m["suspected_mishears"]:
+            parts.append("mishears: " + ", ".join(
+                "%s->%s (x%d)" % (x["heard"], x["intended"], x["count"])
+                for x in m["suspected_mishears"][:6]))
+        if m["candidate_hotwords"]:
+            parts.append("hotword candidates: " + ", ".join(
+                x["word"] for x in m["candidate_hotwords"][:6]))
+        append_facts([{"topic": "stt health",
+                       "text": "; ".join(parts)
+                       + " (%d command-path transcriptions)"
+                       % m.get("command_path", 0)}], day=day)
+        notes.append("stt mining: %d suspected mishears, %d hotword "
+                     "candidates" % (len(m["suspected_mishears"]),
+                                     len(m["candidate_hotwords"])))
     # Maintenance: age and evict regardless of how the day went.
     notes += compact(use_llm=True)
     moved = rotate_context(now)

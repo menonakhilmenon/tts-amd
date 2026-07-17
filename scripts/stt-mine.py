@@ -53,6 +53,19 @@ KNOWN_MISHEARS = {
     "clota": "claude", "justing": "testing",
 }
 WORD = re.compile(r"[a-z][a-z0-9-]+")
+DICT = "/usr/share/dict/words"
+
+
+def english_words():
+    """Lowercased system lexicon — ordinary English is not a hotword
+    candidate; codenames and project names won't be in it. Empty set
+    (no filtering... i.e. flag everything unknown) if the dict is
+    missing."""
+    try:
+        with open(DICT) as f:
+            return {w.strip().lower() for w in f if w.strip().isalpha()}
+    except OSError:
+        return set()
 
 
 def edit_distance(a, b, cap=3):
@@ -102,6 +115,7 @@ def main():
     wake_rows = [r for r in rows if r.get("source") == "wake-scan"]
 
     # Suspected mishears + candidate hotwords, command path only.
+    lexicon = english_words()
     mishears = Counter()
     unknown = Counter()
     for r in cmd_rows:
@@ -115,7 +129,7 @@ def main():
             d = edit_distance(w, best)
             if d == 1 or (d == 2 and len(w) >= 6):
                 mishears[(w, best)] += 1
-            elif len(w) >= 5:
+            elif len(w) >= 5 and w not in lexicon:
                 unknown[w] += 1
 
     low_conf = sorted(
