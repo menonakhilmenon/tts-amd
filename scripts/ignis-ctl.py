@@ -45,15 +45,18 @@ MODEL = os.environ.get("LOCAL_LLM_MODEL", "llama3.2:3b")
 # The "smart" local model: clarify, routing, and all user-facing prose run
 # here first, cloud only as fallback — kills both the cloud round-trip and
 # the stall exposure (glm-5-turbo spent an evening at 90s/call, 2026-07-17).
-# Qwen3-30B-A3B is MoE (3B active): num_gpu=26 leaves room for the resident
-# Orpheus TTS model on the 16GB card at ~37 tok/s. Do not raise num_gpu
-# without checking `ollama ps` still shows BOTH models after a speak, and
-# keep num_ctx identical across ALL call sites (a mismatch makes ollama
+# Qwen3-30B-A3B is MoE (3B active): num_gpu=24 leaves room for the resident
+# Orpheus TTS model on the 16GB card at ~53 tok/s. 26 stopped fitting on
+# 2026-07-17 (desktop+SNAC overhead grew): the two models evicted each
+# other on every alternation. Measured: 25 coexists with 0.3 GiB spare,
+# 24 with 0.7 GiB, tok/s identical 23-25. Do not raise num_gpu without
+# checking `ollama ps` still shows BOTH models after a speak, and keep
+# num_ctx identical across ALL call sites (a mismatch makes ollama
 # reload the model every call).
 SMART_MODEL = os.environ.get(
     "IGNIS_SMART_MODEL",
     "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M")
-SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "26"))
+SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "24"))
 CLARIFY_MODEL = os.environ.get("IGNIS_CLARIFY_MODEL", "zai-coding-plan/glm-5.1")
 CONTEXT_FILE = os.path.join(AGENTS_DIR, "context.jsonl")
 CLARIFY_PENDING = os.path.join(AGENTS_DIR, "clarify-pending.json")

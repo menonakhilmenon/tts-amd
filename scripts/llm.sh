@@ -50,7 +50,7 @@ ensure_opencode() {
 # 19GB model on every call and can evict the TTS model from the 16GB card.
 OLLAMA_URL="${OLLAMA_URL:-http://localhost:8000}"
 LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M}"
-LOCAL_LLM_NUM_GPU="${LOCAL_LLM_NUM_GPU:-26}"
+LOCAL_LLM_NUM_GPU="${LOCAL_LLM_NUM_GPU:-24}"
 
 llm_run_local() {
     curl -sf --max-time 60 "${OLLAMA_URL}/api/chat" -d "$(jq -n \
