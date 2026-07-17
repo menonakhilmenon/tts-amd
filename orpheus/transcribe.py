@@ -8,10 +8,17 @@ one-shot mode auto-starts the daemon and sends the request to it.
 Protocol (length-prefixed JSON, see ipc.py):
   {"cmd": "ping"}                          -> {"type": "pong", "status": "ok"}
   {"cmd": "transcribe", "path": "/x.wav"}  -> {"type": "done", "text": "...",
-                                               "duration": 3.2, "elapsed": 0.4}
+                                               "duration": 3.2, "elapsed": 0.4,
+                                               "hotwords": "claude, ..."}
+
+Every request is biased toward the live vocabulary (agent names, active
+task codenames, project names) via faster-whisper hotwords — rebuilt per
+request from the agent registry, so new dispatches are covered without a
+daemon restart. Callers may append their own via {"hotwords": "a, b"}.
 """
 
 import argparse
+import json
 import os
 import signal
 import socket
@@ -23,6 +30,78 @@ from ipc import ping, sock_recv_json, sock_send_json
 
 SOCKET_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".stt.sock")
 MODEL_DEFAULT = os.environ.get("STT_MODEL", "small")
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AGENTS_DIR = os.environ.get(
+    "IGNIS_AGENTS_DIR", os.path.join(REPO_ROOT, ".voice", "agents"))
+PROJECTS_FILE = os.path.expanduser("~/.config/voicemode/projects")
+
+# Vocabulary Whisper mangles without context — the words spoken at the
+# voice pipeline daily. Dynamic parts (active task codenames, project
+# names) are appended per request. Kept short: faster-whisper caps
+# hotwords at half the prompt window, and a bloated list dilutes the
+# bias toward the words that matter.
+STATIC_HOTWORDS = [
+    "claude", "opencode", "Ignis", "tts-amd", "Orpheus", "Whisper",
+    "ollama", "GLM", "Qwen", "voicemode", "distrobox", "worktree",
+]
+
+
+def build_hotwords(extra: str = "") -> str:
+    """Assemble the hotword list: static vocab + active job codenames +
+    known project names. Fails open — any I/O problem just means fewer
+    hotwords, never a failed transcription."""
+    words = list(STATIC_HOTWORDS)
+    seen = {w.lower() for w in words}
+
+    def add(w):
+        w = (w or "").strip()
+        if w and w.lower() not in seen:
+            seen.add(w.lower())
+            words.append(w)
+
+    now = time.time()
+    jobs_dir = os.path.join(AGENTS_DIR, "jobs")
+    try:
+        for f in sorted(os.listdir(jobs_dir)):
+            if not f.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(jobs_dir, f)) as fh:
+                    j = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            # Same 48h window assign_name() uses to recycle codenames.
+            if now - j.get("updated", 0) < 48 * 3600:
+                add(j.get("name"))
+                add(j.get("project"))
+    except OSError:
+        pass
+    reg_dir = os.path.join(AGENTS_DIR, "registry")
+    try:
+        for f in sorted(os.listdir(reg_dir)):
+            if not f.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(reg_dir, f)) as fh:
+                    d = json.load(fh).get("dir", "")
+            except (OSError, ValueError):
+                continue
+            if d:
+                add(os.path.basename(d.rstrip("/")))
+    except OSError:
+        pass
+    try:
+        with open(PROJECTS_FILE) as fh:
+            for line in fh:
+                line = line.strip()
+                if line and "\t" in line and not line.startswith("#"):
+                    add(line.split("\t", 1)[0])
+    except OSError:
+        pass
+    for w in (extra or "").split(","):
+        add(w)
+    return ", ".join(words[:40])
 
 
 class SttDaemon:
@@ -115,6 +194,10 @@ class SttDaemon:
             sock_send_json(conn, {"type": "error", "msg": f"No such file: {path}"})
             return
         try:
+            hotwords = build_hotwords(msg.get("hotwords", ""))
+        except Exception:
+            hotwords = ""
+        try:
             t0 = time.time()
             segments, info = self.model.transcribe(
                 path,
@@ -122,6 +205,7 @@ class SttDaemon:
                 beam_size=5,
                 vad_filter=True,
                 vad_parameters={"min_silence_duration_ms": 300},
+                hotwords=hotwords or None,
             )
             text = " ".join(seg.text.strip() for seg in segments).strip()
             elapsed = time.time() - t0
@@ -130,6 +214,7 @@ class SttDaemon:
                 "text": text,
                 "duration": round(info.duration, 2),
                 "elapsed": round(elapsed, 2),
+                "hotwords": hotwords,
             })
         except Exception as e:
             sock_send_json(conn, {"type": "error", "msg": str(e)})
@@ -157,12 +242,14 @@ def autostart_daemon(socket_path: str, model_name: str, timeout: float = 120) ->
     return False
 
 
-def transcribe_via_daemon(socket_path: str, path: str, language: str = "en") -> dict:
+def transcribe_via_daemon(socket_path: str, path: str, language: str = "en",
+                          hotwords: str = "") -> dict:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(300)
     sock.connect(socket_path)
     try:
-        sock_send_json(sock, {"cmd": "transcribe", "path": os.path.abspath(path), "language": language})
+        sock_send_json(sock, {"cmd": "transcribe", "path": os.path.abspath(path),
+                              "language": language, "hotwords": hotwords})
         resp = sock_recv_json(sock)
         return resp or {"type": "error", "msg": "connection closed"}
     finally:
@@ -184,11 +271,13 @@ def main():
     parser.add_argument("--model", default=MODEL_DEFAULT)
     parser.add_argument("--language", default="en")
     parser.add_argument("--json", action="store_true", help="Print full JSON response")
+    parser.add_argument("--hotwords", default="",
+                        help="Extra comma-separated hotwords for this request")
     args = parser.parse_args()
 
     if not autostart_daemon(args.socket, args.model):
         sys.exit(1)
-    resp = transcribe_via_daemon(args.socket, args.path, args.language)
+    resp = transcribe_via_daemon(args.socket, args.path, args.language, args.hotwords)
     if resp.get("type") == "error":
         print(f"ERROR: {resp.get('msg')}", file=sys.stderr)
         sys.exit(1)

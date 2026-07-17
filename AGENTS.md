@@ -238,7 +238,12 @@ Infrastructure:
   only work through the pulse layer (`parecord`, see `MIC_PULSE_DEVICE`).
 - **STT daemon**: `orpheus/transcribe.py serve` mirrors the SNAC daemon
   pattern (Unix socket in `orpheus/`, auto-started by `transcribe`).
-  Model via `STT_MODEL` (default `small`).
+  Model via `STT_MODEL` (default `small`). Every request is biased
+  toward the live vocabulary via faster-whisper hotwords (static agent
+  terms + active task codenames + project names, rebuilt per request
+  from `.voice/agents/` — fixes "clod session in Tatsum" at the
+  source). Callers can append more via `--hotwords` / the socket
+  `hotwords` field.
 - **Blue mic wedge** (root cause experimentally verified 2026-07-15):
   the mic's firmware wedges when it has been enumerated and the xHCI
   controller then resets underneath it while power stays on — exactly
