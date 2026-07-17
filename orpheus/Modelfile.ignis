@@ -1,4 +1,4 @@
-FROM /var/mnt/hdd/tts-amd/orpheus/ignis-orpheus-Q4_K_M-v7_2.gguf
+FROM /var/mnt/hdd/tts-amd/orpheus/ignis-orpheus-Q4_K_M-v11.gguf
 
 TEMPLATE """<custom_token_3>{{ .Prompt }}<|eot_id|>"""
 
