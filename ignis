@@ -8,6 +8,8 @@
 #   ignis --route "<text>"    show how a command would be routed (debug)
 #   ignis --toggle            hotkey mode (Meta+Alt+I): toggle recording,
 #                             the transcript is handled by the controller
+#   ignis --handsfree         always-on wake word ("Ignis") + VAD loop
+#                             (service: scripts/install-handsfree.sh)
 #   ignis --handle "<text>"   internal: handle + desktop-notify the reply
 #   ignis --dream             run the nightly memory consolidation now
 #   ignis --memory            print the memory block Ignis sees (debug)
@@ -40,6 +42,12 @@ case "${1:-}" in
     --route)
         shift
         exec python3 "$CTL" route "$*"
+        ;;
+    --handsfree)
+        # Wake word + VAD conversation loop (see scripts/ignis-handsfree.py).
+        # Needs the MioTTS venv (numpy + faster-whisper's silero VAD).
+        exec "${REPO_DIR}/MioTTS-Inference/.venv/bin/python" \
+            "${REPO_DIR}/scripts/ignis-handsfree.py"
         ;;
     --dream)
         exec python3 "${REPO_DIR}/scripts/ignis_memory.py" dream

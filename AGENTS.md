@@ -55,6 +55,7 @@ Spoken-reply integrations (all gated by `voicemode on|off`):
 | OpenCode | Plugin `opencode-plugin/voice.js` (symlinked to `~/.config/opencode/plugin/`) fires on completed assistant messages → `agentspeak` |
 | Any terminal | Global hotkey Meta+Alt+V toggles `listen --toggle --type --notify`: records, transcribes, types the text into the focused window |
 | Standalone | `voice` — full voice REPL against claude or opencode with session continuity |
+| Hands-free | `ignis-handsfree` systemd user service: always-on wake word ("Ignis[, command]") + VAD auto-stop + follow-up conversation window — no hotkey at all (see below) |
 
 ### Voice commands
 
@@ -64,6 +65,8 @@ voice --agent opencode     # ... with OpenCode
 voice --type               # typed input, spoken replies (mic-less)
 ignis                      # Ignis master-controller REPL (see below)
 ignis --once "<command>"   # one controller command (great for testing)
+ignis --handsfree          # hands-free daemon in the foreground (debug)
+scripts/install-handsfree.sh  # install/enable the ignis-handsfree service
 listen                     # record until Enter, print transcript
 listen --toggle --type     # hotkey mode: toggle recording, type transcript
 transcribe file.wav        # STT any audio file
@@ -94,6 +97,20 @@ phrased; a local LLM (llama3.2:3b, cloud fallback) routes them to intents:
 
 Infrastructure:
 
+- **Hands-free mode** (`scripts/ignis-handsfree.py`, systemd user service
+  `ignis-handsfree`): always-on mic → silero VAD segments → quick local
+  Whisper pass (STT daemon hotwords bias "Ignis") → fuzzy wake check.
+  "Ignis, status report" runs immediately; bare "Ignis?" gets a spoken
+  "Sir?" and a 6s window; commands auto-stop on ~0.9s of silence; after
+  each spoken reply the mic re-opens for follow-ups; "dismissed" (or
+  window expiry) returns to wake watch. Segments starting while Ignis
+  speaks are discarded (the mic hears him — voice barge-in needs echo
+  cancellation, still on the roadmap; key-based barge-in works as ever).
+  Canned acks in `.voice/handsfree/` (regenerate with
+  `speak.py --text ... --output`). Loopback-testable: null sink +
+  `HANDSFREE_DEVICE=<sink>.monitor` + `IGNIS_AGENTS_DIR` sandbox — but
+  keep the sink fed (play silence), an idle monitor suspends and clips
+  segment starts.
 - **Clarification layer** (GLM turbo, `IGNIS_CLARIFY_MODEL`, default
   `zai-coding-plan/glm-5-turbo`): every non-trivial command is first
   repaired against context (known projects/agents, current tasks,
