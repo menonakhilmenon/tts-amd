@@ -1,0 +1,22 @@
+# One eval sentence per line; clipNN.wav corresponds to the Nth
+# non-comment line (0-based). Shared by stt-eval.py (scoring + TTS
+# render) and record-eval-set.sh (real-voice capture). Edit here, not
+# in the scripts — clip numbering must stay in sync across both dirs.
+Testing the voice pipeline, please transcribe this message correctly.
+Have claude fix the failing tests in tts amd.
+Start an opencode task in the ignis memory project.
+Tell task two to also update the documentation.
+What did the claude session say about the migration?
+Status report, what is everyone doing right now?
+Stop task three immediately please.
+Tell Locke to rebase the branch onto main.
+Ignis, dispatch a job with full permissions.
+What do you remember about the qwen branch cleanup?
+Never mind, go back to sleep.
+The quick brown fox jumps over the lazy dog.
+Have Prompto run the whisper benchmark in the orpheus folder.
+Ask Gladiolus to check the ollama server logs.
+Tell the opencode session in tts amd to commit the worktree changes.
+Dispatch claude with full permissions on the ignis memory branch.
+What is the status of the distrobox container?
+Restart the voicemode service and confirm it is active.

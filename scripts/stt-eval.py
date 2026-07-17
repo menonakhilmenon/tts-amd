@@ -8,9 +8,11 @@ models RELATIVE to each other — re-check the winner against a real voice
 before trusting absolute numbers.
 
 Run inside the container venv:
-  dbox.sh run "MioTTS-Inference/.venv/bin/python scripts/stt-eval.py [--render]"
---render (re)generates the eval clips via orpheus/speak.py; omit to
-reuse existing clips in .voice/stt-eval/.
+  dbox.sh run "MioTTS-Inference/.venv/bin/python scripts/stt-eval.py [--render] [--dir DIR]"
+--render (re)generates missing eval clips via orpheus/speak.py; omit to
+reuse existing clips. --dir scores a different clip directory (e.g.
+.voice/stt-eval-real from record-eval-set.sh) against the same
+sentence list — that is how the real-voice verdict gets made.
 """
 
 import os
@@ -24,21 +26,12 @@ SPEAK = os.path.join(REPO, "orpheus", "speak.py")
 VENV_PY = os.path.join(REPO, "MioTTS-Inference", ".venv", "bin", "python")
 
 # Command-shaped sentences over the live vocabulary (agents, projects,
-# codenames, controller verbs) plus a few plain-speech controls.
-SENTENCES = [
-    "Testing the voice pipeline, please transcribe this message correctly.",
-    "Have claude fix the failing tests in tts amd.",
-    "Start an opencode task in the ignis memory project.",
-    "Tell task two to also update the documentation.",
-    "What did the claude session say about the migration?",
-    "Status report, what is everyone doing right now?",
-    "Stop task three immediately please.",
-    "Tell Locke to rebase the branch onto main.",
-    "Ignis, dispatch a job with full permissions.",
-    "What do you remember about the qwen branch cleanup?",
-    "Never mind, go back to sleep.",
-    "The quick brown fox jumps over the lazy dog.",
-]
+# codenames, controller verbs) plus plain-speech controls. Shared with
+# record-eval-set.sh — clip numbering is the line order in this file.
+SENTENCE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "stt-eval-sentences.txt")
+SENTENCES = [ln.strip() for ln in open(SENTENCE_FILE)
+             if ln.strip() and not ln.startswith("#")]
 
 MODELS = ["small", "small.en", "base.en", "distil-small.en"]
 
@@ -77,6 +70,9 @@ def render():
 
 
 def main():
+    global CLIP_DIR
+    if "--dir" in sys.argv:
+        CLIP_DIR = sys.argv[sys.argv.index("--dir") + 1]
     if "--render" in sys.argv:
         render()
     clips = [(os.path.join(CLIP_DIR, "clip%02d.wav" % i), s)
