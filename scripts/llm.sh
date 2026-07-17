@@ -52,12 +52,17 @@ OLLAMA_URL="${OLLAMA_URL:-http://localhost:8000}"
 LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M}"
 LOCAL_LLM_NUM_GPU="${LOCAL_LLM_NUM_GPU:-24}"
 
+# llm_run_local <prompt> [temperature] [max-time] — the resident Qwen
+# via ollama. Factual/JSON callers should pass a low temperature (the
+# 0.6 default suits prose) and a max-time that covers prompt-processing
+# on long inputs.
 llm_run_local() {
-    curl -sf --max-time 60 "${OLLAMA_URL}/api/chat" -d "$(jq -n \
+    curl -sf --max-time "${3:-60}" "${OLLAMA_URL}/api/chat" -d "$(jq -n \
         --arg model "$LOCAL_LLM_MODEL" --arg prompt "$1" \
+        --argjson temp "${2:-0.6}" \
         --argjson ngpu "$LOCAL_LLM_NUM_GPU" \
         '{model: $model, stream: false,
-          options: {temperature: 0.6, num_ctx: 8192, num_gpu: $ngpu},
+          options: {temperature: $temp, num_ctx: 8192, num_gpu: $ngpu},
           messages: [{role: "user", content: $prompt}]}')" \
         | jq -r '.message.content // empty' 2>/dev/null
 }

@@ -19,10 +19,11 @@ the controller state):
 The DREAM (nightly systemd timer, or `ignis --dream`): summarize the day's
 working memory with cloud GLM, write durable items to long-term memory and
 key details to the archive, then age/evict long-term and rotate the day's
-raw context. The local 3B model is deliberately never used here — it invents
-specifics (see ignis-ctl.py), and a dream that misremembers is worse than no
-dream — so on cloud failure the dream aborts and the raw context simply
-waits for the next night.
+raw context. On cloud failure the resident Qwen3-30B consolidates instead
+(temperature 0.2, provenance noted in the archive report); only if BOTH
+fail does the dream abort and the raw context wait for the next night.
+The local 3B model is deliberately never used here — it invents specifics
+(see ignis-ctl.py); Qwen is the same model trusted for status reports.
 
 CLI:
   ignis_memory.py dream           run the nightly consolidation now
@@ -107,6 +108,30 @@ def llm_cloud(prompt, timeout=300, retries=1):
                 raise
         time.sleep(30)
     return ""
+
+
+def llm_local(prompt, timeout=240):
+    """Fallback consolidator: the resident Qwen3-30B at temperature 0.2.
+    Used only when the cloud dream fails — trusted since the smart-model
+    upgrade (2026-07-17; same model composes status reports), and a
+    skipped dream has costs too: working memory keeps accumulating until
+    a night finally succeeds."""
+    script = 'source "%s/scripts/llm.sh"; llm_run_local "$1" 0.2 %d' \
+        % (REPO, timeout - 10)
+    p = subprocess.Popen(["bash", "-c", script, "_", prompt],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return out.strip()
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, 9)
+        except ProcessLookupError:
+            pass
+        p.communicate()
+        log("llm_local timed out (%ss), tree killed" % timeout)
+        return ""
 
 
 def extract_json(text):
@@ -583,19 +608,32 @@ def dream():
         transcript = "\n".join(render_record(r, width=220)
                                for r in records)[-14000:]
         entries = load_long_term()
+        prompt = DREAM_PROMPT % (render_for_dream(entries)
+                                 or "(empty)", transcript)
         try:
-            raw = llm_cloud(DREAM_PROMPT % (render_for_dream(entries)
-                                            or "(empty)", transcript))
+            raw = llm_cloud(prompt)
             parsed = extract_json(raw) if raw else None
         except Exception as e:
             log("dream cloud call failed: %s" % e)
             parsed = None
         if not parsed:
+            # Cloud gave nothing usable — consolidate with the resident
+            # Qwen instead of skipping the night (provenance noted in the
+            # archive report so a misremembering can be traced).
+            log("dream: cloud failed, falling back to local qwen")
+            raw = llm_local(prompt)
+            parsed = extract_json(raw) if raw else None
+            if parsed:
+                notes.append("consolidated by the LOCAL model "
+                             "(cloud %s failed)" % DREAM_MODEL)
+        if not parsed:
             # A dream that misremembers is worse than none: abort, leave the
             # working memory in place, and let the next night retry.
-            log("dream aborted: no usable reply from %s" % DREAM_MODEL)
-            return "The dream failed — the cloud model gave no usable " \
-                   "reply. Working memory left untouched for the next night."
+            log("dream aborted: no usable reply from %s or local fallback"
+                % DREAM_MODEL)
+            return "The dream failed — no usable reply from the cloud " \
+                   "model or the local fallback. Working memory left " \
+                   "untouched for the next night."
         summary = str(parsed.get("summary", "")).strip()[:1200]
         revised = apply_revisions(entries, parsed.get("revisions"), now=now)
         added = add_long_term(entries, parsed.get("long_term") or [], now=now)
