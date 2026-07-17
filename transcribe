@@ -9,7 +9,12 @@ SOCKET="${REPO_DIR}/orpheus/.stt.sock"
 PYTHON="${REPO_DIR}/MioTTS-Inference/.venv/bin/python"
 STT_PY="${REPO_DIR}/orpheus/transcribe.py"
 STT_MODEL="${STT_MODEL:-small}"
-SPAWN_LOCK="${REPO_DIR}/orpheus/.stt-spawn.lock"
+# Lock and log live in .voice/, NOT orpheus/: the old orpheus/.stt-daemon.log
+# inode got wedged in D-state truncates under ntfs3 (2026-07-17 herd
+# incident) and anything that opened it with O_TRUNC froze unkillably.
+# The log is append-only for the same reason — never truncate on ntfs3.
+SPAWN_LOCK="${REPO_DIR}/.voice/stt-spawn.lock"
+STT_LOG="${REPO_DIR}/.voice/stt-daemon.log"
 
 check_daemon() {
     /usr/bin/python3 - "$SOCKET" <<'EOF' 2>/dev/null
@@ -32,7 +37,7 @@ ensure_daemon() {
             # group (timeouts, Claude tool sessions) must not take the
             # daemon down with it.
             setsid -f "${REPO_DIR}/scripts/dbox.sh" run "STT_MODEL=${STT_MODEL} ${PYTHON} ${STT_PY} serve" \
-                > "${REPO_DIR}/orpheus/.stt-daemon.log" 2>&1 8>&- </dev/null
+                >> "$STT_LOG" 2>&1 8>&- </dev/null
         }
     fi
     for _ in $(seq 1 240); do
@@ -41,7 +46,7 @@ ensure_daemon() {
         fi
         sleep 0.5
     done
-    echo "STT daemon failed to start (check orpheus/.stt-daemon.log)" >&2
+    echo "STT daemon failed to start (check .voice/stt-daemon.log)" >&2
     return 1
 }
 
