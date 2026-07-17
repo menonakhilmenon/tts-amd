@@ -30,7 +30,7 @@ Minimal backup set for a full restore:
 - **GPU**: AMD Radeon RX 9070 XT (RDNA4 / gfx1201, 16 GB VRAM). ROCm
   7.2.3 supports it natively — **no** `HSA_OVERRIDE_GFX_VERSION` (scripts
   actively unset it before starting Ollama). A different AMD card means
-  revisiting `num_gpu=26` (§6.2) and possibly the override var.
+  revisiting `num_gpu=24` (§6.2) and possibly the override var.
 - **Host OS**: Fedora-family with KDE Plasma (hotkeys use
   `kbuildsycoca6`/X-KDE-Shortcuts), PipeWire audio, systemd user
   services, podman + distrobox.
@@ -156,9 +156,12 @@ hook snapshot — restart them.
   EMPTY turns for every request with zero errors anywhere.
 - **`num_ctx` must be 8192 at every Ollama call site** — any mismatch
   makes Ollama reload the 30B model on each call (seconds → minutes).
-- **`num_gpu=26`** keeps Qwen3-30B resident *beside* the Orpheus TTS
-  model on the 16 GB card (~37 tok/s). After a speak, `ollama ps` must
-  show BOTH models; if not, latency work regresses.
+- **`num_gpu=24`** keeps Qwen3-30B resident *beside* the Orpheus TTS
+  model on the 16 GB card (~53 tok/s). 26 fit originally but stopped
+  once desktop+SNAC overhead grew (2026-07-17) — the models then evict
+  each other on every clarify↔speak alternation. After a speak,
+  `ollama ps` must show BOTH models and a second call's
+  `load_duration` must be ~0; if not, lower `num_gpu` further.
 - **PipeWire capture needs a numeric node-id target** (`listen` resolves
   it via wpctl). Default-target/by-name capture records silence. Sink
   monitors only work through the pulse layer (`parecord`).
