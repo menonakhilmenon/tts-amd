@@ -181,19 +181,23 @@ def play_ack(name):
 
 # ---------------------------------------------------------------------- STT
 
-def _stt_request(path):
+def _stt_request(path, source=""):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(60)
     s.connect(STT_SOCK)
     try:
-        sock_send_json(s, {"cmd": "transcribe", "path": path})
+        sock_send_json(s, {"cmd": "transcribe", "path": path,
+                           "source": source})
         return sock_recv_json(s)
     finally:
         s.close()
 
 
-def transcribe(samples):
-    """samples: int16 numpy array. Returns transcript text ('' on failure)."""
+def transcribe(samples, source=""):
+    """samples: int16 numpy array. Returns transcript text ('' on failure).
+    source tags the request in .voice/stt-history.jsonl (wake-scan vs
+    command) so the mishear mining can separate background media from
+    real commands."""
     fd, path = tempfile.mkstemp(suffix=".wav", dir=ACK_DIR)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -204,12 +208,12 @@ def transcribe(samples):
             w.writeframes(samples.tobytes())
             w.close()
         try:
-            resp = _stt_request(path)
+            resp = _stt_request(path, source)
         except OSError:
             # Daemon not up — the wrapper knows how to start it.
             subprocess.run([os.path.join(REPO, "transcribe"), path],
                            capture_output=True, timeout=180)
-            resp = _stt_request(path)
+            resp = _stt_request(path, source)
         if resp and resp.get("type") == "done":
             return resp.get("text", "").strip()
     except Exception as e:
@@ -438,7 +442,7 @@ def main():
     while True:
         # ---- IDLE: watch for the wake word
         seg = lst.capture_segment(WAKE_SIL_MS, WAKE_MAX_S)
-        text = transcribe(seg)
+        text = transcribe(seg, source="wake-scan")
         if not text:
             continue
         m = WAKE_RE.match(text.strip())
@@ -468,7 +472,7 @@ def _converse(lst, command):
                     log("follow-up window expired — back to watch")
                     break
                 hush()
-                command = strip_wake(transcribe(seg))
+                command = strip_wake(transcribe(seg, source="followup"))
                 if not command:
                     break
             if DISMISS_RE.match(command.strip()):
@@ -499,7 +503,7 @@ def _converse(lst, command):
                 log("conversation over — back to watch")
                 break
             hush()
-            command = strip_wake(transcribe(seg))
+            command = strip_wake(transcribe(seg, source="converse"))
             if not command:
                 break
 

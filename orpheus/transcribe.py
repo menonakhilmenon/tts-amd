@@ -147,6 +147,7 @@ class SttDaemon:
     def start(self):
         self._claim_socket()
         os.chmod(self.socket_path, 0o777)
+        self._rotate_history()
         # Listen right away: pings during the load connect but get no
         # reply (False), so the wrapper keeps waiting instead of spawning.
         self.server_sock.listen(4)
@@ -257,6 +258,14 @@ class SttDaemon:
             if conf is not None:
                 resp["avg_logprob"] = round(conf, 3)
             self._save_last(text, conf)
+            self._append_history({
+                "ts": round(time.time(), 2),
+                "text": text,
+                "avg_logprob": None if conf is None else round(conf, 3),
+                "duration": round(info.duration, 2),
+                "elapsed": round(elapsed, 2),
+                "source": str(msg.get("source", ""))[:24],
+            })
             sock_send_json(conn, resp)
         except Exception as e:
             sock_send_json(conn, {"type": "error", "msg": str(e)})
@@ -272,6 +281,29 @@ class SttDaemon:
             with open(path, "w") as f:
                 json.dump({"text": text, "avg_logprob": round(conf, 3),
                            "ts": time.time()}, f)
+        except OSError:
+            pass
+
+    HISTORY = os.path.join(REPO_ROOT, ".voice", "stt-history.jsonl")
+
+    @classmethod
+    def _rotate_history(cls):
+        """Once per daemon start: rename (never truncate — ntfs3) the
+        history when it outgrows ~5MB, keeping one previous generation."""
+        try:
+            if os.path.getsize(cls.HISTORY) > 5_000_000:
+                os.replace(cls.HISTORY, cls.HISTORY + ".1")
+        except OSError:
+            pass
+
+    @classmethod
+    def _append_history(cls, entry):
+        """Every transcription, append-only. This is the corpus the
+        mishear/false-wake mining runs on — stt-last.json only ever
+        holds the final utterance."""
+        try:
+            with open(cls.HISTORY, "a") as f:
+                f.write(json.dumps(entry) + "\n")
         except OSError:
             pass
 
