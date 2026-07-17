@@ -105,9 +105,20 @@ Infrastructure:
   "Ignis, status report" runs immediately; bare "Ignis?" gets a spoken
   "Sir?" and a 6s window; commands auto-stop on ~0.9s of silence; after
   each spoken reply the mic re-opens for follow-ups; "dismissed" (or
-  window expiry) returns to wake watch. Segments starting while Ignis
-  speaks are discarded (the mic hears him — voice barge-in needs echo
-  cancellation, still on the roadmap; key-based barge-in works as ever).
+  window expiry) returns to wake watch. **Voice barge-in** (2026-07-17):
+  the listener loads PipeWire's echo-cancel module at start (runtime
+  `pactl load-module` — NEVER restart pipewire for this: a restart that
+  misses wireplumber leaves the whole audio graph unscheduled/silent),
+  captures from `ignis_aec_source`, and exports
+  `PULSE_SINK=ignis_aec_sink` so all of Ignis's own speech plays into
+  the cancellation reference. Talking over him hushes him instantly
+  (replies run threaded so the mic stays open through them), and a wake
+  word spoken over a job announcement works. If the module fails to
+  load (or `IGNIS_AEC=0`), it falls back to the old
+  discard-while-speaking rule. A **deafness watchdog** catches the mic
+  delivering no frames at all (the Blue-mic wedge is invisible to
+  zero-sample checks — reads just block) and parecord instant-death
+  spins: both log, back off, and push a phone notification.
   Canned acks in `.voice/handsfree/` (regenerate with
   `speak.py --text ... --output`). Loopback-testable: null sink +
   `HANDSFREE_DEVICE=<sink>.monitor` + `IGNIS_AGENTS_DIR` sandbox — but

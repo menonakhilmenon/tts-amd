@@ -140,7 +140,9 @@ Ignis's voice (Ollama token generation → SNAC decode → paplay).
                                       #   Meta+Alt+V (listen) / Meta+Alt+I (ignis),
                                       #   ~/.config/voicemode/projects seed, voicemode on
 ./scripts/install-opencode-service.sh # opencode-server.service (port 4096) + health timer
-./scripts/install-handsfree.sh        # ignis-handsfree.service (wake word + VAD loop)
+./scripts/install-voicestack-service.sh # ignis-voicestack.service: ollama + MioTTS at boot
+./scripts/install-handsfree.sh        # ignis-handsfree.service (wake word + VAD loop,
+                                      #   echo-cancel barge-in; ordered after voicestack)
 ./scripts/install-dream-timer.sh      # ignis-dream.timer (03:30 nightly memory consolidation)
 ```
 
@@ -213,10 +215,11 @@ systemctl --user status opencode-server ignis-handsfree ydotoold
 
 Then say "Ignis, status report" out loud.
 
-**Boot note**: Ollama + MioTTS do NOT auto-start after reboot — run
-`./scripts/ollama.sh start`, then restart hands-free
-(`systemctl --user restart ignis-handsfree`) so it finds its
-dependencies. (Candidate for a future systemd unit.)
+**Boot note**: `ignis-voicestack.service` (installed above) brings
+ollama + MioTTS up at login with retries, and hands-free orders itself
+after it — reboots need no manual steps. **Warm reboots wedge the Blue
+mic** (no power cut; see §2): hands-free will log "mic delivers NO
+frames" and push a phone alert — replug the cable at the mic end.
 
 ---
 
