@@ -351,6 +351,22 @@ Infrastructure:
   from `.voice/agents/` — fixes "clod session in Tatsum" at the
   source). Callers can append more via `--hotwords` / the socket
   `hotwords` field.
+- **STT flywheel (2026-07-17)**: the daemon appends every transcription
+  to `.voice/stt-history.jsonl` ({ts, text, avg_logprob, duration,
+  elapsed, source} — hands-free tags wake-scan/followup/converse;
+  rotation is rename-based, never truncate). `scripts/stt-mine.py`
+  mines it for suspected mishears, low-confidence commands, and
+  candidate hotwords — feed confirmed findings into STATIC_HOTWORDS
+  and `scripts/stt-eval-sentences.txt`. Model comparisons:
+  `scripts/stt-eval.py` (TTS-rendered clips; 2026-07-17: base.en 9.3%
+  WER/0.35s vs small 10.1%/0.79s) and `scripts/record-eval-set.sh`
+  (guided real-voice capture into `.voice/stt-eval-real/`, scored with
+  `stt-eval.py --dir` — the deciding run before any STT_MODEL flip;
+  synthetic audio can flatter small models).
+- **Dream fallback (2026-07-17)**: when the cloud consolidation model
+  fails, `ignis_memory.py dream` retries with the resident Qwen at
+  temperature 0.2 and notes the provenance in the archive report; only
+  a double failure leaves the night unconsolidated.
 - **Blue mic wedge** (root cause experimentally verified 2026-07-15):
   the mic's firmware wedges when it has been enumerated and the xHCI
   controller then resets underneath it while power stays on — exactly
@@ -439,6 +455,11 @@ OLLAMA_HOST=localhost:8000 ollama pull \
 - No `HSA_OVERRIDE_GFX_VERSION` needed
 - The script unsets `HSA_OVERRIDE_GFX_VERSION` and `HIP_VISIBLE_DEVICES` before starting Ollama
 - MioTTS's Python venv uses ROCm PyTorch (`torch==2.12.0+rocm7.2`) — if `uv sync` replaces it with CUDA, run `./scripts/ollama.sh fix-torch`
+- **Qwen+Orpheus coexistence**: the smart model's `num_gpu` is 24
+  (`IGNIS_SMART_NUM_GPU` / `LOCAL_LLM_NUM_GPU`); 26 stopped fitting
+  2026-07-17 and made the two models evict each other on every
+  clarify↔speak alternation. After changing it, verify `ollama ps`
+  shows BOTH models after a speak and second-call `load_duration` ≈ 0.
 
 ## Key Files
 
