@@ -90,7 +90,8 @@ fallbacks) routes them to intents:
 | "have claude fix the tests in tts amd" | Dispatches a background `claude -p` job in that project |
 | "start an opencode task in X to ..." | Same via `opencode run` |
 | "tell task two to also update the docs" | Follow-up on that job's session |
-| "what did the claude task say" | Reads the last reply aloud (summarized) |
+| "tell the claude session in X to ..." | Relays into an ACTIVE session (any claude session, not just his jobs) via the Stop-hook inbox |
+| "what did the claude task/session say" | Reads the last reply aloud (summarized) — works for active sessions too |
 | "stop task three" | Kills the job's process group |
 | "list projects" | Known projects (`~/.config/voicemode/projects` + learned from sessions) |
 | "voicemode off" / "be quiet" | Mute integrations / stop current speech |
@@ -155,6 +156,18 @@ Infrastructure:
   reply to a conversation the user moved past never plays over their new
   recording (text is still logged/answerable). "Be quiet" uses the same
   full hush.
+- **Active-session relay** (2026-07-17): Ignis can read and instruct ANY
+  claude session, not just his dispatched jobs. Read: the Stop hook
+  stores each reply as `last_reply` in the registry. Relay: `do_send`
+  queues the instruction in `.voice/agents/inbox/claude-<sid>.json`; the
+  global Stop hook (registered SYNCHRONOUSLY — async output is
+  discarded) consumes it exactly once and returns
+  `{"decision":"block","reason":<relay>}`, which the session receives
+  as feedback and acts on before finishing its turn. Delivery is at
+  turn boundaries only: idle sessions hold the message until they next
+  run (Ignis says so). Sessions started before the hook-config change
+  keep the old async snapshot — restart them to enable relay. Verified
+  e2e: queued relay → resumed session obeyed mid-stop.
 - **Local-first brain** (latency pass, 2026-07-17): clarify, routing,
   acks, status, chat, and the agentspeak summarizer all run on the smart
   local model first — `IGNIS_SMART_MODEL`, default Qwen3-30B-A3B Q4_K_M
