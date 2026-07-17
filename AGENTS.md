@@ -128,23 +128,24 @@ Infrastructure:
   it entirely — as does any transcript the STT daemon scored confidently
   (`.voice/stt-last.json`, avg_logprob ≥ -0.30) that contains no vague
   references ("tell him", "that task") for the clarifier to resolve.
-- **Instant acknowledgment**: slow commands (anything cloud-bound, incl.
-  status) get an immediate short in-character line spoken while the real
-  work runs; the speech lock queues the actual reply behind it. The line's
-  MEANING comes from code (category regex + focused task -> truthful
-  template); the smart local model rephrases it (~2s) behind validation
-  gates, with the template as fallback. llama3.2:3b was tried and
-  rejected — it inverted meanings. Instant commands (confirm, be quiet)
-  skip the ack.
+- **No pre-emptive ack** (removed 2026-07-17, user feedback): the spoken
+  "let me consider that" filler predates the local-first brain — the real
+  reply now lands in 2-5s, faster than an ack finishes speaking, and the
+  filler produced weird sequences (an ack, then "Sorry — could you repeat
+  that?"). The ack machinery (`ack_base` template + smart-model rephrase
+  behind validation gates, `ignis-ctl.py ack "<text>"`) remains for
+  dispatch confirmations composed in the reply itself. llama3.2:3b
+  remains banned here — it inverted meanings.
 - **Greeting reflex & mid-wait murmur** (spoken rhythm): greetings, thanks
   and "how are you" match `GREETING` and get a template reflex spoken in
   under a second — time-of-day aware, never an LLM; the composed GLM
   continuation queues behind it on the speech lock and is told not to
-  re-greet. Bare "thank you" is reflex-only (0.03s, no cloud). Any
-  cloud-bound reply still cooking ~12s after the ack gets a spoken murmur
-  ("Bear with me a moment longer"), a wrier second one at ~30s; a marker
-  file cleared just before the real reply speaks silences the watchdog
-  (`IGNIS_MURMUR_DELAYS` overrides timing in tests).
+  re-greet. Bare "thank you" is reflex-only (0.03s, no cloud). Any reply
+  still cooking ~6s in gets a spoken murmur ("Bear with me a moment"), a
+  second one at ~20s — neutral fillers only, no progress claims and no
+  blaming the cloud (both aged badly); a marker file cleared just before
+  the real reply speaks silences the watchdog (`IGNIS_MURMUR_DELAYS`
+  overrides timing in tests).
 - **Barge-in**: starting to talk interrupts him. Every `listen` recording
   start runs `scripts/hush.sh`, which kills the active utterance (paplay +
   its `speak.py --text` driver — never the SNAC daemon) and bumps

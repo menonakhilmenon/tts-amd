@@ -442,14 +442,16 @@ def gen_ack(text):
     return base
 
 
+# Neutral fillers only: no progress claims ("nearly there" before routing
+# even finished read as nonsense) and no blaming the cloud/models — with
+# the local-first brain the wait is usually a model load, and the excuse
+# aged badly (user feedback 2026-07-17).
 MURMUR_LINES = [
-    ["Still with me — this is taking a moment.",
-     "Bear with me a moment longer.",
-     "A moment more, if you please.",
-     "Nearly there, I should think."],
-    ["The cloud is being rather leisurely today — do bear with me.",
-     "Still at it. The models are dawdling, not I.",
-     "Apologies for the wait — this one is dragging its feet."],
+    ["Bear with me a moment.",
+     "One moment, if you please.",
+     "Just a moment."],
+    ["Still working on it — a moment longer.",
+     "Apologies — this is taking longer than it ought to."],
 ]
 
 
@@ -459,7 +461,9 @@ def murmur_watch(marker):
     handle() removes the marker just before the real reply speaks; a
     barge-in (epoch bump) silences the watchdog too."""
     epoch0 = speak_epoch()
-    delays = os.environ.get("IGNIS_MURMUR_DELAYS", "12,18")
+    # 6s: local paths answer in 2-5s, so the first murmur only speaks when
+    # something is genuinely slow (model load, cloud fallback).
+    delays = os.environ.get("IGNIS_MURMUR_DELAYS", "6,14")
     for i, d in enumerate(float(x) for x in delays.split(",") if x):
         time.sleep(d)
         if not os.path.isfile(marker) or speak_epoch() != epoch0:
@@ -607,6 +611,10 @@ def clarify(text, pending=None):
         '{"question": "<ONE short spoken clarifying question>"}. Ask only '
         'when you genuinely cannot proceed; never ask about small talk, '
         'status requests, or simple controls.\n'
+        'The "question" field is ONLY for a question YOU need answered '
+        'before the command can run. The user\'s own questions ("how many '
+        'sessions are there", "what did task 2 say") are COMMANDS — repair '
+        'them and output them under "command", never "question".\n'
         'NEVER invent specifics the user did not say — file names, feature '
         'names, contents. If the words naming WHAT to build, write, or edit '
         'are garbled and the context does not recover them, you MUST ask. '
@@ -1279,13 +1287,12 @@ def handle(text, do_speak=True):
             print(reflex)
             append_context(spoken_input, reflex)
             return reflex
-    # Fill the dead air: slow paths (cloud clarify/compose) get an immediate
-    # spoken acknowledgment from the fast local model. Instant commands
-    # (confirm, be quiet) and reflexed greetings skip it — the real reply
-    # would race the filler.
-    if do_speak and reflex is None \
-            and (not is_fast or re.match(r"status", text.strip(), re.I)):
-        start_ack(text)
+    # No pre-emptive ack anymore: with the local-first brain the real reply
+    # (or its first streamed sentence) lands in 2-5s — faster than a spoken
+    # ack finishes, so the filler only delayed the answer and produced
+    # weird sequences ("Let me consider that." ... "Sorry — could you
+    # repeat that?"). The murmur watchdog below covers the genuinely slow
+    # cases (model load, cloud fallback) from ~6s.
     # Mid-wait murmur: any cloud-bound path gets a watchdog that speaks a
     # brief "bear with me" if the reply is still cooking after ~12s.
     # hush() clears the marker just before the real reply speaks.
