@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# duck.sh on|off — lower every other audio stream while Ignis speaks or the
+# mic records; restore when done. Refcounted (speech inside a hands-free
+# conversation nests) and self-healing: state older than 5 minutes is
+# treated as a leak from a killed process and re-initialized.
+#
+# Our own playback (paplay — Ignis's voice and acks) is never ducked.
+set -uo pipefail
+
+VOICE_DIR="/var/mnt/hdd/tts-amd/.voice"
+STATE="${VOICE_DIR}/duck-state"      # lines: <sink-input-id> <volume-pct>
+COUNT="${VOICE_DIR}/duck-count"
+LOCK="${VOICE_DIR}/duck.lock"
+DUCK_PCT="${DUCK_PCT:-30}"
+DUCK_EXCLUDE="${DUCK_EXCLUDE:-paplay}"
+mkdir -p "$VOICE_DIR"
+
+list_streams() {
+    # -> "<id> <app> <pct>" per sink-input. NOTE: in `pactl list` output
+    # the Volume line comes BEFORE application.name, so emit on the name
+    # line, not the volume line.
+    pactl list sink-inputs 2>/dev/null | awk '
+        /^Sink Input #/ { id = substr($3, 2); vol = "" }
+        /^[[:space:]]*Volume:/ && vol == "" {
+            for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { vol = $i; break }
+            sub(/%/, "", vol)
+        }
+        /application\.name = / {
+            app = $0; sub(/.*= "/, "", app); sub(/"$/, "", app)
+            if (id != "" && vol != "") print id, app, vol
+            id = ""
+        }'
+}
+
+do_on() {
+    local n
+    n="$(cat "$COUNT" 2>/dev/null || echo 0)"
+    # Self-heal a leaked duck (process died between on and off).
+    if [ "$n" -gt 0 ] && [ -f "$STATE" ] \
+            && [ $(( $(date +%s) - $(stat -c %Y "$STATE") )) -gt 300 ]; then
+        do_restore
+        n=0
+    fi
+    if [ "$n" -eq 0 ]; then
+        : > "$STATE"
+        while read -r id app pct; do
+            [ "$app" = "$DUCK_EXCLUDE" ] && continue
+            [ "$pct" -le "$DUCK_PCT" ] && continue
+            echo "$id $pct" >> "$STATE"
+            pactl set-sink-input-volume "$id" "${DUCK_PCT}%" 2>/dev/null || true
+        done < <(list_streams)
+    fi
+    echo $(( n + 1 )) > "$COUNT"
+}
+
+do_restore() {
+    while read -r id pct; do
+        pactl set-sink-input-volume "$id" "${pct}%" 2>/dev/null || true
+    done < "$STATE" 2>/dev/null
+    rm -f "$STATE"
+    echo 0 > "$COUNT"
+}
+
+do_off() {
+    local n
+    n="$(cat "$COUNT" 2>/dev/null || echo 0)"
+    if [ "$n" -le 1 ]; then
+        do_restore
+    else
+        echo $(( n - 1 )) > "$COUNT"
+    fi
+}
+
+(
+    flock -w 5 9 || exit 0
+    case "${1:-}" in
+        on)  do_on ;;
+        off) do_off ;;
+        reset) do_restore ;;
+        *) echo "Usage: duck.sh on|off|reset" >&2; exit 1 ;;
+    esac
+) 9>"$LOCK"

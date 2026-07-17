@@ -56,6 +56,8 @@ start_recording() {
     # current utterance and flushes queued/in-flight speech (epoch bump) —
     # also keeps TTS audio from bleeding into the recording.
     bash "${REPO_DIR}/scripts/hush.sh" 2>/dev/null || true
+    # Duck other audio while the mic is open (less bleed, better STT).
+    bash "${REPO_DIR}/scripts/duck.sh" on 2>/dev/null || true
     rm -f "$WAVFILE"
     # Always pass an explicit NUMERIC node id: on this system WirePlumber
     # never delivers frames to capture streams that autoconnect (no target)
@@ -91,6 +93,7 @@ stop_recording() {
         done
         kill -9 "$pid" 2>/dev/null || true
     fi
+    bash "${REPO_DIR}/scripts/duck.sh" off 2>/dev/null || true
 }
 
 deliver() {

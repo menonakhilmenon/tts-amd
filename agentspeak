@@ -68,11 +68,14 @@ speak_locked() {
         echo "[$(date '+%F %T')] discarded (barge-in): ${1:0:60}" >> "${VOICE_DIR}/speak-debug.log"
         return 0
     fi
+    # Duck other audio (music/video) while Ignis talks; restore after.
+    bash "${REPO_DIR}/scripts/duck.sh" on 2>/dev/null || true
     # 9>&- : _speak_raw may auto-start daemons (ollama, SNAC); they must NOT
     # inherit the lock fd or they hold the speech lock forever (bug 2026-07-15:
     # every hook/ignis utterance silently timed out for hours).
     "${REPO_DIR}/_speak_raw" "$1" >> "${VOICE_DIR}/speak-debug.log" 2>&1 9>&-
     echo "[$(date '+%F %T')] _speak_raw rc=$? for: ${1:0:60}" >> "${VOICE_DIR}/speak-debug.log"
+    bash "${REPO_DIR}/scripts/duck.sh" off 2>/dev/null || true
 } 9>"${LOCK}"
 
 if [ "$RAW" -eq 1 ]; then

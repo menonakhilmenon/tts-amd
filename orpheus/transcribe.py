@@ -112,12 +112,44 @@ class SttDaemon:
         self.running = False
         self.server_sock = None
 
+    def _claim_socket(self):
+        """Bind the socket BEFORE the slow model load, so the path is
+        claimed atomically and concurrent starters exit instead of
+        stacking. Never unlink a path another daemon may be serving or
+        loading behind — only a truly dead one (connection refused)."""
+        for attempt in (1, 2):
+            try:
+                self.server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.server_sock.bind(self.socket_path)
+                return
+            except OSError:
+                self.server_sock.close()
+                self.server_sock = None
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    probe.settimeout(1.0)
+                    probe.connect(self.socket_path)
+                    # Someone is listening (serving or still loading).
+                    print(f"Daemon already running/starting on {self.socket_path}",
+                          file=sys.stderr)
+                    sys.exit(1)
+                except OSError:
+                    # Dead socket file — safe to take over.
+                    if attempt == 2:
+                        raise
+                    try:
+                        os.unlink(self.socket_path)
+                    except OSError:
+                        pass
+                finally:
+                    probe.close()
+
     def start(self):
-        if ping(self.socket_path):
-            print(f"ERROR: Daemon already running on {self.socket_path}", file=sys.stderr)
-            sys.exit(1)
-        if os.path.exists(self.socket_path):
-            os.unlink(self.socket_path)
+        self._claim_socket()
+        os.chmod(self.socket_path, 0o777)
+        # Listen right away: pings during the load connect but get no
+        # reply (False), so the wrapper keeps waiting instead of spawning.
+        self.server_sock.listen(4)
 
         from faster_whisper import WhisperModel
 
@@ -126,10 +158,6 @@ class SttDaemon:
         self.model = WhisperModel(self.model_name, device="cpu", compute_type="int8")
         print(f"✓ ({time.time() - t0:.1f}s)")
 
-        self.server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.server_sock.bind(self.socket_path)
-        os.chmod(self.socket_path, 0o777)
-        self.server_sock.listen(4)
         self.server_sock.settimeout(1.0)
         self.running = True
 
@@ -167,6 +195,9 @@ class SttDaemon:
         print("Daemon stopped.", file=sys.stderr)
 
     def _handle_client(self, conn):
+        # A dead/half-open client must not wedge the single-threaded
+        # accept loop — cap how long we wait for it to speak.
+        conn.settimeout(30.0)
         try:
             while self.running:
                 msg = sock_recv_json(conn)

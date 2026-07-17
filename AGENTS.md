@@ -244,9 +244,13 @@ Infrastructure:
   or reweight it — grounded in a stated reason, with retired/superseded
   text archived to the facts ledger and every revision listed in the
   dream report.
-  "Do you remember ..." chat questions trigger keyword recall over the
-  archive (`ignis --recall "<q>"`; `ignis --memory` shows the injected
-  block). A failed dream aborts cleanly and retries the next night.
+  "Do you remember ..." chat questions trigger semantic recall over the
+  archive (`ignis --recall "<q>"`): nomic-embed-text via ollama, cosine ≥0.5
+  with the `search_query:`/`search_document:` prefixes (without them nomic
+  cannot separate related from unrelated), vectors cached in
+  `facts-emb.jsonl` (bump `EMB_VER` when the format changes); falls back to
+  keyword scoring when ollama is down. `ignis --memory` shows the injected
+  block. A failed dream aborts cleanly and retries the next night.
 - **Agent registry** (`.voice/agents/registry/`): every Claude Code session
   (SessionStart/Stop/Notification/SessionEnd hooks) and OpenCode session
   (voice plugin) is tracked with status running/idle/needs_input/ended, its
@@ -293,6 +297,29 @@ Infrastructure:
   regressed. Unrelated but real: the server itself degrades after days up
   (event-listener overflow warnings in `.opencode-serve.log`); killing it
   is safe — `ensure_opencode` relaunches lazily.
+- **Volume ducking**: `scripts/duck.sh on|off|reset` lowers every other
+  sink-input to 30% while Ignis speaks (`agentspeak`) or the mic records
+  (`listen`, hands-free conversations). Refcounted + flock'd so nested
+  speech inside a conversation works; state >5 min old is treated as a
+  leak and self-heals. paplay (Ignis's own voice) is never ducked.
+- **Phone notify**: `scripts/notify-phone.sh "<title>" "<msg>"` — KDE
+  Connect ping first, ntfy fallback (topic in
+  `~/.config/voicemode/ntfy-topic`), silent no-op when neither is set up.
+  Called by `ignis-job.sh` on job completion and failure.
+- **Latency benchmark**: `scripts/bench-voice.sh` times each stage
+  (STT/clarify/route/ack/status/chat/recall/TTS/cloud-ref) sandboxed and
+  silent. `IGNIS_REPO_DIR=<worktree>` benches worktree scripts; heavy
+  runtime assets (STT daemon, TTS venv) always come from the main checkout.
+- **STT daemon herd postmortem 2026-07-17**: the daemon used to unlink the
+  socket at startup *before* its slow CPU model load, so two concurrent
+  `transcribe` calls unlinked each other's sockets, ping never succeeded,
+  and the hands-free loop stacked ~29 daemons thrashing the CPU. Fixed
+  three ways: the daemon binds+listens BEFORE loading (claims the path
+  atomically; a loser exits without touching a live socket — it only
+  unlinks when connect() is refused), clients get a 30s socket timeout so
+  a half-open connection can't wedge the single-threaded accept loop, and
+  the `transcribe` wrapper takes `orpheus/.stt-spawn.lock` (flock -n) so
+  only one caller spawns while the rest just wait for ping.
 - **PipeWire quirk**: capture streams only deliver frames with an explicit
   *numeric* node-id target (`listen` resolves it via wpctl); default-target
   and by-name capture silently record nothing. Sink monitors additionally

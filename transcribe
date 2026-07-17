@@ -9,28 +9,31 @@ SOCKET="${REPO_DIR}/orpheus/.stt.sock"
 PYTHON="${REPO_DIR}/MioTTS-Inference/.venv/bin/python"
 STT_PY="${REPO_DIR}/orpheus/transcribe.py"
 STT_MODEL="${STT_MODEL:-small}"
+SPAWN_LOCK="${REPO_DIR}/orpheus/.stt-spawn.lock"
+
+check_daemon() {
+    /usr/bin/python3 - "$SOCKET" <<'EOF' 2>/dev/null
+import sys, os
+sys.path.insert(0, os.path.join("/var/mnt/hdd/tts-amd", "orpheus"))
+from ipc import ping
+sys.exit(0 if ping(sys.argv[1]) else 1)
+EOF
+}
 
 ensure_daemon() {
-    if /usr/bin/python3 - "$SOCKET" <<'EOF' 2>/dev/null
-import sys, os
-sys.path.insert(0, os.path.join("/var/mnt/hdd/tts-amd", "orpheus"))
-from ipc import ping
-sys.exit(0 if ping(sys.argv[1]) else 1)
-EOF
-    then
-        return 0
+    check_daemon && return 0
+    # Only one caller may spawn — concurrent transcribes used to stack
+    # daemons that unlinked each other's sockets (thundering herd).
+    exec 8>"$SPAWN_LOCK"
+    if flock -n 8; then
+        check_daemon || {
+            echo "Starting STT daemon (model: ${STT_MODEL})..." >&2
+            nohup "${REPO_DIR}/scripts/dbox.sh" run "STT_MODEL=${STT_MODEL} ${PYTHON} ${STT_PY} serve" \
+                > "${REPO_DIR}/orpheus/.stt-daemon.log" 2>&1 &
+        }
     fi
-    echo "Starting STT daemon (model: ${STT_MODEL})..." >&2
-    nohup "${REPO_DIR}/scripts/dbox.sh" run "STT_MODEL=${STT_MODEL} ${PYTHON} ${STT_PY} serve" \
-        > "${REPO_DIR}/orpheus/.stt-daemon.log" 2>&1 &
     for _ in $(seq 1 240); do
-        if [ -S "$SOCKET" ] && /usr/bin/python3 - "$SOCKET" <<'EOF' 2>/dev/null
-import sys, os
-sys.path.insert(0, os.path.join("/var/mnt/hdd/tts-amd", "orpheus"))
-from ipc import ping
-sys.exit(0 if ping(sys.argv[1]) else 1)
-EOF
-        then
+        if [ -S "$SOCKET" ] && check_daemon; then
             return 0
         fi
         sleep 0.5

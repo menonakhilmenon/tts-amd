@@ -275,31 +275,113 @@ STOPWORDS = {"the", "a", "an", "is", "was", "are", "were", "what", "did",
              "remember", "recall", "happened", "with", "for", "when", "how"}
 
 
-def recall(query, n=5):
-    """Keyword search over the archival facts ledger. Returns rendered lines."""
+EMB_FILE = os.path.join(MEM_DIR, "facts-emb.jsonl")
+EMB_MODEL = os.environ.get("IGNIS_EMBED_MODEL", "nomic-embed-text")
+# nomic-embed-text needs task prefixes; without them unrelated texts all
+# land around 0.4-0.5 cosine and no threshold separates signal from noise.
+# Bump EMB_VER whenever the embedding text format changes so stale cache
+# lines are ignored and re-embedded.
+EMB_VER = 2
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:8000")
+
+
+def _embed(texts):
+    """Embed texts via local ollama. Raises on any failure."""
+    import urllib.request
+    req = urllib.request.Request(
+        OLLAMA_URL + "/api/embed",
+        data=json.dumps({"model": EMB_MODEL, "input": texts}).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())["embeddings"]
+
+
+def _fact_key(rec):
+    return "%s|%s" % (rec.get("topic", ""), rec.get("text", ""))
+
+
+def _cos(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a)) or 1.0
+    nb = math.sqrt(sum(x * x for x in b)) or 1.0
+    return dot / (na * nb)
+
+
+def _recall_semantic(query, facts, n):
+    """Embedding recall: cosine over locally-embedded facts (cached in
+    facts-emb.jsonl, embedded lazily), plus a small keyword bonus so
+    exact codenames still pin the top slot."""
+    cache = {}
+    try:
+        for line in open(EMB_FILE):
+            try:
+                rec = json.loads(line)
+                if rec.get("ver") == EMB_VER:
+                    cache[rec["k"]] = rec["v"]
+            except (ValueError, KeyError):
+                continue
+    except OSError:
+        pass
+    missing = [f for f in facts if _fact_key(f) not in cache]
+    if missing:
+        vecs = _embed(["search_document: %s: %s"
+                       % (f.get("topic", ""), f.get("text", ""))
+                       for f in missing])
+        with open(EMB_FILE, "a") as out:
+            for f, v in zip(missing, vecs):
+                cache[_fact_key(f)] = v
+                out.write(json.dumps({"k": _fact_key(f), "v": v,
+                                      "ver": EMB_VER}) + "\n")
+    qv = _embed(["search_query: " + query])[0]
     words = {w for w in re.sub(r"[^a-z0-9 ]", " ", query.lower()).split()
              if w not in STOPWORDS and len(w) > 2}
-    if not words:
-        return ""
     scored = []
+    for f in facts:
+        s = _cos(qv, cache[_fact_key(f)])
+        hay = ("%s %s" % (f.get("topic", ""), f.get("text", ""))).lower()
+        s += 0.05 * sum(1 for w in words if w in hay)
+        scored.append((s, f.get("ts", 0), f))
+    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    # Measured with the search_query/search_document prefixes: related
+    # facts score 0.6+, unrelated ones top out around 0.47 — 0.5 cuts the
+    # noise while the keyword bonus still lifts exact codename matches in.
+    return [t for t in scored[:n] if t[0] >= 0.5]
+
+
+def recall(query, n=5):
+    """Search the archival facts ledger: semantic (local embeddings, with
+    keyword fallback when ollama is unavailable). Returns rendered lines."""
+    facts = []
     try:
         for line in open(FACTS_FILE):
             try:
-                rec = json.loads(line)
+                facts.append(json.loads(line))
             except ValueError:
                 continue
+    except OSError:
+        return ""
+    if not facts:
+        return ""
+    try:
+        top = _recall_semantic(query, facts, n)
+    except Exception:
+        words = {w for w in re.sub(r"[^a-z0-9 ]", " ", query.lower()).split()
+                 if w not in STOPWORDS and len(w) > 2}
+        if not words:
+            return ""
+        top = []
+        for rec in facts:
             hay_topic = rec.get("topic", "").lower()
             hay_text = rec.get("text", "").lower()
             score = sum(2 for w in words if w in hay_topic) \
                 + sum(1 for w in words if w in hay_text)
             if score > 0:
-                scored.append((score, rec.get("ts", 0), rec))
-    except OSError:
-        return ""
-    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+                top.append((score, rec.get("ts", 0), rec))
+        top.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        top = top[:n]
     return "\n".join("- [%s] %s: %s" % (r.get("day", "?"), r.get("topic", "?"),
                                         r.get("text", ""))
-                     for _, _, r in scored[:n])
+                     for _, _, r in top)
 
 
 # ------------------------------------------------------------ aging & eviction

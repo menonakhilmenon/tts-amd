@@ -314,6 +314,13 @@ def hush():
                    capture_output=True)
 
 
+def duck(state):
+    """Lower other audio for the whole conversation window (refcounted —
+    agentspeak nests its own duck during replies)."""
+    subprocess.run(["bash", os.path.join(REPO, "scripts", "duck.sh"), state],
+                   capture_output=True)
+
+
 def main():
     os.makedirs(ACK_DIR, exist_ok=True)
     lst = Listener()
@@ -338,6 +345,14 @@ def main():
 
         # ---- CONVERSE: command loop with follow-up windows
         command = remainder if len(remainder.split()) >= 2 else ""
+        duck("on")
+        try:
+            _converse(lst, command)
+        finally:
+            duck("off")
+
+
+def _converse(lst, command):
         while True:
             if not command:
                 play_ack("ack-wake.wav")

@@ -50,6 +50,8 @@ fail() {
     context_event "${LABEL} (task ${ID}, ${AGENT} on $(basename "$DIR")) FAILED: ${1}"
     setsid -f "${REPO_DIR}/agentspeak" --force --raw --source ignis -- \
         "I'm afraid ${LABEL} has failed. ${1}" >/dev/null 2>&1 </dev/null
+    bash "${REPO_DIR}/scripts/notify-phone.sh" "Ignis" \
+        "${LABEL} (task ${ID}) failed: ${1:0:150}" || true
     exit 1
 }
 
@@ -100,5 +102,9 @@ upd --arg sid "$NEW_SID" --arg msg "${RESULT:0:4000}" --argjson now "$(date +%s)
     "dir=$DIR" "status=idle" "last_message=${RESULT:0:400}" >/dev/null 2>&1 || true
 
 context_event "${LABEL} (task ${ID}, ${AGENT} on $(basename "$DIR")) finished: ${RESULT:0:200}"
+
+# Phone push (KDE Connect or ntfy — no-op when neither is configured).
+bash "${REPO_DIR}/scripts/notify-phone.sh" "Ignis" \
+    "${LABEL} (task ${ID}, $(basename "$DIR")) finished: ${RESULT:0:150}" || true
 
 exit 0
