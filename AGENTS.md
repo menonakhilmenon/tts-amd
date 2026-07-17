@@ -318,8 +318,16 @@ Infrastructure:
   atomically; a loser exits without touching a live socket — it only
   unlinks when connect() is refused), clients get a 30s socket timeout so
   a half-open connection can't wedge the single-threaded accept loop, and
-  the `transcribe` wrapper takes `orpheus/.stt-spawn.lock` (flock -n) so
+  the `transcribe` wrapper takes `.voice/stt-spawn.lock` (flock -n) so
   only one caller spawns while the rest just wait for ping.
+  Sequel: the herd's concurrent truncates of `orpheus/.stt-daemon.log`
+  wedged that inode at the **ntfs3** driver level (this whole disk is
+  ntfs3, `/dev/sda2`) — any O_TRUNC open froze in unkillable D-state, and
+  a later unlink attempt convoyed the whole `orpheus/` directory (readdir
+  hangs too) until reboot. Hence: daemon log+lock live in `.voice/`, the
+  log is append-only, and NOTHING should open files on this disk with
+  O_TRUNC from concurrent processes. The dead inode is left in place —
+  do not touch `orpheus/.stt-daemon.log`.
 - **PipeWire quirk**: capture streams only deliver frames with an explicit
   *numeric* node-id target (`listen` resolves it via wpctl); default-target
   and by-name capture silently record nothing. Sink monitors additionally
