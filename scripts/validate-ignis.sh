@@ -298,6 +298,18 @@ EOF
         ok "dream-rotate"
     else bad "dream-rotate" "old records still live or missing from archive"; fi
 
+    # Cloud failure must fall back to the resident local model — a night
+    # is only skipped if BOTH consolidators fail (added 2026-07-18).
+    cat >> "${IGNIS_AGENTS_DIR}/context.jsonl" <<EOF
+{"ts": ${NOW}, "user": "note that the fallback probe ran", "ignis": "Noted."}
+{"ts": ${NOW}, "event": "fallback-probe (task 9, claude on blog) finished: ok"}
+EOF
+    R="$(IGNIS_DREAM_MODEL="bogus/no-such-model" IGNIS_DREAM_TIMEOUT=15 \
+         IGNIS_DREAM_RETRIES=0 python3 "$MEMPY" dream 2>/dev/null)"
+    if grep -q "Dream complete" <<<"$R" && grep -q "LOCAL model" <<<"$R"; then
+        ok "dream-local-fallback"
+    else bad "dream-local-fallback" "$(head -c 160 <<<"$R")"; fi
+
     say "STT daemon (real transcription + history append)"
     HIST="${REPO_DIR}/.voice/stt-history.jsonl"
     H_BEFORE="$(wc -l < "$HIST" 2>/dev/null || echo 0)"

@@ -53,7 +53,12 @@ CONTEXT_FILE = os.path.join(AGENTS_DIR, "context.jsonl")
 LOG = os.path.join(REPO, ".voice", "ignis.log")
 
 # Dreaming is offline and latency-insensitive; use the big cloud model.
+# Timeout/retries are env-tunable mainly so validation can exercise the
+# local-fallback path without sitting through 2x300s (a bad model name
+# HANGS the full timeout in opencode rather than erroring fast).
 DREAM_MODEL = os.environ.get("IGNIS_DREAM_MODEL", "zai-coding-plan/glm-5.1")
+DREAM_TIMEOUT = int(os.environ.get("IGNIS_DREAM_TIMEOUT", "300"))
+DREAM_RETRIES = int(os.environ.get("IGNIS_DREAM_RETRIES", "1"))
 
 MAX_LT_CHARS = 3500   # long-term budget — injected into every prompt
 AGE_DAYS = 14         # recent entries older than this get condensed
@@ -611,7 +616,8 @@ def dream():
         prompt = DREAM_PROMPT % (render_for_dream(entries)
                                  or "(empty)", transcript)
         try:
-            raw = llm_cloud(prompt)
+            raw = llm_cloud(prompt, timeout=DREAM_TIMEOUT,
+                            retries=DREAM_RETRIES)
             parsed = extract_json(raw) if raw else None
         except Exception as e:
             log("dream cloud call failed: %s" % e)
