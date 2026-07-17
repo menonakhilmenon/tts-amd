@@ -1157,15 +1157,44 @@ def do_status():
                    "only what CHANGED since that report; if nothing "
                    "meaningful changed, say so in ONE short sentence.\n"
                    % (mins, "s" if mins != 1 else "", prev["text"]))
-    prompt += "Facts:\n" + "\n".join(facts)
-    # Accuracy matters most here: the local 3B invents task numbers. The
-    # smart local model composes (streamed — first sentence speaks while
-    # the rest generates); cloud GLM is the fallback, plain facts last.
+    prompt += ("Facts:\n" + "\n".join(facts)
+               + "\nThe facts above are the COMPLETE state. If there is "
+               "only one fact, report only that. NEVER add tasks, task "
+               "numbers, or system observations that are not in the facts. "
+               "Do not number, label, or itemize — prose only, and the "
+               "only task numbers allowed are ones appearing verbatim in "
+               "the facts.")
+    # Accuracy matters most here: the local 3B invents task numbers, and
+    # the smart model once padded a single vague fact out to three
+    # invented tasks. So: NOT streamed (a spoken sentence can't be
+    # unspoken), low temperature, and a digit guard — any task number in
+    # the report that isn't in the facts discards the composition. Cloud
+    # GLM is the fallback, plain facts last.
+    allowed_digits = set(re.findall(r"\d+", "\n".join(facts)))
+    if prev:
+        allowed_digits |= set(re.findall(r"\d+", prev["text"]))
+
+    def digits_ok(t):
+        return set(re.findall(r"\d+", t)) <= allowed_digits
+
     try:
-        text = speak_stream(llm_smart_stream(None, prompt)).strip()
-        if text:
+        text = llm_smart(None, prompt, temperature=0.2, timeout=30).strip()
+        if text and not digits_ok(text):
+            # One self-repair pass: at low temperature the model repeats
+            # the same "Task 1:" labeling verbatim, but pointed feedback
+            # reliably shakes it — and a local retry (~1.5s) beats the
+            # cloud fallback (~4s).
+            log("smart status rejected (invented numbers): %r" % text[:120])
+            text = llm_smart(
+                None, prompt + "\nYour previous attempt was: \"%s\" — it "
+                "used numbers that are NOT in the facts. Rewrite it with "
+                "no numbering at all." % text[:200],
+                temperature=0.2, timeout=30).strip()
+        if text and digits_ok(text):
             save_last_status(text.strip('"'))
             return text.strip('"')
+        if text:
+            log("smart status rejected twice: %r" % text[:120])
     except Exception as e:
         log("smart status failed (%s), trying cloud" % e)
     try:
