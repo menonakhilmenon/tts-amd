@@ -156,6 +156,18 @@ Infrastructure:
   reply to a conversation the user moved past never plays over their new
   recording (text is still logged/answerable). "Be quiet" uses the same
   full hush.
+- **Supervised opencode server** (2026-07-17): the shared server (port
+  4096) runs as the `opencode-server` systemd user service
+  (`scripts/install-opencode-service.sh`) with `Restart=always` and an
+  `opencode-health.timer` watchdog every 10 min
+  (`scripts/opencode-health.sh`: restart when unreachable, >2s health
+  latency, or >24h old — preventive refresh for the event-listener
+  leak). `ensure_opencode` starts the unit when installed; the nohup
+  path remains only as a fallback. GOTCHA: `WorkingDirectory=` must be
+  the repo — opencode is project-scoped and served from \$HOME it
+  silently returns EMPTY turns for every request, no error anywhere.
+  Logs: `journalctl --user -u opencode-server`,
+  `.voice/opencode-health.log`.
 - **Active-session relay** (2026-07-17): Ignis can read and instruct ANY
   claude session, not just his dispatched jobs. Read: the Stop hook
   stores each reply as `last_reply` in the registry. Relay: `do_send`

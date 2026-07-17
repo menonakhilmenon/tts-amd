@@ -11,6 +11,22 @@ ensure_opencode() {
     if curl -sf "${OPENCODE_URL}/global/health" >/dev/null 2>&1; then
         return 0
     fi
+    # Supervised path: if the systemd unit is installed (scripts/
+    # install-opencode-service.sh), start it and let systemd own the
+    # process — never race it with a nohup'd twin on the same port.
+    if systemctl --user cat opencode-server.service >/dev/null 2>&1; then
+        echo "Starting opencode-server.service..." >&2
+        systemctl --user start opencode-server.service 2>/dev/null || true
+        for _ in $(seq 1 30); do
+            if curl -sf "${OPENCODE_URL}/global/health" >/dev/null 2>&1; then
+                sleep 0.5
+                return 0
+            fi
+            sleep 1
+        done
+        echo "ERROR: opencode-server.service failed to become healthy" >&2
+        return 1
+    fi
     echo "Starting OpenCode server on port ${OPENCODE_PORT}..." >&2
     # OPENCODE_TTS_DISABLE: this server handles our own summarize/ignisify
     # calls — the voice plugin must not speak those (infinite loop otherwise).
