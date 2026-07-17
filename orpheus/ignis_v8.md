@@ -99,6 +99,44 @@ materially better data — more and cleaner real Ignis audio (the 88 clips
 carry game noise/music bleed and Whisper-guessed transcripts), or human
 recordings of the problem vocabulary — not another recipe knob.
 
+## v11 dataset (2026-07-17): game-file extraction — DATA READY, not trained
+
+The "materially better data" the v10 postmortem demanded now exists:
+**1,609 studio-clean Ignis clips (75.9 min, 24kHz mono)** extracted
+directly from the installed FFXV Windows Edition
+(`/var/mnt/hdd/SteamLibrary/steamapps/common/FINAL FANTASY XV`), in
+`training_data_v11/original/{clips,metadata.csv}` (same schema as v10).
+
+Pipeline (all in `orpheus/`):
+
+1. `earc_extract.py` — parser for Luminous EARC ("CRAF") archives:
+   protected-header dekeying, per-entry XOR keys, chunked-zlib
+   (format per the open-source Flagrum project).
+2. `scan_earcs_v11.py` — indexed all 42,465 game archives: 129,043
+   audio entries, 24,207 English voice banks.
+3. `extract_v11_audio.py` — extracted + decoded every US voice bank
+   via vgmstream (SAB/CRI HCA → 25,161 wavs, 48kHz, zero failures).
+4. `classify_speakers_v11.py` + `rescore_speakers_v11.py` — ECAPA
+   speaker embeddings for all wavs; Ignis voiceprint seeded from 423
+   filename-marked lines (battle_ignis/ai_ignis dirs, `_i_` pair
+   codes); kNN scoring vs 5 other character voiceprints. At the
+   operating point (knn>0.5, margin>0.08): ~0.2% contamination on
+   labeled negatives. NOTE for reruns: pad GPU batches to fixed
+   bucket lengths — variable shapes make MIOpen re-tune kernels every
+   batch (gfx1201), a 10x slowdown.
+5. `transcribe_v11.py` — Whisper-medium transcripts with FFXV
+   vocabulary prompt; 1,621 unique lines after GOTY/base dedup.
+6. `build_v11_dataset.py` — ASR-confidence quality gate (dropped 12
+   mumbles/grunts), resample to 24kHz.
+
+Raw intermediates kept for re-filtering: `training_data_v11/wav/`
+(all 25k English clips, 6.4GB), `earc_audio_index.tsv`,
+`speaker_scores*.tsv`, `embeddings.pt`, `decode_manifest.tsv`.
+
+Training v11 on this data is INTENTIONALLY not done yet — same gate
+as always when it happens: 40-sentence bare A/B vs
+`probe_bare_results_v7_2.csv` (31/40); deploy only on a win.
+
 ## Rollback
 
 `orpheus/ignis-orpheus-Q4_K_M-v7_2.gguf` stays on disk. To roll back:
