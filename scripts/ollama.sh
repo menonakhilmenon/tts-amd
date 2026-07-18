@@ -146,10 +146,22 @@ unload_models() {
         echo "Ollama is not running (models already unloaded)"
         return 0
     fi
-    echo "Unloading all models from VRAM..."
-    env -u HSA_OVERRIDE_GFX_VERSION -u HIP_VISIBLE_DEVICES \
-        OLLAMA_HOST="localhost:${OLLAMA_HOST_PORT}" \
-        "$OLLAMA_BIN" rm "$("$OLLAMA_BIN" list | tail -n +2 | awk '{print $1}')" 2>/dev/null || true
+    # `ollama stop` evicts from VRAM; `ollama rm` DELETES the model from
+    # disk (this function used rm until 2026-07-18 — running it would
+    # have thrown away ~20 GB of pulled models).
+    echo "Unloading loaded models from VRAM..."
+    local m unloaded=0
+    while read -r m; do
+        [ -n "$m" ] || continue
+        env -u HSA_OVERRIDE_GFX_VERSION -u HIP_VISIBLE_DEVICES \
+            OLLAMA_HOST="localhost:${OLLAMA_HOST_PORT}" \
+            "$OLLAMA_BIN" stop "$m" 2>/dev/null || true
+        echo "  unloaded ${m}"
+        unloaded=$((unloaded + 1))
+    done < <(env -u HSA_OVERRIDE_GFX_VERSION -u HIP_VISIBLE_DEVICES \
+                 OLLAMA_HOST="localhost:${OLLAMA_HOST_PORT}" \
+                 "$OLLAMA_BIN" ps 2>/dev/null | tail -n +2 | awk 'NF {print $1}')
+    [ "$unloaded" -eq 0 ] && echo "  nothing was loaded"
     echo "Models unloaded"
 }
 
