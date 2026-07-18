@@ -229,13 +229,19 @@ class SttDaemon:
             hotwords = build_hotwords(msg.get("hotwords", ""))
         except Exception:
             hotwords = ""
+        # Callers whose audio is ALREADY speech-bounded (the hands-free
+        # listener VAD-gates segments with a 512ms preroll) send
+        # {"vad": false}: whisper's internal VAD re-trimming those edges
+        # was eating soft first syllables ("misses the start of what I
+        # say", 2026-07-18). Raw files (CLI, listen) keep the filter.
+        use_vad = bool(msg.get("vad", True))
         try:
             t0 = time.time()
             segments, info = self.model.transcribe(
                 path,
                 language=language,
                 beam_size=5,
-                vad_filter=True,
+                vad_filter=use_vad,
                 vad_parameters={"min_silence_duration_ms": 300},
                 hotwords=hotwords or None,
             )

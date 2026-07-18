@@ -71,12 +71,17 @@ VAD_WINDOW = 8                   # frames of context per VAD call (256 ms)
 SPEECH_ON = 0.60                 # prob to open a segment
 SPEECH_OFF = 0.35                # prob below which silence accumulates
 WAKE_SIL_MS = 600                # silence that closes a wake segment
-CMD_SIL_MS = 900                 # silence that closes a command
+# 900ms cut users off mid-thought (akhil, 2026-07-18: "cuts me off
+# mid-sentence") — a thinking pause is easily over a second.
+CMD_SIL_MS = int(os.environ.get("IGNIS_CMD_SIL_MS", "1400"))
 WAKE_MAX_S = 5.0                 # wake segments longer than this are chatter
 CMD_MAX_S = 25.0
 MIN_SEG_S = 0.35
 PREROLL_FRAMES = 16              # 512 ms kept from before speech onset
-FOLLOWUP_S = 6.0                 # mic-open window after a reply / wake ack
+# Hot-mic conversation: once addressed, he keeps listening turn-by-turn
+# until "dismissed" or this much idle — no wake word inside a
+# conversation (akhil chose this over the old fixed 6s window).
+CONV_IDLE_S = float(os.environ.get("IGNIS_CONV_IDLE_S", "90"))
 TTS_TAIL_S = 0.4                 # let the room decay after Ignis speaks
 
 WAKE_RE = re.compile(r"^(?:hey |okay |ok |oi )?(ignis|ignes|ignus|ignace|egnis)\b[,.!?:]*\s*(.*)$", re.I)
@@ -195,8 +200,10 @@ def _stt_request(path, source=""):
     s.settimeout(60)
     s.connect(STT_SOCK)
     try:
+        # vad:false — our segments are already VAD-bounded with preroll;
+        # whisper's internal VAD re-trim was clipping soft speech onsets.
         sock_send_json(s, {"cmd": "transcribe", "path": path,
-                           "source": source})
+                           "source": source, "vad": False})
         return sock_recv_json(s)
     finally:
         s.close()
@@ -387,8 +394,11 @@ class Listener:
                     seg = np.concatenate(frames)
                     if len(seg) / SR < MIN_SEG_S:
                         in_speech = False
+                        # Keep the tail as fresh preroll — clearing it
+                        # meant speech resuming within 512ms lost its
+                        # lead-in (clipped first syllable on retry).
+                        pre = frames[-PREROLL_FRAMES:]
                         frames = []
-                        pre = []
                         continue
                     return seg
 
@@ -480,18 +490,25 @@ def main():
 
 
 def _converse(lst, command):
+        # Hot-mic: the conversation survives empty/garbled transcripts
+        # (they used to END it — one STT hiccup kicked the user out) and
+        # only closes on "dismissed" or CONV_IDLE_S of true silence.
+        acked = False
         while True:
             if not command:
-                play_ack("ack-wake.wav")
+                if not acked:
+                    play_ack("ack-wake.wav")
+                    acked = True
                 seg = lst.capture_segment(CMD_SIL_MS, CMD_MAX_S,
-                                          armed_s=FOLLOWUP_S, barge=AEC)
+                                          armed_s=CONV_IDLE_S, barge=AEC)
                 if seg is None:
-                    log("follow-up window expired — back to watch")
+                    log("conversation idle %.0fs — back to watch"
+                        % CONV_IDLE_S)
                     break
                 hush()
                 command = strip_wake(transcribe(seg, source="followup"))
-                if not command:
-                    break
+                continue
+            acked = True
             if DISMISS_RE.match(command.strip()):
                 log("dismissed")
                 play_ack("ack-dismiss.wav")
@@ -507,7 +524,7 @@ def _converse(lst, command):
                 th.start()
                 command = ""
                 seg = lst.capture_segment(CMD_SIL_MS, CMD_MAX_S,
-                                          armed_s=FOLLOWUP_S, barge=True,
+                                          armed_s=CONV_IDLE_S, barge=True,
                                           busy=th.is_alive)
             else:
                 handle_command(command)
@@ -515,14 +532,13 @@ def _converse(lst, command):
                 wait_tts_done()
                 lst.flush()
                 seg = lst.capture_segment(CMD_SIL_MS, CMD_MAX_S,
-                                          armed_s=FOLLOWUP_S)
+                                          armed_s=CONV_IDLE_S)
             if seg is None:
-                log("conversation over — back to watch")
+                log("conversation idle %.0fs — back to watch" % CONV_IDLE_S)
                 break
             hush()
             command = strip_wake(transcribe(seg, source="converse"))
-            if not command:
-                break
+            # An empty transcript loops back to listening, not to watch.
 
 
 if __name__ == "__main__":
