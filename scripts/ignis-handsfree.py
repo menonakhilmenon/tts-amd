@@ -84,6 +84,16 @@ PREROLL_FRAMES = 16              # 512 ms kept from before speech onset
 CONV_IDLE_S = float(os.environ.get("IGNIS_CONV_IDLE_S", "90"))
 TTS_TAIL_S = 0.4                 # let the room decay after Ignis speaks
 
+# Overheard media gate: game/video dialogue through room acoustics
+# transcribes with low confidence (2026-07-18 evening: -0.9..-4.5 vs
+# clean commands ≥ -0.6), and Whisper hallucination loops repeat one
+# phrase at HIGH confidence ("Rydia, Desktop" x40 scored -0.17) — so
+# both checks are needed. Media held a hot-mic conversation open for
+# 10+ minutes that evening and the clarifier invented task commands
+# (including a job dispatch) from the noise.
+NOISE_CONF = float(os.environ.get("IGNIS_NOISE_CONF", "-0.9"))
+NOISE_STREAK_MAX = int(os.environ.get("IGNIS_NOISE_STREAK", "3"))
+
 WAKE_RE = re.compile(r"^(?:hey |okay |ok |oi )?(ignis|ignes|ignus|ignace|egnis)\b[,.!?:]*\s*(.*)$", re.I)
 DISMISS_RE = re.compile(
     r"^(dismissed|that (is|'s|s) all|thank you,? that('s| is)? all|never ?mind|"
@@ -209,11 +219,21 @@ def _stt_request(path, source=""):
         s.close()
 
 
+def looks_like_noise(text, conf):
+    """True when a transcript reads as overheard media or a Whisper
+    hallucination rather than the user: extreme phrase repetition, or
+    STT confidence below NOISE_CONF."""
+    words = re.findall(r"[\w']+", text.lower())
+    if len(words) >= 10 and len(set(words)) / len(words) < 0.4:
+        return True
+    return conf is not None and conf <= NOISE_CONF
+
+
 def transcribe(samples, source=""):
-    """samples: int16 numpy array. Returns transcript text ('' on failure).
-    source tags the request in .voice/stt-history.jsonl (wake-scan vs
-    command) so the mishear mining can separate background media from
-    real commands."""
+    """samples: int16 numpy array. Returns (text, avg_logprob) —
+    ("" , None) on failure. source tags the request in
+    .voice/stt-history.jsonl (wake-scan vs command) so the mishear
+    mining can separate background media from real commands."""
     fd, path = tempfile.mkstemp(suffix=".wav", dir=ACK_DIR)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -231,7 +251,7 @@ def transcribe(samples, source=""):
                            capture_output=True, timeout=180)
             resp = _stt_request(path, source)
         if resp and resp.get("type") == "done":
-            return resp.get("text", "").strip()
+            return resp.get("text", "").strip(), resp.get("avg_logprob")
     except Exception as e:
         log("STT error: %s" % e)
     finally:
@@ -239,7 +259,7 @@ def transcribe(samples, source=""):
             os.unlink(path)
         except OSError:
             pass
-    return ""
+    return "", None
 
 
 # ------------------------------------------------------------------ capture
@@ -469,12 +489,17 @@ def main():
     while True:
         # ---- IDLE: watch for the wake word
         seg = lst.capture_segment(WAKE_SIL_MS, WAKE_MAX_S)
-        text = transcribe(seg, source="wake-scan")
+        text, conf = transcribe(seg, source="wake-scan")
         if not text:
             continue
         m = WAKE_RE.match(text.strip())
         if not m:
             log("heard (no wake): %s" % text[:80])
+            continue
+        # Hotword bias makes "Ignis" show up in media transcripts too —
+        # a noise-shaped wake segment is the TV, not the user.
+        if looks_like_noise(text.strip(), conf):
+            log("wake ignored as noise (conf %s): %s" % (conf, text[:80]))
             continue
         remainder = m.group(2).strip()
         log("WAKE: %s" % text)
@@ -492,8 +517,29 @@ def main():
 def _converse(lst, command):
         # Hot-mic: the conversation survives empty/garbled transcripts
         # (they used to END it — one STT hiccup kicked the user out) and
-        # only closes on "dismissed" or CONV_IDLE_S of true silence.
+        # only closes on "dismissed", CONV_IDLE_S of true silence, or a
+        # streak of noise-shaped segments (overheard media otherwise
+        # holds the mic open forever and feeds the clarifier garbage).
         acked = False
+        noise_streak = 0
+
+        def gate(text, conf, src):
+            """strip_wake + media filter. Returns the command ('' when
+            the segment was dropped), or None when a noise streak says
+            the room is media, not the user — close the conversation.
+            Empty transcripts don't count toward the streak (a real
+            user's STT hiccup must not end their conversation)."""
+            nonlocal noise_streak
+            cmd = strip_wake(text)
+            if cmd and looks_like_noise(cmd, conf):
+                noise_streak += 1
+                log("noise dropped %d/%d (conf %s, %s): %s"
+                    % (noise_streak, NOISE_STREAK_MAX, conf, src, cmd[:80]))
+                return None if noise_streak >= NOISE_STREAK_MAX else ""
+            if cmd:
+                noise_streak = 0
+            return cmd
+
         while True:
             if not command:
                 if not acked:
@@ -506,7 +552,11 @@ def _converse(lst, command):
                         % CONV_IDLE_S)
                     break
                 hush()
-                command = strip_wake(transcribe(seg, source="followup"))
+                text, conf = transcribe(seg, source="followup")
+                command = gate(text, conf, "followup")
+                if command is None:
+                    log("media chatter — closing conversation")
+                    break
                 continue
             acked = True
             if DISMISS_RE.match(command.strip()):
@@ -537,7 +587,11 @@ def _converse(lst, command):
                 log("conversation idle %.0fs — back to watch" % CONV_IDLE_S)
                 break
             hush()
-            command = strip_wake(transcribe(seg, source="converse"))
+            text, conf = transcribe(seg, source="converse")
+            command = gate(text, conf, "converse")
+            if command is None:
+                log("media chatter — closing conversation")
+                break
             # An empty transcript loops back to listening, not to watch.
 
 

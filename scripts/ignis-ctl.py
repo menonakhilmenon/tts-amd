@@ -629,6 +629,16 @@ def clarify(text, pending=None):
         'before the command can run. The user\'s own questions ("how many '
         'sessions are there", "what did task 2 say") are COMMANDS — repair '
         'them and output them under "command", never "question".\n'
+        'NOISE: the microphone sometimes picks up a TV, game, or video '
+        'instead of the user. If the text reads as overheard media rather '
+        'than something addressed to a task controller — story dialogue, '
+        'narration, song lyrics, one phrase repeated over and over, or '
+        'incoherent rambling with no plausible command in it — output '
+        '{"noise": true} and NOTHING else. Do NOT map such text onto tasks '
+        'or codenames from the context, do NOT relay it to a task, and do '
+        'not ask a clarifying question about it. A short garbled fragment '
+        'that could plausibly be the user mid-command gets a "question"; a '
+        'paragraph of dialogue that was never addressed to you is noise.\n'
         'NEVER invent specifics the user did not say — file names, feature '
         'names, contents. If the words naming WHAT to build, write, or edit '
         'are garbled and the context does not recover them, you MUST ask. '
@@ -662,7 +672,8 @@ def clarify(text, pending=None):
     parts.append('Voice text: "%s"' % text)
     schema = {"type": "object",
               "properties": {"command": {"type": "string"},
-                             "question": {"type": "string"}}}
+                             "question": {"type": "string"},
+                             "noise": {"type": "boolean"}}}
     raw = None
     try:
         raw = llm_smart("\n\n".join(parts[:-1]), parts[-1], schema=schema,
@@ -678,6 +689,8 @@ def clarify(text, pending=None):
             log("clarify failed open: %s" % e2)
     if raw:
         parsed = extract_json(raw)
+        if parsed and parsed.get("noise"):
+            return {"noise": True}
         if parsed and parsed.get("question"):
             return {"question": str(parsed["question"])[:300]}
         if parsed and parsed.get("command"):
@@ -1390,6 +1403,21 @@ def do_chat(intent, original, already_said=None):
 
 def handle(text, do_speak=True):
     spoken_input = text
+    # Deterministic media/hallucination gate, BEFORE any LLM sees the
+    # text. Whisper hallucination loops repeat one phrase at high
+    # confidence, so they sail past the confident clarify-skip and land
+    # in route/chat ("Rydia, Desktop" x40 did exactly that, 2026-07-18);
+    # low-confidence media garbage otherwise reaches the clarifier,
+    # which maps it onto tasks from context. handsfree has the same
+    # check — this one also covers hotkey/CLI entry points.
+    words = re.findall(r"[\w']+", text.lower())
+    if len(words) >= 10 and len(set(words)) / len(words) < 0.4:
+        log("noise gate: hallucination-shaped, discarded %r" % text[:80])
+        return ""
+    conf0 = stt_confidence(text)
+    if conf0 is not None and conf0 <= -0.9 and not FAST_PATH.match(text.strip()):
+        log("noise gate: stt conf %.2f, discarded %r" % (conf0, text[:80]))
+        return ""
     # Barge-in: if the user starts talking while this command is still being
     # processed, its spoken output is stale — mute it (text still logged).
     epoch0 = speak_epoch()
@@ -1470,6 +1498,14 @@ def handle(text, do_speak=True):
             except OSError:
                 pass
         res = clarify(text, pending=pending)
+        if res.get("noise"):
+            # Overheard media, not the user. Silence is the only right
+            # reply — answering the TV is how a five-minute phantom
+            # conversation happened on 2026-07-18. Not appended to
+            # working memory either: junk context breeds junk repairs.
+            log("clarify: noise discarded %r" % text[:80])
+            hush()
+            return ""
         if "question" in res:
             save_clarify_pending(
                 text if not pending else "%s (answer: %s)" % (pending["original"], text),
