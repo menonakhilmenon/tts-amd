@@ -415,6 +415,13 @@ class SnacDaemon:
                     continue
                 except OSError:
                     break
+                # A dead client must never wedge the single-threaded
+                # accept loop: tonight (2026-07-18) a killed speak left
+                # the daemon blocked in a socket send for 3.5h, backlog
+                # full, every TTS request queueing forever. Any send or
+                # recv stalled >60s raises timeout (an OSError, already
+                # handled in _handle_client) and drops the connection.
+                conn.settimeout(60.0)
                 self._handle_client(conn)
         except Exception as e:
             if self.running:
