@@ -1250,13 +1250,6 @@ def do_status():
                    "only what CHANGED since that report; if nothing "
                    "meaningful changed, say so in ONE short sentence.\n"
                    % (mins, "s" if mins != 1 else "", prev["text"]))
-    prompt += ("Facts:\n" + "\n".join(facts)
-               + "\nThe facts above are the COMPLETE state. If there is "
-               "only one fact, report only that. NEVER add tasks, task "
-               "numbers, or system observations that are not in the facts. "
-               "Do not number, label, or itemize — prose only, and the "
-               "only task numbers allowed are ones appearing verbatim in "
-               "the facts.")
     # Accuracy matters most here: the local 3B invents task numbers, and
     # the smart model once padded a single vague fact out to three
     # invented tasks. So: NOT streamed (a spoken sentence can't be
@@ -1266,6 +1259,20 @@ def do_status():
     allowed_digits = set(re.findall(r"\d+", "\n".join(facts)))
     if prev:
         allowed_digits |= set(re.findall(r"\d+", prev["text"]))
+    prompt += ("Facts:\n" + "\n".join(facts)
+               + "\nThe facts above are the COMPLETE state. If there is "
+               "only one fact, report only that. NEVER add tasks, task "
+               "numbers, or system observations that are not in the facts. "
+               "Do not number, label, or itemize — prose only, and the "
+               "only task numbers allowed are ones appearing verbatim in "
+               "the facts.")
+    if not allowed_digits:
+        # The reliable failure shape: session-only facts (no digits
+        # anywhere) still get itemized as "Task 1... Task 2..." and the
+        # digit guard then rejects. Say it outright.
+        prompt += (" These facts contain NO numbers at all — your report "
+                   "must not contain a single numeral; describe sessions "
+                   "by their project name only.")
 
     def digits_ok(t):
         return set(re.findall(r"\d+", t)) <= allowed_digits
