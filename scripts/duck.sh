@@ -61,6 +61,21 @@ do_restore() {
     echo 0 > "$COUNT"
 }
 
+do_reset() {
+    # Beyond restoring known state: heal ducks that stream-restore
+    # PERSISTED from a killed ducker (the state file dies with the
+    # process, but pactl volumes are remembered per app forever —
+    # 2026-07-18: Discord voice and a game were found stuck at 30%
+    # long after any duck). Any stream at exactly DUCK_PCT did not
+    # choose that volume; deliberate user levels survive untouched.
+    do_restore
+    while read -r id app pct; do
+        [ "$pct" = "$DUCK_PCT" ] \
+            && pactl set-sink-input-volume "$id" "100%" 2>/dev/null
+    done < <(list_streams)
+    true
+}
+
 do_off() {
     local n
     n="$(cat "$COUNT" 2>/dev/null || echo 0)"
@@ -76,7 +91,7 @@ do_off() {
     case "${1:-}" in
         on)  do_on ;;
         off) do_off ;;
-        reset) do_restore ;;
+        reset) do_reset ;;
         *) echo "Usage: duck.sh on|off|reset" >&2; exit 1 ;;
     esac
 ) 9>"$LOCK"

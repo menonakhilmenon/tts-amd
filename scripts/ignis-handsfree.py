@@ -115,9 +115,18 @@ def setup_aec():
         out = subprocess.run(["pactl", "list", "sources", "short"],
                              capture_output=True, text=True, timeout=10).stdout
         if AEC_SOURCE not in out:
+            # extended_filter + delay_agnostic: the reply plays through a
+            # TV whose DSP adds 100-300ms — with default webrtc args the
+            # canceller misses that delay and Ignis's own delayed voice
+            # leaks back as "user speech", hushing him mid-sentence
+            # (observed 2026-07-18). Gain controls off: they fight the
+            # fixed-gain mic and pump the residual.
             subprocess.run(
                 ["pactl", "load-module", "module-echo-cancel",
-                 "aec_method=webrtc source_name=%s sink_name=%s" % (AEC_SOURCE, AEC_SINK)],
+                 "aec_method=webrtc source_name=%s sink_name=%s "
+                 'aec_args="analog_gain_control=0 digital_gain_control=0 '
+                 'extended_filter=1 delay_agnostic=1"'
+                 % (AEC_SOURCE, AEC_SINK)],
                 capture_output=True, timeout=10)
             out = subprocess.run(["pactl", "list", "sources", "short"],
                                  capture_output=True, text=True, timeout=10).stdout
@@ -431,6 +440,14 @@ def duck(state):
 
 def main():
     os.makedirs(ACK_DIR, exist_ok=True)
+    # Heal leaked ducks from a previous life: pactl stream volumes are
+    # PERSISTED per app by stream-restore, so a speech process killed
+    # mid-duck leaves Discord/games/paplay stuck at 30% until something
+    # resets them (2026-07-18: Discord voice, AoE2 and paplay itself
+    # were all found remembered quiet — "Ignis is silent everywhere"
+    # was a 23% paplay restore entry, not a routing problem).
+    subprocess.run(["bash", os.path.join(REPO, "scripts", "duck.sh"),
+                    "reset"], capture_output=True, timeout=10)
     setup_aec()
     lst = Listener()
     lst.mic.start()
