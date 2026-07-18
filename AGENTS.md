@@ -339,6 +339,16 @@ Infrastructure:
   log is append-only, and NOTHING should open files on this disk with
   O_TRUNC from concurrent processes. The dead inode is left in place —
   do not touch `orpheus/.stt-daemon.log`.
+  **Round 2 (2026-07-18)**: the rule covers LOCK FILES too — every
+  `exec 8>lock` / `) 9>lock` is an O_TRUNC on every invocation, and
+  locks exist because invocations are concurrent. A transcribe retry
+  loop racing on `.voice/stt-spawn.lock` froze five daemons at
+  `wchan=do_truncate` until reboot. All lock opens are now append-mode
+  (`8>>`/`9>>` — flock semantics identical; commit cc29152), and
+  shared JSON files are written tmp + `os.replace`, never `open("w")`.
+  Diagnosis signature: daemons piling up + `/proc/<pid>/wchan` =
+  `do_truncate`; stop the spawner first, never test-truncate a
+  candidate file (it wedges your shell too).
 - **PipeWire quirk**: capture streams only deliver frames with an explicit
   *numeric* node-id target (`listen` resolves it via wpctl); default-target
   and by-name capture silently record nothing. Sink monitors additionally
