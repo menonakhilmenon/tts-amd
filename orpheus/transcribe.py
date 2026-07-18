@@ -283,10 +283,16 @@ class SttDaemon:
         if not text or conf is None:
             return
         try:
+            # tmp+replace, never open("w"): concurrent O_TRUNC on this
+            # ntfs3 disk wedges the inode in unkillable D-state (struck
+            # twice, 2026-07-17 and -18 — the second time five racing
+            # daemons all truncating shared files froze the STT stack).
             path = os.path.join(REPO_ROOT, ".voice", "stt-last.json")
-            with open(path, "w") as f:
+            tmp = "%s.%d.tmp" % (path, os.getpid())
+            with open(tmp, "x") as f:
                 json.dump({"text": text, "avg_logprob": round(conf, 3),
                            "ts": time.time()}, f)
+            os.replace(tmp, path)
         except OSError:
             pass
 

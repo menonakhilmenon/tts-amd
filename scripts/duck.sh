@@ -94,4 +94,4 @@ do_off() {
         reset) do_reset ;;
         *) echo "Usage: duck.sh on|off|reset" >&2; exit 1 ;;
     esac
-) 9>"$LOCK"
+) 9>>"$LOCK"

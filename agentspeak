@@ -76,7 +76,7 @@ speak_locked() {
     "${REPO_DIR}/_speak_raw" "$1" >> "${VOICE_DIR}/speak-debug.log" 2>&1 9>&-
     echo "[$(date '+%F %T')] _speak_raw rc=$? for: ${1:0:60}" >> "${VOICE_DIR}/speak-debug.log"
     bash "${REPO_DIR}/scripts/duck.sh" off 2>/dev/null || true
-} 9>"${LOCK}"
+} 9>>"${LOCK}"
 
 if [ "$RAW" -eq 1 ]; then
     printf '[%s] (%s, raw) %s\n' "$(date '+%F %T')" "$SOURCE" "$INPUT" >> "${VOICE_DIR}/agentspeak.log"

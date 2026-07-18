@@ -29,7 +29,7 @@ ensure_daemon() {
     check_daemon && return 0
     # Only one caller may spawn — concurrent transcribes used to stack
     # daemons that unlinked each other's sockets (thundering herd).
-    exec 8>"$SPAWN_LOCK"
+    exec 8>>"$SPAWN_LOCK"
     if flock -n 8; then
         check_daemon || {
             echo "Starting STT daemon (model: ${STT_MODEL})..." >&2

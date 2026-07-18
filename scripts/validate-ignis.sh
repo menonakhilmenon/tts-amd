@@ -239,7 +239,7 @@ else bad "murmur" "fired='$OUT' silent='$OUT2'"; fi
 say "Barge-in (queued speech discards after hush)"
 DEBUG="${REPO_DIR}/.voice/speak-debug.log"
 LOCKF="${REPO_DIR}/.voice/speak.lock"
-( flock 9; sleep 3 ) 9>"$LOCKF" &
+( flock 9; sleep 3 ) 9>>"$LOCKF" &
 HOLDER=$!
 sleep 0.3
 "${REPO_DIR}/agentspeak" --force --raw --source validation -- "barge test utterance" >/dev/null 2>&1 &
