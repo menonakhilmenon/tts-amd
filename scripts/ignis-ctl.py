@@ -633,7 +633,9 @@ def clarify(text, pending=None):
         'instead of the user. If the text reads as overheard media rather '
         'than something addressed to a task controller — story dialogue, '
         'narration, song lyrics, one phrase repeated over and over, or '
-        'incoherent rambling with no plausible command in it — output '
+        'incoherent rambling with no plausible command in it, or a bare '
+        'comma-separated list of tool/product names with no verb (the '
+        "speech recognizer hallucinating its own vocabulary) — output "
         '{"noise": true} and NOTHING else. Do NOT map such text onto tasks '
         'or codenames from the context, do NOT relay it to a task, and do '
         'not ask a clarifying question about it. A short garbled fragment '
@@ -1413,6 +1415,16 @@ def handle(text, do_speak=True):
     words = re.findall(r"[\w']+", text.lower())
     if len(words) >= 10 and len(set(words)) / len(words) < 0.4:
         log("noise gate: hallucination-shaped, discarded %r" % text[:80])
+        return ""
+    # Hotword salad: whisper regurgitating its bias vocabulary as a
+    # comma-list ("amd, Orpheus, Whisper, ollama, ..." reached chat via
+    # a clarifier "repair" 2026-07-18 21:17). All-unique + high-conf,
+    # so the two checks around it miss it; no human utterance is 5+
+    # comma fields of (nearly all) single words.
+    fields = [f for f in (p.strip() for p in text.split(",")) if f]
+    if len(fields) >= 5 and \
+            sum(1 for f in fields if len(f.split()) == 1) >= 0.8 * len(fields):
+        log("noise gate: hotword-salad, discarded %r" % text[:80])
         return ""
     conf0 = stt_confidence(text)
     if conf0 is not None and conf0 <= -0.9 and not FAST_PATH.match(text.strip()):

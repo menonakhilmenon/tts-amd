@@ -221,11 +221,22 @@ def _stt_request(path, source=""):
 
 def looks_like_noise(text, conf):
     """True when a transcript reads as overheard media or a Whisper
-    hallucination rather than the user: extreme phrase repetition, or
-    STT confidence below NOISE_CONF."""
+    hallucination rather than the user: extreme phrase repetition, a
+    comma-list of the STT's own bias vocabulary, or STT confidence
+    below NOISE_CONF."""
     words = re.findall(r"[\w']+", text.lower())
     if len(words) >= 10 and len(set(words)) / len(words) < 0.4:
         return True
+    # Hotword salad: whisper regurgitates its bias vocabulary verbatim
+    # ("Ignis, amd, Orpheus, Whisper, ollama, ..." woke him 2026-07-18
+    # 21:17). All-unique words at high confidence defeat both checks
+    # above — but no human utterance is 5+ comma-separated fields that
+    # are nearly all single words.
+    fields = [f for f in (p.strip() for p in text.split(",")) if f]
+    if len(fields) >= 5:
+        single = sum(1 for f in fields if len(f.split()) == 1)
+        if single >= 0.8 * len(fields):
+            return True
     return conf is not None and conf <= NOISE_CONF
 
 

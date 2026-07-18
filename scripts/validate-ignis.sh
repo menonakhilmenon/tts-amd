@@ -142,6 +142,49 @@ if jq -e '.question' <<<"$R" >/dev/null 2>&1; then
     ok "clarify-asks"
 else bad "clarify-asks" "$R"; fi
 
+say "Media-noise gates (2026-07-18 phantom-conversation regression)"
+# Whisper hallucination loop: one phrase repeated at HIGH confidence used to
+# sail past clarify into route/chat. The deterministic gate in handle() must
+# discard it with no output at all.
+OUT="$(python3 "$CTL" handle "it's on you, it's on you, it's on you, it's on you, it's on you" 2>/dev/null)"
+if [ -z "$OUT" ]; then ok "noise-gate-loop"; else bad "noise-gate-loop" "$OUT"; fi
+
+# Hotword salad: whisper hallucinating its bias vocabulary as a comma-list
+# (verbatim from 21:17 2026-07-18 — it woke him and reached chat).
+OUT="$(python3 "$CTL" handle "amd, Orpheus, Whisper, ollama, GLM, Qwen, voicemode, distrobox," 2>/dev/null)"
+if [ -z "$OUT" ]; then ok "noise-gate-salad"; else bad "noise-gate-salad" "$OUT"; fi
+
+# handsfree looks_like_noise(): repetition and low STT confidence are noise;
+# a normal command at normal confidence is not. Same venv the service uses
+# (host python3 lacks numpy).
+R="$("${REPO_DIR}/MioTTS-Inference/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location(
+    "hf", sys.argv[1] + "/scripts/ignis-handsfree.py")
+hf = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hf)
+assert hf.looks_like_noise("please say hi to me no please say hi to me please say hi to me", -0.2)
+assert hf.looks_like_noise("what is the weather like today", -1.5)
+assert hf.looks_like_noise("Ignis, amd, Orpheus, Whisper, ollama, GLM, Qwen, voicemode, distrobox,", -0.2)
+assert not hf.looks_like_noise("stop task three and give me a status report", -0.3)
+assert not hf.looks_like_noise("stop tasks one, two, three", -0.3)
+assert not hf.looks_like_noise("hello", None)
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "noise-heuristic"; else bad "noise-heuristic" "$R"; fi
+
+# Clarifier escape hatch: overheard media dialogue (verbatim from the real
+# incident) must come back {"noise": true}, never a command or question.
+# LLM call — allow one retry for nondeterminism.
+NOISY="Can you believe that? So many people have been on their own because of this, it's understood. So you can see the source of these, from the inner soul, the belief."
+R="$(python3 "$CTL" clarify "$NOISY" 2>/dev/null)"
+jq -e '.noise' <<<"$R" >/dev/null 2>&1 \
+    || R="$(python3 "$CTL" clarify "$NOISY" 2>/dev/null)"
+if jq -e '.noise' <<<"$R" >/dev/null 2>&1; then
+    ok "clarify-noise"
+else bad "clarify-noise" "$R"; fi
+
 say "Memory system (working / long-term / archival)"
 MEMPY="${REPO_DIR}/scripts/ignis_memory.py"
 MEM_DIR="${IGNIS_AGENTS_DIR}/memory"
