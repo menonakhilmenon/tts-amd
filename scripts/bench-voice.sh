@@ -16,6 +16,12 @@ mkdir -p "$SANDBOX"/{jobs,registry,memory,inbox}
 export IGNIS_AGENTS_DIR="$SANDBOX" IGNIS_NO_SPEAK=1
 trap 'rm -rf "$SANDBOX"' EXIT
 
+# Every run also lands in the history log (append-only — ntfs3) so
+# latency regressions are diagnosable across days, not just runs.
+# tee -p: a consumer that exits early (| head) must kill neither tee
+# nor, via SIGPIPE, the bench itself — the file still gets a full run.
+exec > >(tee -ap "${RUNTIME_DIR}/.voice/bench-history.log")
+
 t() {  # t <label> <cmd...> — run silently, print seconds
     local label="$1"; shift
     local t0 t1
