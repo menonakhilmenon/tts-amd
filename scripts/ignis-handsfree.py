@@ -232,8 +232,11 @@ def looks_like_noise(text, conf):
     # 21:17). All-unique words at high confidence defeat both checks
     # above — but no human utterance is 5+ comma-separated fields that
     # are nearly all single words.
+    # 4 fields requires all-single ("Ignis, Rydia, Lulu, Desktop" kept
+    # recurring at conf just past the -0.9 line; its family once scored
+    # -0.17, which would slip every other check).
     fields = [f for f in (p.strip() for p in text.split(",")) if f]
-    if len(fields) >= 5:
+    if len(fields) >= 4:
         single = sum(1 for f in fields if len(f.split()) == 1)
         if single >= 0.8 * len(fields):
             return True

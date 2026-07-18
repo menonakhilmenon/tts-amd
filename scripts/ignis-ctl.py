@@ -1422,7 +1422,7 @@ def handle(text, do_speak=True):
     # so the two checks around it miss it; no human utterance is 5+
     # comma fields of (nearly all) single words.
     fields = [f for f in (p.strip() for p in text.split(",")) if f]
-    if len(fields) >= 5 and \
+    if len(fields) >= 4 and \
             sum(1 for f in fields if len(f.split()) == 1) >= 0.8 * len(fields):
         log("noise gate: hotword-salad, discarded %r" % text[:80])
         return ""
