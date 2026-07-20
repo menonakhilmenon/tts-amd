@@ -68,6 +68,22 @@ def english_words():
         return set()
 
 
+def looks_like_noise(text, conf):
+    """Stdlib copy of the media-noise heuristic in ignis-handsfree.py /
+    ignis-ctl.py (this tool must run on host python3, which can't import
+    the handsfree module — it needs numpy). Keep the three checks in
+    sync: phrase repetition, hotword salad, confidence floor."""
+    words = re.findall(r"[\w']+", text.lower())
+    if len(words) >= 10 and len(set(words)) / len(words) < 0.4:
+        return True
+    fields = [f for f in (p.strip() for p in text.split(",")) if f]
+    if len(fields) >= 4:
+        single = sum(1 for f in fields if len(f.split()) == 1)
+        if single >= 0.8 * len(fields):
+            return True
+    return conf is not None and conf <= -0.9
+
+
 def edit_distance(a, b, cap=3):
     if abs(len(a) - len(b)) >= cap:
         return cap
@@ -110,9 +126,20 @@ def main():
         sys.exit("no history rows in the last %d days (%s)"
                  % (days, HISTORY))
 
+    # Empty source = the daemon's own test/eval replays (validate suite,
+    # stt-eval) — the same synthetic clip repeated dozens of times poisons
+    # frequency counts ("justing" hit #1 with 38 copies, 2026-07-20).
+    test_rows = [r for r in rows if r.get("source", "") == ""]
     cmd_rows = [r for r in rows if r.get("source") in
-                ("followup", "converse", "command", "")]
+                ("followup", "converse", "command")]
     wake_rows = [r for r in rows if r.get("source") == "wake-scan"]
+    # History logs BEFORE the noise gates drop a segment, so media-heavy
+    # days flood the command path with overheard dialogue (735 converse
+    # rows on 2026-07-20, nearly all TV — top "candidate hotword" was a
+    # media codename with 199 uses). Mine only what the gates would keep.
+    noisy = [r for r in cmd_rows
+             if looks_like_noise(r.get("text", ""), r.get("avg_logprob"))]
+    cmd_rows = [r for r in cmd_rows if r not in noisy]
 
     # Suspected mishears + candidate hotwords, command path only.
     lexicon = english_words()
@@ -142,6 +169,8 @@ def main():
         "total": len(rows),
         "wake_scan": len(wake_rows),
         "command_path": len(cmd_rows),
+        "command_noise_dropped": len(noisy),
+        "test_replays": len(test_rows),
         "suspected_mishears": [
             {"heard": h, "intended": i, "count": c}
             for (h, i), c in mishears.most_common(20)],
@@ -156,9 +185,11 @@ def main():
         print(json.dumps(report, indent=2))
         return
 
-    print("stt-mine: %d transcriptions in %dd (%d wake-scan, %d command-path)"
+    print("stt-mine: %d transcriptions in %dd (%d wake-scan, %d command-path;"
+          " excluded %d media-noise + %d test replays)"
           % (report["total"], days, report["wake_scan"],
-             report["command_path"]))
+             report["command_path"], report["command_noise_dropped"],
+             report["test_replays"]))
     if report["suspected_mishears"]:
         print("\nSuspected mishears (heard -> intended, count):")
         for m in report["suspected_mishears"]:
