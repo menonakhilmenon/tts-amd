@@ -39,6 +39,7 @@ Env overrides (mainly for the sandboxed validation):
   IGNIS_AEC          0 = do not load/use echo cancellation
 """
 
+import collections
 import json
 import os
 import re
@@ -93,6 +94,20 @@ TTS_TAIL_S = 0.4                 # let the room decay after Ignis speaks
 # (including a job dispatch) from the noise.
 NOISE_CONF = float(os.environ.get("IGNIS_NOISE_CONF", "-0.9"))
 NOISE_STREAK_MAX = int(os.environ.get("IGNIS_NOISE_STREAK", "3"))
+
+# Coherent media lines occasionally clear every noise gate (2026-07-20:
+# "Ignis, that's a good one." conf -0.791 ran as a command). They all sat
+# between NOISE_CONF and clean-speech territory, and only while the room
+# was full of media chatter — so when recent segments say media is
+# playing, a wake in that gray band is demoted to a bare "Sir?" confirm:
+# the user just repeats the command; the TV's follow-ups hit the noise
+# streak and the window closes silently. Media is detected from the
+# transcript stream itself (>= MEDIA_CHATTER_MIN non-wake speech events
+# in the last MEDIA_WINDOW_S), because the TV plays acoustically from
+# its own device — PipeWire sees nothing.
+MEDIA_WAKE_CONF = float(os.environ.get("IGNIS_MEDIA_WAKE_CONF", "-0.6"))
+MEDIA_WINDOW_S = float(os.environ.get("IGNIS_MEDIA_WINDOW", "120"))
+MEDIA_CHATTER_MIN = int(os.environ.get("IGNIS_MEDIA_CHATTER_MIN", "3"))
 
 WAKE_RE = re.compile(r"^(?:hey |okay |ok |oi )?(ignis|ignes|ignus|ignace|egnis)\b[,.!?:]*\s*(.*)$", re.I)
 DISMISS_RE = re.compile(
@@ -241,6 +256,33 @@ def looks_like_noise(text, conf):
         if single >= 0.8 * len(fields):
             return True
     return conf is not None and conf <= NOISE_CONF
+
+
+# Timestamps of recent non-wake speech events (media chatter). Only the
+# idle wake-scan loop appends; a quiet room stays empty for hours.
+_chatter = collections.deque(maxlen=64)
+
+
+def note_chatter(ts=None):
+    _chatter.append(time.time() if ts is None else ts)
+
+
+def room_has_media(now=None):
+    now = time.time() if now is None else now
+    return sum(1 for t in _chatter
+               if now - t < MEDIA_WINDOW_S) >= MEDIA_CHATTER_MIN
+
+
+def wake_demote(command, conf, media):
+    """True when a wake+command should drop its command and become a
+    bare "Sir?" confirm: media is audible and STT confidence sits in
+    the gray band below MEDIA_WAKE_CONF (clean quiet-room commands
+    score above it; the 2026-07-20 media leaks scored -0.74..-0.86).
+    Bare wakes already take the confirm path, and without media the
+    band stays runnable — loud media drags the user's own commands
+    down toward NOISE_CONF."""
+    return bool(command) and media and conf is not None \
+        and conf < MEDIA_WAKE_CONF
 
 
 def transcribe(samples, source=""):
@@ -509,18 +551,24 @@ def main():
         m = WAKE_RE.match(text.strip())
         if not m:
             log("heard (no wake): %s" % text[:80])
+            note_chatter()
             continue
         # Hotword bias makes "Ignis" show up in media transcripts too —
         # a noise-shaped wake segment is the TV, not the user.
         if looks_like_noise(text.strip(), conf):
             log("wake ignored as noise (conf %s): %s" % (conf, text[:80]))
+            note_chatter()
             continue
         remainder = m.group(2).strip()
-        log("WAKE: %s" % text)
+        command = remainder if len(remainder.split()) >= 2 else ""
+        if wake_demote(command, conf, room_has_media()):
+            log("wake demoted to confirm (conf %s, media suspected): %s"
+                % (conf, remainder[:80]))
+            command = ""
+        log("WAKE (conf %s): %s" % (conf, text))
         hush()
 
         # ---- CONVERSE: command loop with follow-up windows
-        command = remainder if len(remainder.split()) >= 2 else ""
         duck("on")
         try:
             _converse(lst, command)

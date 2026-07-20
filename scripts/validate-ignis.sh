@@ -175,6 +175,35 @@ PYEOF
 )"
 if [ "$R" = "ok" ]; then ok "noise-heuristic"; else bad "noise-heuristic" "$R"; fi
 
+# Gray-band wake demotion (2026-07-20): coherent media lines that clear every
+# noise gate ("Ignis, that's a good one." conf -0.791) must fall back to a
+# bare "Sir?" confirm while media chatter is audible — and ONLY then.
+R="$("${REPO_DIR}/MioTTS-Inference/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location(
+    "hf", sys.argv[1] + "/scripts/ignis-handsfree.py")
+hf = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hf)
+# The three live leaks (2026-07-20 20:47-21:39) all demote under media:
+assert hf.wake_demote("we keepin' out Nile, baby", -0.864, True)
+assert hf.wake_demote("that's a good one.", -0.791, True)
+# Same words in a quiet room still run (no media, no demotion):
+assert not hf.wake_demote("that's a good one.", -0.791, False)
+# Clear speech runs even during media:
+assert not hf.wake_demote("status report", -0.35, True)
+# Bare wake / missing conf never demote (ack path handles them):
+assert not hf.wake_demote("", -0.74, True)
+assert not hf.wake_demote("status report", None, True)
+# room_has_media: 3 chatter events inside the window trip it, stale don't:
+for t in (1000.0, 1010.0, 1020.0):
+    hf.note_chatter(t)
+assert hf.room_has_media(1030.0)
+assert not hf.room_has_media(1030.0 + hf.MEDIA_WINDOW_S + 1)
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "media-demote"; else bad "media-demote" "$R"; fi
+
 # Clarifier escape hatch: overheard media dialogue (verbatim from the real
 # incident) must come back {"noise": true}, never a command or question.
 # LLM call — allow one retry for nondeterminism.
