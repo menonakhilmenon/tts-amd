@@ -18,6 +18,7 @@ daemon restart. Callers may append their own via {"hotwords": "a, b"}.
 """
 
 import argparse
+import glob
 import json
 import os
 import signal
@@ -148,6 +149,7 @@ class SttDaemon:
         self._claim_socket()
         os.chmod(self.socket_path, 0o777)
         self._rotate_history()
+        self._sweep_last_tmps()
         # Listen right away: pings during the load connect but get no
         # reply (False), so the wrapper keeps waiting instead of spawning.
         self.server_sock.listen(4)
@@ -289,12 +291,39 @@ class SttDaemon:
             # daemons all truncating shared files froze the STT stack).
             path = os.path.join(REPO_ROOT, ".voice", "stt-last.json")
             tmp = "%s.%d.tmp" % (path, os.getpid())
-            with open(tmp, "x") as f:
-                json.dump({"text": text, "avg_logprob": round(conf, 3),
-                           "ts": time.time()}, f)
-            os.replace(tmp, path)
+            try:
+                with open(tmp, "x") as f:
+                    json.dump({"text": text, "avg_logprob": round(conf, 3),
+                               "ts": time.time()}, f)
+                os.replace(tmp, path)
+            except OSError:
+                # One transient os.replace failure used to strand the tmp,
+                # and every later open("x") then hit FileExistsError — the
+                # daemon silently stopped updating stt-last.json for the
+                # rest of its life (struck 2026-07-20, orphans from three
+                # separate days on disk; ignis-ctl gated on stale conf).
+                # Unlink so the next transcription starts clean.
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
         except OSError:
             pass
+
+    @staticmethod
+    def _sweep_last_tmps():
+        """Once per daemon start (behind the spawn flock, so no live
+        writer exists): clear stt-last.json.*.tmp orphans left by dead
+        daemons or failed replaces — their pid may be reused, and a
+        colliding orphan blocks that pid's writes forever. Age-gated
+        as a belt-and-braces against an unexpected concurrent writer."""
+        pat = os.path.join(REPO_ROOT, ".voice", "stt-last.json.*.tmp")
+        for p in glob.glob(pat):
+            try:
+                if time.time() - os.path.getmtime(p) > 60:
+                    os.unlink(p)
+            except OSError:
+                pass
 
     HISTORY = os.path.join(REPO_ROOT, ".voice", "stt-history.jsonl")
 
