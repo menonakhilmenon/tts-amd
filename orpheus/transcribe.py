@@ -18,7 +18,6 @@ daemon restart. Callers may append their own via {"hotwords": "a, b"}.
 """
 
 import argparse
-import glob
 import json
 import os
 import signal
@@ -149,7 +148,7 @@ class SttDaemon:
         self._claim_socket()
         os.chmod(self.socket_path, 0o777)
         self._rotate_history()
-        self._sweep_last_tmps()
+        self._probe_voice_writable()
         # Listen right away: pings during the load connect but get no
         # reply (False), so the wrapper keeps waiting instead of spawning.
         self.server_sock.listen(4)
@@ -278,11 +277,46 @@ class SttDaemon:
         except Exception as e:
             sock_send_json(conn, {"type": "error", "msg": str(e)})
 
-    @staticmethod
-    def _save_last(text, conf):
+    # Set by _probe_voice_writable(); stays False when .voice can't take
+    # new dentries, and _save_last then no-ops for the daemon's lifetime.
+    VOICE_WRITABLE = False
+
+    @classmethod
+    def _probe_voice_writable(cls):
+        """2026-07-20: concurrent unlink/glob in .voice from two racing
+        daemon starts wedged the DIRECTORY itself in ntfs3 D-state —
+        after that, ANY file create in .voice hangs unkillably. A hung
+        _save_last would take the whole serve loop with it, so probe
+        once from a throwaway thread: if the create doesn't finish in
+        5s, sacrifice the thread (it's already unkillable) and serve
+        without stt-last updates. Heals itself on the post-reboot start.
+        Do NOT add glob/unlink sweeps of .voice here — that's what
+        caused the wedge."""
+        import threading
+
+        def probe():
+            p = os.path.join(REPO_ROOT, ".voice",
+                             ".probe.%d.tmp" % os.getpid())
+            try:
+                with open(p, "x"):
+                    pass
+                os.unlink(p)
+                cls.VOICE_WRITABLE = True
+            except OSError:
+                pass
+
+        t = threading.Thread(target=probe, daemon=True)
+        t.start()
+        t.join(5)
+        if not cls.VOICE_WRITABLE:
+            print(".voice not writable (ntfs3 wedge?) — "
+                  "stt-last.json updates disabled", file=sys.stderr)
+
+    @classmethod
+    def _save_last(cls, text, conf):
         """Side-channel for callers that only see the transcript text
         (listen -> ignis --handle passes a bare string)."""
-        if not text or conf is None:
+        if not text or conf is None or not cls.VOICE_WRITABLE:
             return
         try:
             # tmp+replace, never open("w"): concurrent O_TRUNC on this
@@ -309,21 +343,6 @@ class SttDaemon:
                     pass
         except OSError:
             pass
-
-    @staticmethod
-    def _sweep_last_tmps():
-        """Once per daemon start (behind the spawn flock, so no live
-        writer exists): clear stt-last.json.*.tmp orphans left by dead
-        daemons or failed replaces — their pid may be reused, and a
-        colliding orphan blocks that pid's writes forever. Age-gated
-        as a belt-and-braces against an unexpected concurrent writer."""
-        pat = os.path.join(REPO_ROOT, ".voice", "stt-last.json.*.tmp")
-        for p in glob.glob(pat):
-            try:
-                if time.time() - os.path.getmtime(p) > 60:
-                    os.unlink(p)
-            except OSError:
-                pass
 
     HISTORY = os.path.join(REPO_ROOT, ".voice", "stt-history.jsonl")
 

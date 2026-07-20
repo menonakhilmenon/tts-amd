@@ -498,9 +498,14 @@ def strip_wake(text):
     return text.strip()
 
 
-def handle_command(text):
-    """Route one command through ignis-ctl (it speaks the reply itself)."""
+def handle_command(text, conf=None):
+    """Route one command through ignis-ctl (it speaks the reply itself).
+    conf rides along in the env so ctl's gates see this utterance's
+    actual confidence even when stt-last.json is stale or disabled
+    (the 2026-07-20 ntfs3 wedge froze it mid-evening)."""
     env = os.environ.copy()
+    if conf is not None:
+        env["IGNIS_STT_CONF"] = "%.3f" % conf
     log("command: %s" % text)
     try:
         subprocess.run(
@@ -571,12 +576,12 @@ def main():
         # ---- CONVERSE: command loop with follow-up windows
         duck("on")
         try:
-            _converse(lst, command)
+            _converse(lst, command, conf)
         finally:
             duck("off")
 
 
-def _converse(lst, command):
+def _converse(lst, command, conf=None):
         # Hot-mic: the conversation survives empty/garbled transcripts
         # (they used to END it — one STT hiccup kicked the user out) and
         # only closes on "dismissed", CONV_IDLE_S of true silence, or a
@@ -632,14 +637,14 @@ def _converse(lst, command):
                 # reply still had queued discards itself via the
                 # speak-epoch bump.
                 th = threading.Thread(target=handle_command,
-                                      args=(command,), daemon=True)
+                                      args=(command, conf), daemon=True)
                 th.start()
                 command = ""
                 seg = lst.capture_segment(CMD_SIL_MS, CMD_MAX_S,
                                           armed_s=CONV_IDLE_S, barge=True,
                                           busy=th.is_alive)
             else:
-                handle_command(command)
+                handle_command(command, conf)
                 command = ""
                 wait_tts_done()
                 lst.flush()

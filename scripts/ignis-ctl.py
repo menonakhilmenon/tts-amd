@@ -85,7 +85,17 @@ STT_LAST = os.path.join(VOICE, "stt-last.json")
 
 def stt_confidence(text):
     """avg_logprob of the utterance IF the STT daemon's last result is
-    fresh and matches this text word-for-word — else None (unknown)."""
+    fresh and matches this text word-for-word — else None (unknown).
+    IGNIS_STT_CONF (set by the hands-free listener per command) wins
+    over the stt-last.json side-channel: it is always this utterance's
+    own score, and it keeps gating exact when stt-last is stale or
+    disabled (the 2026-07-20 ntfs3 wedge froze it mid-evening)."""
+    v = os.environ.get("IGNIS_STT_CONF")
+    if v:
+        try:
+            return float(v)
+        except ValueError:
+            pass
     try:
         d = json.load(open(STT_LAST))
         if time.time() - d.get("ts", 0) > 45:

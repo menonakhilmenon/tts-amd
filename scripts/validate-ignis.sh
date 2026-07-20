@@ -154,6 +154,12 @@ if [ -z "$OUT" ]; then ok "noise-gate-loop"; else bad "noise-gate-loop" "$OUT"; 
 OUT="$(python3 "$CTL" handle "amd, Orpheus, Whisper, ollama, GLM, Qwen, voicemode, distrobox," 2>/dev/null)"
 if [ -z "$OUT" ]; then ok "noise-gate-salad"; else bad "noise-gate-salad" "$OUT"; fi
 
+# Per-command confidence via env must beat the stt-last side-channel:
+# a low-conf utterance is discarded even when stt-last.json is stale or
+# frozen (2026-07-20 ntfs3 wedge disabled its updates mid-evening).
+OUT="$(IGNIS_STT_CONF=-1.5 python3 "$CTL" handle "hello there my friend how are you" 2>/dev/null)"
+if [ -z "$OUT" ]; then ok "conf-env-gate"; else bad "conf-env-gate" "$OUT"; fi
+
 # handsfree looks_like_noise(): repetition and low STT confidence are noise;
 # a normal command at normal confidence is not. Same venv the service uses
 # (host python3 lacks numpy).
