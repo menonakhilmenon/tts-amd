@@ -17,8 +17,11 @@ EXTRA="${3:-}"
 
 field() { jq -r ".$1 // empty" "$JOB"; }
 upd() {  # upd '<jq filter>' [--arg k v ...]
-    local tmp; tmp="$(mktemp)"
-    jq "$@" "$JOB" > "$tmp" && mv "$tmp" "$JOB"
+    # tmp must live NEXT TO the job file: a default-$TMPDIR mktemp makes
+    # the mv a cross-filesystem copy+unlink, not an atomic rename, and
+    # load_jobs can read a half-written file.
+    local tmp; tmp="$(mktemp "${JOB}.XXXXXX.tmp")"
+    jq "$@" "$JOB" > "$tmp" && mv -f "$tmp" "$JOB"
 }
 
 ID="$(field id)"
@@ -40,8 +43,15 @@ AGENTS_DIR="${IGNIS_AGENTS_DIR:-${REPO_DIR}/.voice/agents}"
 context_event() {
     jq -nc --arg e "$1" --argjson ts "$(date +%s)" '{ts: $ts, event: $e}' \
         >> "${AGENTS_DIR}/context.jsonl" 2>/dev/null || true
-    jq -nc --argjson id "$ID" --argjson ts "$(date +%s)" '{job_id: $id, ts: $ts}' \
-        > "${AGENTS_DIR}/focus.json" 2>/dev/null || true
+    # Never `>` focus.json directly: ignis-ctl writes it too, and two
+    # concurrent O_TRUNC opens on this ntfs3 disk wedge the inode in
+    # D-state. Fresh same-dir tmp + rename instead.
+    local ftmp
+    if ftmp="$(mktemp "${AGENTS_DIR}/focus.json.XXXXXX.tmp" 2>/dev/null)"; then
+        jq -nc --argjson id "$ID" --argjson ts "$(date +%s)" '{job_id: $id, ts: $ts}' \
+            > "$ftmp" 2>/dev/null && mv -f "$ftmp" "${AGENTS_DIR}/focus.json" 2>/dev/null \
+            || rm -f "$ftmp" 2>/dev/null || true
+    fi
 }
 
 fail() {
