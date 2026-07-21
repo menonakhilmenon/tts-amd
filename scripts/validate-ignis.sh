@@ -119,6 +119,24 @@ if grep -qiE "lapsed|expired|window closed" <<<"$OUT" && [ "$(jq -r .status "$PJ
 else bad "confirm-lapse" "$OUT"; fi
 rm -f "$PJ" "${PJ%.json}.log"
 
+# A low-confidence confirm phrase during a live pending elevation must be
+# silently ignored (2026-07-21: FAST_PATH exempted "go ahead"/"do it" from
+# every confidence gate, so a TV line inside the 120s window could have
+# elevated a job to bypassPermissions). The pending request must survive
+# for the user's clean repeat.
+NOW=$(date +%s)
+cat > "${JOBS_DIR}/job-9996.json" <<EOF
+{"id": 9996, "agent": "claude", "dir": "/tmp", "prompt": "noop", "status": "pending", "perm": "edits", "updated": ${NOW}}
+EOF
+printf '{"job_id":9996,"continue":null,"expires":%s}' "$((NOW + 100))" \
+    > "${IGNIS_AGENTS_DIR}/pending.json"
+OUT="$(IGNIS_STT_CONF=-0.85 python3 "$CTL" handle "go ahead" 2>/dev/null)"
+if [ -z "$OUT" ] && [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] \
+    && [ "$(jq -r .status "${JOBS_DIR}/job-9996.json")" = "pending" ]; then
+    ok "confirm-conf-gate"
+else bad "confirm-conf-gate" "out=${OUT:-<empty>} pending=$(ls "${IGNIS_AGENTS_DIR}/pending.json" 2>&1)"; fi
+rm -f "${JOBS_DIR}/job-9996.json" "${IGNIS_AGENTS_DIR}/pending.json"
+
 say "Clarification layer (GLM turbo, cloud)"
 R="$(python3 "$CTL" clarify "status report" 2>/dev/null)"
 if jq -e '.command' <<<"$R" >/dev/null 2>&1 && ! jq -e '.question' <<<"$R" >/dev/null 2>&1; then

@@ -74,6 +74,19 @@ FAST_PATH = re.compile(
     r")[.!?]?$",
     re.I)
 
+# The subset of FAST_PATH that can clear a pending permission elevation.
+# These are the one thing overheard media can weaponize: too short for
+# the repetition/salad gates and FAST_PATH-exempt from the confidence
+# discard, a TV "go ahead" during the 120s pending window used to run a
+# bypassPermissions job. Elevation demands clean audio (real commands
+# score >= -0.6; the 2026-07-20 media leaks all sat below it).
+CONFIRMISH = re.compile(
+    r"^(confirm|yes|okay|ok|"
+    r"yes,? (please )?(proceed|go ahead|do it)|(please )?(proceed|go ahead)|"
+    r"do it|yes please)[.!?]?$",
+    re.I)
+CONFIRM_CONF = float(os.environ.get("IGNIS_CONFIRM_CONF", "-0.6"))
+
 # References the clarifier exists to resolve ("tell him", "stop that
 # task") — their presence disqualifies a transcript from the confident
 # clarify-skip, however clean the audio was.
@@ -179,8 +192,40 @@ WORD_NUMS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
 
 def log(msg):
     os.makedirs(VOICE, exist_ok=True)
+    try:
+        # Rotate by rename, never truncate (ntfs3): one previous generation.
+        if os.path.getsize(LOG) > 2_000_000:
+            os.replace(LOG, LOG + ".1")
+    except OSError:
+        pass
     with open(LOG, "a") as f:
         f.write("[%s] %s\n" % (time.strftime("%F %T"), msg))
+
+
+def atomic_write_json(path, obj):
+    """All shared state goes through here: tmp + os.replace, never
+    open("w") — concurrent O_TRUNC on this ntfs3 disk wedges the inode
+    in unkillable D-state (2026-07-17/-18, and focus.json had two
+    racing truncate-writers until 2026-07-21). Best-effort: state files
+    are conveniences, a failed write logs and degrades, never crashes
+    the handler mid-command."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        try:
+            with open(tmp, "x") as f:
+                json.dump(obj, f)
+            os.replace(tmp, path)
+        except OSError:
+            # Never strand the tmp: a leftover makes every later
+            # open("x") fail (the 2026-07-20 stt-last.json lesson).
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception as e:
+        log("state write failed for %s: %s" % (os.path.basename(path), e))
 
 
 # ---------------------------------------------------------------- LLM helpers
@@ -201,6 +246,12 @@ def _llm_body(system, user, schema, temperature, num_predict, model, num_gpu):
         "stream": False,
         "options": options,
         "messages": messages,
+        # Don't trust the server's keep-alive default: the live daemon
+        # was found running 5m (not ollama.sh's 24h — it had been
+        # started some other way), silently cold-reloading models after
+        # every idle lull. Per-request wins regardless of how the
+        # server came up.
+        "keep_alive": "24h",
     }
     if schema:
         body["format"] = schema
@@ -561,10 +612,10 @@ def append_context(user, reply):
 def set_focus(jid):
     """Remember which task the conversation is currently about."""
     try:
-        with open(FOCUS_FILE, "w") as f:
-            json.dump({"job_id": int(jid), "ts": int(time.time())}, f)
-    except Exception:
-        pass
+        jid = int(jid)
+    except (TypeError, ValueError):
+        return
+    atomic_write_json(FOCUS_FILE, {"job_id": jid, "ts": int(time.time())})
 
 
 def get_focus(max_age=2700):
@@ -721,9 +772,9 @@ def load_clarify_pending():
 
 
 def save_clarify_pending(original, question):
-    with open(CLARIFY_PENDING, "w") as f:
-        json.dump({"original": original[:500], "question": question,
-                   "expires": int(time.time()) + 180}, f)
+    atomic_write_json(CLARIFY_PENDING,
+                      {"original": original[:500], "question": question,
+                       "expires": int(time.time()) + 180})
 
 
 # --------------------------------------------------------------------- router
@@ -975,9 +1026,18 @@ def send_to_session(sess, instruction):
 
 
 def set_pending(job_id, continue_text):
-    with open(PENDING, "w") as f:
-        json.dump({"job_id": job_id, "continue": continue_text,
-                   "expires": int(time.time()) + 120}, f)
+    atomic_write_json(PENDING,
+                      {"job_id": job_id, "continue": continue_text,
+                       "expires": int(time.time()) + 120})
+
+
+def pending_elevation():
+    """True while an unexpired elevation awaits its spoken Confirm."""
+    try:
+        p = json.load(open(PENDING))
+        return time.time() <= p.get("expires", 0)
+    except Exception:
+        return False
 
 
 def canned(*variants):
@@ -1233,12 +1293,8 @@ LAST_STATUS = os.path.join(AGENTS_DIR, "memory", "last-status.json")
 
 
 def save_last_status(text):
-    try:
-        os.makedirs(os.path.dirname(LAST_STATUS), exist_ok=True)
-        with open(LAST_STATUS, "w") as f:
-            json.dump({"ts": int(time.time()), "text": text[:600]}, f)
-    except OSError:
-        pass
+    atomic_write_json(LAST_STATUS,
+                      {"ts": int(time.time()), "text": text[:600]})
 
 
 def last_status(max_age=3600):
@@ -1439,6 +1495,16 @@ def handle(text, do_speak=True):
     conf0 = stt_confidence(text)
     if conf0 is not None and conf0 <= -0.9 and not FAST_PATH.match(text.strip()):
         log("noise gate: stt conf %.2f, discarded %r" % (conf0, text[:80]))
+        return ""
+    # Elevation confirms don't get the FAST_PATH exemption above: while
+    # an elevation is pending, a confirm-shaped phrase must ALSO be
+    # clean audio, or a TV's "go ahead" runs a bypassPermissions job.
+    # Silent discard — answering the room is how phantom conversations
+    # start, and his own repeat will score above the bar.
+    if (conf0 is not None and conf0 < CONFIRM_CONF
+            and CONFIRMISH.match(text.strip()) and pending_elevation()):
+        log("confirm gate: conf %.2f too low to elevate, ignored %r"
+            % (conf0, text[:80]))
         return ""
     # Barge-in: if the user starts talking while this command is still being
     # processed, its spoken output is stale — mute it (text still logged).
