@@ -118,6 +118,108 @@ def decode_chunk(snac_model: SNAC, tokens: list[int]) -> np.ndarray:
     return audio.squeeze().cpu().numpy().astype(np.float32)
 
 
+class ChunkDecoder:
+    """Streaming SNAC decode with a small first chunk, context frames and
+    a crossfade — the perceived-latency lever.
+
+    The old inline loops decoded every FRAMES_PER_CHUNK (10) frames
+    independently: first audio waited for 70 tokens (~0.5-0.7s wall),
+    and each chunk's edges were decoded blind (SNAC is convolutional),
+    concatenated raw. Here:
+
+    - The FIRST chunk emits after ORPHEUS_FIRST_FRAMES (3) frames — 21
+      tokens instead of 70 — cutting time-to-first-audio roughly in
+      proportion; later chunks use the caller's frames_per_chunk.
+    - Every later chunk is decoded with ORPHEUS_CTX_FRAMES (4) of
+      already-played frames prepended, and those samples discarded, so
+      its left edge is decoded warm instead of blind.
+    - The last ORPHEUS_FADE_MS (5ms) of each emission is held back and
+      crossfaded against the context-decode's version of the same
+      region — the seam the raw concatenation used to leave audible.
+      The hold-back adds 5ms of latency, nothing more.
+
+    ORPHEUS_FIRST_FRAMES=<frames_per_chunk> and ORPHEUS_CTX_FRAMES=0
+    restore the old behavior. ORPHEUS_STREAM_DUMP=<path> appends every
+    emitted chunk (f32 raw) for seam inspection.
+    """
+
+    def __init__(self, snac_model, frames_per_chunk: int):
+        self.snac = snac_model
+        self.steady = max(1, frames_per_chunk)
+        self.first = min(
+            int(os.environ.get("ORPHEUS_FIRST_FRAMES", "3")) or self.steady,
+            self.steady)
+        self.ctx = int(os.environ.get("ORPHEUS_CTX_FRAMES", "4"))
+        self.fade_s = int(os.environ.get("ORPHEUS_FADE_MS", "5")) \
+            * SAMPLE_RATE // 1000
+        self.pending: list[int] = []
+        self.history: list[int] = []      # last ctx frames already emitted
+        self.chunks = 0
+        self.tail = np.array([], dtype=np.float32)  # held-back fade region
+        self.dump = os.environ.get("ORPHEUS_STREAM_DUMP")
+
+    def _emit(self, audio: np.ndarray) -> np.ndarray:
+        if self.dump and len(audio):
+            try:
+                with open(self.dump, "ab") as f:
+                    f.write(audio.astype(np.float32).tobytes())
+            except OSError:
+                pass
+        return audio
+
+    def _decode_pending(self) -> np.ndarray:
+        """Decode pending (with context), crossfade against the held
+        tail, hold back the new tail; return what is ready to play."""
+        ctx = self.history[-self.ctx * 7:] if self.ctx else []
+        audio = decode_chunk(self.snac, ctx + self.pending)
+        if len(audio) == 0:
+            return audio
+        n_frames = (len(ctx) + len(self.pending)) // 7
+        spf = len(audio) // n_frames if n_frames else len(audio)
+        ctx_samples = (len(ctx) // 7) * spf
+        # The held tail overlaps the end of the context region: fade the
+        # old rendering into the new one there. With no context there is
+        # no overlap — plain concatenation (the old behavior).
+        overlap = min(len(self.tail), ctx_samples)
+        new = audio[ctx_samples - overlap:]
+        if overlap:
+            ramp = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
+            head = (self.tail[len(self.tail) - overlap:] * (1.0 - ramp)
+                    + new[:overlap] * ramp)
+            new = np.concatenate(
+                [self.tail[:len(self.tail) - overlap], head, new[overlap:]])
+        elif len(self.tail):
+            new = np.concatenate([self.tail, new])
+        keep = self.fade_s if self.fade_s < len(new) else 0
+        self.tail = new[len(new) - keep:] if keep else \
+            np.array([], dtype=np.float32)
+        out = new[:len(new) - keep] if keep else new
+        self.history = (self.history + self.pending)[-max(self.ctx, 1) * 7:]
+        self.pending = []
+        self.chunks += 1
+        return self._emit(out)
+
+    def add(self, token_id: int) -> np.ndarray:
+        """Feed one token; returns audio ready to play ([] most calls)."""
+        self.pending.append(token_id)
+        goal = self.first if self.chunks == 0 else self.steady
+        if len(self.pending) >= goal * 7:
+            return self._decode_pending()
+        return np.array([], dtype=np.float32)
+
+    def flush(self) -> np.ndarray:
+        """End of generation: decode any full leftover frames and
+        release the held-back tail."""
+        out = []
+        if len(self.pending) >= 7:
+            out.append(self._decode_pending())
+        if len(self.tail):
+            out.append(self._emit(self.tail))
+            self.tail = np.array([], dtype=np.float32)
+        return np.concatenate(out) if out else \
+            np.array([], dtype=np.float32)
+
+
 def audio_to_pcm16(audio: np.ndarray) -> bytes:
     return (audio * 32767).clip(-32768, 32767).astype("<i2").tobytes()
 
@@ -216,9 +318,8 @@ def stream_speak(
         "keep_alive": "24h",
     }
 
-    chunk_size = frames_per_chunk * 7
     all_tokens: list[int] = []
-    pending: list[int] = []
+    decoder = ChunkDecoder(snac_model, frames_per_chunk)
     past_start = False
     guard = GenGuard(text)
 
@@ -256,25 +357,23 @@ def stream_speak(
                         continue
                     if token_id in END_TOKENS:
                         break
-                    pending.append(token_id)
                     all_tokens.append(token_id)
                     stop_early = guard.check(all_tokens)
                     if stop_early:
                         print(f"\n  [guard] cut generation: {stop_early}", flush=True)
                         break
 
-                    if len(pending) >= chunk_size:
-                        audio = decode_chunk(snac_model, pending)
+                    audio = decoder.add(token_id)
+                    if len(audio):
                         t_first_audio, total_audio_samples = _play_chunk(
                             stream, audio, t_first_audio, total_audio_samples
                         )
-                        pending = []
                 else:
                     continue
                 break
 
-        if pending and len(pending) >= 7:
-            audio = decode_chunk(snac_model, pending)
+        audio = decoder.flush()
+        if len(audio):
             t_first_audio, total_audio_samples = _play_chunk(
                 stream, audio, t_first_audio, total_audio_samples
             )
@@ -303,13 +402,41 @@ def stream_speak(
     return all_tokens
 
 
+def _decode_windowed(tokens: list[int], snac_model: SNAC,
+                     win: int = 100, ctx: int = 8) -> np.ndarray:
+    """Decode in windows with context overlap — the whole-utterance
+    fallback for a full GPU (a single decode of a long utterance needs
+    a ~250MB allocation, which OOMed on the 0.7GiB-headroom card,
+    2026-07-21). Slightly worse than one full decode at window edges,
+    infinitely better than no file."""
+    out = []
+    n = len(tokens) // 7
+    spf = None
+    for start in range(0, n, win):
+        lo = max(0, start - ctx)
+        chunk = tokens[lo * 7:min(n, start + win) * 7]
+        audio = decode_chunk(snac_model, chunk)
+        frames = len(chunk) // 7
+        if spf is None and frames and len(audio):
+            spf = len(audio) // frames
+        out.append(audio[(start - lo) * (spf or 0):])
+    return np.concatenate(out) if out else np.array([], dtype=np.float32)
+
+
 def save_wav(tokens: list[int], snac_model: SNAC, path: str):
     codes = tokens_to_codebooks(tokens)
     if not codes:
         return
-    with torch.no_grad():
-        audio = snac_model.decode(codes)
-    audio_np = audio.squeeze().cpu().numpy()
+    try:
+        with torch.no_grad():
+            audio = snac_model.decode(codes)
+        audio_np = audio.squeeze().cpu().numpy()
+    except RuntimeError as e:  # torch OOM subclasses RuntimeError
+        print(f"full decode failed ({str(e)[:80]}) — windowed fallback",
+              file=sys.stderr)
+        audio_np = _decode_windowed(tokens, snac_model)
+        if len(audio_np) == 0:
+            return
     audio_int16 = (audio_np * 32767).clip(-32768, 32767).astype("<i2")
     with wave.open(path, "wb") as wf:
         wf.setnchannels(1)
@@ -502,15 +629,26 @@ class SnacDaemon:
             "keep_alive": "24h",
         }
 
-        chunk_size = frames_per_chunk * 7
         all_tokens: list[int] = []
-        pending: list[int] = []
+        decoder = ChunkDecoder(self.snac_model, frames_per_chunk)
         past_start = False
         guard = GenGuard(text)
 
         t_gen_start = time.time()
         t_first_audio = None
         total_audio_samples = 0
+
+        def send_audio(audio):
+            nonlocal t_first_audio, total_audio_samples
+            if len(audio) == 0:
+                return
+            _sock_send_json(conn, {
+                "type": "audio",
+                "data": base64.b64encode(audio_to_pcm16(audio)).decode(),
+            })
+            if t_first_audio is None:
+                t_first_audio = time.time()
+            total_audio_samples += len(audio)
 
         try:
             _sock_send_json(conn, {"type": "status", "msg": "Generating..."})
@@ -542,7 +680,6 @@ class SnacDaemon:
                             continue
                         if token_id in END_TOKENS:
                             break
-                        pending.append(token_id)
                         all_tokens.append(token_id)
                         stop_early = guard.check(all_tokens)
                         if stop_early:
@@ -550,31 +687,12 @@ class SnacDaemon:
                                                    "msg": f"guard cut: {stop_early}"})
                             break
 
-                        if len(pending) >= chunk_size:
-                            audio = decode_chunk(self.snac_model, pending)
-                            if len(audio) > 0:
-                                pcm = audio_to_pcm16(audio)
-                                _sock_send_json(conn, {
-                                    "type": "audio",
-                                    "data": base64.b64encode(pcm).decode(),
-                                })
-                                if t_first_audio is None:
-                                    t_first_audio = time.time()
-                                total_audio_samples += len(audio)
-                            pending = []
+                        send_audio(decoder.add(token_id))
                     else:
                         continue
                     break
 
-            if pending and len(pending) >= 7:
-                audio = decode_chunk(self.snac_model, pending)
-                if len(audio) > 0:
-                    pcm = audio_to_pcm16(audio)
-                    _sock_send_json(conn, {
-                        "type": "audio",
-                        "data": base64.b64encode(pcm).decode(),
-                    })
-                    total_audio_samples += len(audio)
+            send_audio(decoder.flush())
 
             if output_path and all_tokens:
                 save_wav(all_tokens, self.snac_model, output_path)
