@@ -210,6 +210,10 @@ def stream_speak(
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": True,
+        # Per-request keep-alive: the live ollama server was found
+        # running the 5m default (not ollama.sh's 24h), silently
+        # cold-reloading Orpheus after every idle lull.
+        "keep_alive": "24h",
     }
 
     chunk_size = frames_per_chunk * 7
@@ -492,6 +496,10 @@ class SnacDaemon:
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": True,
+            # Per-request keep-alive: the live ollama server was found
+            # running the 5m default (not ollama.sh's 24h), silently
+            # cold-reloading Orpheus after every idle lull.
+            "keep_alive": "24h",
         }
 
         chunk_size = frames_per_chunk * 7

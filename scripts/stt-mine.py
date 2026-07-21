@@ -130,8 +130,11 @@ def main():
     # stt-eval) — the same synthetic clip repeated dozens of times poisons
     # frequency counts ("justing" hit #1 with 38 copies, 2026-07-20).
     test_rows = [r for r in rows if r.get("source", "") == ""]
+    # "cli" = hotkey/CLI dictation (listen --source cli, 2026-07-21) —
+    # the cleanest command-shaped corpus there is; before the tag it was
+    # indistinguishable from test replays and thrown away.
     cmd_rows = [r for r in rows if r.get("source") in
-                ("followup", "converse", "command")]
+                ("followup", "converse", "command", "cli")]
     wake_rows = [r for r in rows if r.get("source") == "wake-scan"]
     # History logs BEFORE the noise gates drop a segment, so media-heavy
     # days flood the command path with overheard dialogue (735 converse

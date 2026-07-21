@@ -254,6 +254,15 @@ class SttDaemon:
             wsum = sum(s.end - s.start for s in segs)
             conf = (sum(s.avg_logprob * (s.end - s.start) for s in segs)
                     / wsum) if wsum else None
+            # Whisper's own hallucination signals, previously discarded:
+            # degenerate repetition ("ehehehe..." at avg_logprob -0.05)
+            # shows up as a huge compression_ratio, and text decoded from
+            # non-speech carries a high no_speech_prob — both catch what
+            # every avg_logprob threshold misses. Worst segment wins.
+            # Captured for history/callers now; gate thresholds get
+            # calibrated once real data accumulates.
+            comp = max((s.compression_ratio for s in segs), default=None)
+            no_speech = max((s.no_speech_prob for s in segs), default=None)
             elapsed = time.time() - t0
             resp = {
                 "type": "done",
@@ -264,11 +273,18 @@ class SttDaemon:
             }
             if conf is not None:
                 resp["avg_logprob"] = round(conf, 3)
+            if comp is not None:
+                resp["compression_ratio"] = round(comp, 3)
+            if no_speech is not None:
+                resp["no_speech_prob"] = round(no_speech, 3)
             self._save_last(text, conf)
             self._append_history({
                 "ts": round(time.time(), 2),
                 "text": text,
                 "avg_logprob": None if conf is None else round(conf, 3),
+                "compression_ratio": None if comp is None else round(comp, 3),
+                "no_speech_prob": (None if no_speech is None
+                                   else round(no_speech, 3)),
                 "duration": round(info.duration, 2),
                 "elapsed": round(elapsed, 2),
                 "source": str(msg.get("source", ""))[:24],
@@ -391,13 +407,14 @@ def autostart_daemon(socket_path: str, model_name: str, timeout: float = 120) ->
 
 
 def transcribe_via_daemon(socket_path: str, path: str, language: str = "en",
-                          hotwords: str = "") -> dict:
+                          hotwords: str = "", source: str = "") -> dict:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(300)
     sock.connect(socket_path)
     try:
         sock_send_json(sock, {"cmd": "transcribe", "path": os.path.abspath(path),
-                              "language": language, "hotwords": hotwords})
+                              "language": language, "hotwords": hotwords,
+                              "source": source})
         resp = sock_recv_json(sock)
         return resp or {"type": "error", "msg": "connection closed"}
     finally:
@@ -421,11 +438,15 @@ def main():
     parser.add_argument("--json", action="store_true", help="Print full JSON response")
     parser.add_argument("--hotwords", default="",
                         help="Extra comma-separated hotwords for this request")
+    parser.add_argument("--source", default="",
+                        help="History tag: 'cli' for real dictation (mined); "
+                             "empty means test/eval replay (excluded)")
     args = parser.parse_args()
 
     if not autostart_daemon(args.socket, args.model):
         sys.exit(1)
-    resp = transcribe_via_daemon(args.socket, args.path, args.language, args.hotwords)
+    resp = transcribe_via_daemon(args.socket, args.path, args.language,
+                                 args.hotwords, args.source)
     if resp.get("type") == "error":
         print(f"ERROR: {resp.get('msg')}", file=sys.stderr)
         sys.exit(1)

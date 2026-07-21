@@ -141,7 +141,9 @@ EOF
         exit 1
     fi
     local text
-    text="$("${REPO_DIR}/transcribe" "$WAVFILE" 2>/dev/null)"
+    # --source cli: real dictation, mined for mishears/hotwords — unlike
+    # source-less requests, which stt-mine treats as test/eval replays.
+    text="$("${REPO_DIR}/transcribe" "$WAVFILE" --source cli 2>/dev/null)"
     deliver "$text"
 }
 

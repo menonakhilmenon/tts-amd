@@ -119,6 +119,12 @@ def log(msg):
     line = "[%s] %s" % (time.strftime("%F %T"), msg)
     print(line, flush=True)
     try:
+        # Rotate by rename, never truncate (ntfs3): one previous generation.
+        if os.path.getsize(LOG) > 2_000_000:
+            os.replace(LOG, LOG + ".1")
+    except OSError:
+        pass
+    try:
         with open(LOG, "a") as f:
             f.write(line + "\n")
     except OSError:
