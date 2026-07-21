@@ -5,6 +5,7 @@
 #   agent-registry.sh upsert <kind> <session_id> [key=value ...]
 #   agent-registry.sh list            # all records as a JSON array
 #   agent-registry.sh prune           # drop records not updated in 7 days
+#   agent-registry.sh sweep           # zombie active states -> ended (12h)
 #
 # One JSON file per session under .voice/agents/registry/. Values are
 # stored as strings; "updated" (epoch) and "kind"/"session_id" are managed
@@ -39,6 +40,25 @@ case "$cmd" in
             [ -f "$f" ] || continue
             upd="$(jq -r '.updated // 0' "$f" 2>/dev/null || echo 0)"
             [ "$upd" -lt "$cutoff" ] && rm -f "$f"
+        done
+        ;;
+    sweep)
+        # Zombie reconciliation: a "running"/"needs_input" record whose
+        # updated timestamp is >SWEEP_H hours old has lost its process
+        # (crashed terminal, killed session) — the hook that would have
+        # moved it on will never fire. 2026-07-21: 11 sessions from the
+        # 16th-19th were still "running" and 2 "needs_input" had waited
+        # 12h+, polluting every status report. updated is preserved so
+        # prune still retires the record on its original clock.
+        cutoff=$(( $(date +%s) - ${SWEEP_H:-12}*3600 ))
+        for f in "$REG_DIR"/*.json; do
+            [ -f "$f" ] || continue
+            st="$(jq -r '.status // ""' "$f" 2>/dev/null)"
+            case "$st" in running|needs_input) ;; *) continue ;; esac
+            upd="$(jq -r '.updated // 0' "$f" 2>/dev/null || echo 0)"
+            [ "$upd" -ge "$cutoff" ] && continue
+            jq --arg was "$st" '.status = "ended" | .swept = ("stale-" + $was)' \
+                "$f" > "${f}.tmp" && mv "${f}.tmp" "$f"
         done
         ;;
     *)

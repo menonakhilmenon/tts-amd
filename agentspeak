@@ -71,8 +71,13 @@ if [ -z "${INPUT// /}" ]; then
 fi
 
 speak_locked() {
-    # Queue speech: one utterance at a time, 120s max wait.
-    flock -w 120 9 || { echo "[$(date '+%F %T')] speak_locked: LOCK TIMEOUT" >> "${VOICE_DIR}/speak-debug.log"; return 1; }
+    # Queue speech: one utterance at a time, 120s max wait. On timeout,
+    # name the holder — 28 bare TIMEOUT lines (through 2026-07-21) never
+    # said WHO sat on the lock, which is the entire diagnosis.
+    flock -w 120 9 || { echo "[$(date '+%F %T')] speak_locked: LOCK TIMEOUT (holder: $(cat "${VOICE_DIR}/speak-lock-holder" 2>/dev/null || echo unknown))" >> "${VOICE_DIR}/speak-debug.log"; return 1; }
+    _h="$(mktemp "${VOICE_DIR}/.holder.XXXXXX" 2>/dev/null)" \
+        && printf 'since %s pid=%s: %s' "$(date '+%F %T')" "$$" "${1:0:80}" > "$_h" \
+        && mv -f "$_h" "${VOICE_DIR}/speak-lock-holder" 2>/dev/null || true
     if [ "$(cat "$EPOCH_FILE" 2>/dev/null || echo 0)" != "$ENQUEUE_EPOCH" ]; then
         echo "[$(date '+%F %T')] discarded (barge-in): ${1:0:60}" >> "${VOICE_DIR}/speak-debug.log"
         return 0

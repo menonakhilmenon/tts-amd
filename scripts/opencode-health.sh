@@ -16,6 +16,10 @@ LOG="/var/mnt/hdd/tts-amd/.voice/opencode-health.log"
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$1" >> "$LOG"; }
 
+# Piggyback: reconcile zombie registry records every run (cheap; before
+# the early-exit restart paths so it always happens).
+bash /var/mnt/hdd/tts-amd/scripts/agent-registry.sh sweep 2>/dev/null || true
+
 ms="$(curl -sf -o /dev/null -w '%{time_total}' --max-time 5 \
       "http://localhost:${PORT}/global/health" 2>/dev/null \
       | awk '{printf "%d", $1 * 1000}')"
