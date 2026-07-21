@@ -103,9 +103,10 @@ Infrastructure:
   `ignis-handsfree`): always-on mic → silero VAD segments → quick local
   Whisper pass (STT daemon hotwords bias "Ignis") → fuzzy wake check.
   "Ignis, status report" runs immediately; bare "Ignis?" gets a spoken
-  "Sir?" and a 6s window; commands auto-stop on ~0.9s of silence; after
-  each spoken reply the mic re-opens for follow-ups; "dismissed" (or
-  window expiry) returns to wake watch. **Voice barge-in** (2026-07-17):
+  "Sir?" and an ack window; commands auto-stop on ~1.4s of silence
+  (`IGNIS_CMD_SIL_MS`); after each interaction the conversation stays
+  hot-mic for 90s (`IGNIS_CONV_IDLE_S` — no wake word needed for follow-ups);
+  "dismissed" (or idle expiry) returns to wake watch. **Voice barge-in** (2026-07-17):
   the listener loads PipeWire's echo-cancel module at start (runtime
   `pactl load-module` — NEVER restart pipewire for this: a restart that
   misses wireplumber leaves the whole audio graph unscheduled/silent),
@@ -194,8 +195,8 @@ Infrastructure:
 - **Local-first brain** (latency pass, 2026-07-17): clarify, routing,
   acks, status, chat, and the agentspeak summarizer all run on the smart
   local model first — `IGNIS_SMART_MODEL`, default Qwen3-30B-A3B Q4_K_M
-  via ollama at `num_gpu=26` so it coexists with the resident Orpheus
-  TTS model on the 16GB card (~37 tok/s; check `ollama ps` shows BOTH
+  via ollama at `num_gpu=24` so it coexists with the resident Orpheus
+  TTS model on the 16GB card (~53 tok/s; check `ollama ps` shows BOTH
   models after a speak before changing it, and keep num_ctx=8192
   identical at every call site or ollama reloads per call). Cloud GLM
   (`IGNIS_CLARIFY_MODEL`, now default glm-5.1 — turbo spent an evening
