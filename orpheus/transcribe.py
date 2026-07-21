@@ -277,7 +277,7 @@ class SttDaemon:
                 resp["compression_ratio"] = round(comp, 3)
             if no_speech is not None:
                 resp["no_speech_prob"] = round(no_speech, 3)
-            self._save_last(text, conf)
+            self._save_last(text, conf, comp, no_speech)
             self._append_history({
                 "ts": round(time.time(), 2),
                 "text": text,
@@ -329,7 +329,7 @@ class SttDaemon:
                   "stt-last.json updates disabled", file=sys.stderr)
 
     @classmethod
-    def _save_last(cls, text, conf):
+    def _save_last(cls, text, conf, comp=None, no_speech=None):
         """Side-channel for callers that only see the transcript text
         (listen -> ignis --handle passes a bare string)."""
         if not text or conf is None or not cls.VOICE_WRITABLE:
@@ -343,8 +343,13 @@ class SttDaemon:
             tmp = "%s.%d.tmp" % (path, os.getpid())
             try:
                 with open(tmp, "x") as f:
-                    json.dump({"text": text, "avg_logprob": round(conf, 3),
-                               "ts": time.time()}, f)
+                    d = {"text": text, "avg_logprob": round(conf, 3),
+                         "ts": time.time()}
+                    if comp is not None:
+                        d["compression_ratio"] = round(comp, 3)
+                    if no_speech is not None:
+                        d["no_speech_prob"] = round(no_speech, 3)
+                    json.dump(d, f)
                 os.replace(tmp, path)
             except OSError:
                 # One transient os.replace failure used to strand the tmp,

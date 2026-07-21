@@ -26,6 +26,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ignis_memory  # working/long-term/archival memory (see its docstring)
+import ignis_noise   # the one shared media/hallucination heuristic
 
 REPO = "/var/mnt/hdd/tts-amd"
 VOICE = os.path.join(REPO, ".voice")
@@ -96,32 +97,45 @@ VAGUE_REF = re.compile(
 STT_LAST = os.path.join(VOICE, "stt-last.json")
 
 
-def stt_confidence(text):
-    """avg_logprob of the utterance IF the STT daemon's last result is
-    fresh and matches this text word-for-word — else None (unknown).
-    IGNIS_STT_CONF (set by the hands-free listener per command) wins
-    over the stt-last.json side-channel: it is always this utterance's
-    own score, and it keeps gating exact when stt-last is stale or
-    disabled (the 2026-07-20 ntfs3 wedge froze it mid-evening)."""
-    v = os.environ.get("IGNIS_STT_CONF")
-    if v:
-        try:
-            return float(v)
-        except ValueError:
-            pass
+def stt_signals(text):
+    """(avg_logprob, compression_ratio, no_speech_prob) of the utterance
+    — each None when unknown. Env vars (set by the hands-free listener
+    per command) win over the stt-last.json side-channel: they are
+    always this utterance's own scores, and they keep gating exact when
+    stt-last is stale or disabled (the 2026-07-20 ntfs3 wedge froze it
+    mid-evening)."""
+    def env_float(name):
+        v = os.environ.get(name)
+        if v:
+            try:
+                return float(v)
+            except ValueError:
+                pass
+        return None
+
+    conf = env_float("IGNIS_STT_CONF")
+    comp = env_float("IGNIS_STT_COMP")
+    nos = env_float("IGNIS_STT_NO_SPEECH")
+    if conf is not None:
+        return conf, comp, nos
     try:
         d = json.load(open(STT_LAST))
         if time.time() - d.get("ts", 0) > 45:
-            return None
+            return None, None, None
 
         def norm(s):
             return re.sub(r"[^a-z0-9 ]+", "", s.lower()).split()
 
         if norm(d.get("text", "")) == norm(text):
-            return float(d["avg_logprob"])
+            return (float(d["avg_logprob"]),
+                    d.get("compression_ratio"), d.get("no_speech_prob"))
     except Exception:
         pass
-    return None
+    return None, None, None
+
+
+def stt_confidence(text):
+    return stt_signals(text)[0]
 
 
 # Greetings answered by an instant spoken reflex (template, no LLM) while
@@ -132,7 +146,7 @@ GREETING = re.compile(
     r"how are you( doing)?)[.!?]?$",
     re.I)
 
-INTENTS = {"status", "dispatch", "send", "read", "stop",
+INTENTS = {"status", "dispatch", "send", "read", "stop", "diff",
            "projects", "voicemode", "silence", "chat", "confirm"}
 PENDING = os.path.join(AGENTS_DIR, "pending.json")
 
@@ -158,6 +172,7 @@ Intents:
 - "dispatch": start a NEW task. Fields: agent ("claude" or "opencode", null if unspecified), project (the project/directory name mentioned, null if none), instruction (the task, imperative), elevated (true ONLY if the user explicitly grants full/all permissions, e.g. "with full permissions").
 - "send": give a follow-up instruction to an EXISTING/most recent task, or to an active agent SESSION ("tell the claude session in tts amd to ..."). Fields: target (words identifying which task or session, null = latest), instruction.
 - "read": read out / repeat what a task, session, or agent SAID (its reply). Fields: target. NOT for memory/recollection questions.
+- "diff": what a task CHANGED on disk — files touched, edits, commits ("what did task three change", "what files did it touch", "show me the diff"). Fields: target.
 - "stop": stop/cancel/kill a task. Fields: target.
 - "projects": list known projects.
 - "voicemode": mute/unmute spoken agent replies. Fields: setting ("on"/"off").
@@ -172,6 +187,8 @@ Examples:
 "have claude rebase the blog repo with full permissions" -> {"intent":"dispatch","agent":"claude","project":"blog","instruction":"rebase the repo","elevated":true}
 "tell task two to also update the docs" -> {"intent":"send","target":"task two","instruction":"also update the docs"}
 "what did the claude task say" -> {"intent":"read","target":"claude"}
+"what did task three change" -> {"intent":"diff","target":"task three"}
+"what files did the opencode task touch" -> {"intent":"diff","target":"opencode"}
 "cancel the opencode task" -> {"intent":"stop","target":"opencode"}
 "stop task three" -> {"intent":"stop","target":"task three"}
 "what projects do you know" -> {"intent":"projects"}
@@ -1101,7 +1118,27 @@ def do_dispatch(intent):
         if intent.get("project"):
             return ("I do not know a project called %s. Ask me to list projects."
                     % intent["project"])
-        proj = ("tts-amd", REPO)
+        # NEVER silently default to the main repo: on 2026-07-20 three
+        # dispatches about work living in OTHER repos landed here, all
+        # failed ("there's nothing in this project..."), and one agent
+        # invented an entire feature in the repo root rather than admit
+        # the mismatch. Ask instead — the answer merges with the
+        # original command via the clarify-pending flow. Restore the
+        # old behavior with IGNIS_DISPATCH_DEFAULT=<project> if the
+        # question grates.
+        default = resolve_project(os.environ.get("IGNIS_DISPATCH_DEFAULT", ""))
+        if default is not None:
+            proj = default
+        else:
+            question = ("Which project is that for — tts-amd, or another? "
+                        "Say the name.")
+            save_clarify_pending(
+                "have %s %s%s" % (agent, instruction,
+                                  " with full permissions"
+                                  if intent.get("elevated") else ""),
+                question)
+            log("dispatch: no project named, asking: %r" % instruction[:80])
+            return question
     name, d = proj
     jid = next_job_id()
     # Permission policy (akhil, 2026-07-15): tasks may edit files autonomously
@@ -1191,6 +1228,71 @@ def do_read(intent):
     # as Ignis relaying the agent, not as raw agent-transcript playback.
     speak("%s reports the following. %s" % (label, msg), summarize=True)
     return "%s reports: %s" % (label, msg[:500])
+
+
+def do_diff(intent):
+    """What a task actually changed on disk — the thing do_read can't
+    answer (it only replays the agent's prose). Truthful template, no
+    LLM: every number and name comes straight from git."""
+    job = resolve_job_target(intent.get("target"))
+    if job is None:
+        return canned("I have no task on record to inspect.",
+                      "There is no task on my books to diff, I'm afraid.")
+    d = job.get("dir") or ""
+    label = job_label(job)
+    if not os.path.isdir(d):
+        return "%s's project directory is missing." % label
+    set_focus(job["id"])
+
+    def git(*a):
+        try:
+            r = subprocess.run(["git", "-C", d] + list(a),
+                               capture_output=True, text=True, timeout=15)
+            return r.stdout.strip() if r.returncode == 0 else None
+        except Exception:
+            return None
+
+    if git("rev-parse", "--git-dir") is None:
+        return ("%s worked in %s, which is not under git — nothing I can "
+                "diff." % (label, os.path.basename(d.rstrip("/"))))
+    files, add, rem = [], 0, 0
+    for line in (git("diff", "--numstat", "HEAD") or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            a_, r_, f = parts
+            files.append(os.path.basename(f))
+            add += int(a_) if a_.isdigit() else 0
+            rem += int(r_) if r_.isdigit() else 0
+    # Brand-new files never show in diff-vs-HEAD, and "the agent created
+    # a file" is the single most common thing a dispatched task does.
+    new = [os.path.basename(f) for f in
+           (git("ls-files", "--others", "--exclude-standard")
+            or "").splitlines()]
+    files += new
+    commits = []
+    if job.get("started"):
+        out = git("log", "--format=%s",
+                  "--since", time.strftime(
+                      "%F %T", time.localtime(job["started"]))) or ""
+        commits = [ln for ln in out.splitlines() if ln]
+    bits = []
+    if files:
+        shown = ", ".join(files[:5])
+        if len(files) > 5:
+            shown += " and %d more" % (len(files) - 5)
+        bits.append("%d file%s changed in the working tree%s — %s — %d "
+                    "line%s added, %d removed"
+                    % (len(files), "s" if len(files) != 1 else "",
+                       " (%d brand new)" % len(new) if new else "",
+                       shown, add, "s" if add != 1 else "", rem))
+    if commits:
+        bits.append("%d commit%s in that repo since it started: %s"
+                    % (len(commits), "s" if len(commits) != 1 else "",
+                       "; ".join(commits[:3])))
+    if not bits:
+        return ("%s has changed nothing on disk — no edits, no commits."
+                % label)
+    return "%s: %s." % (label, ". ".join(bits))
 
 
 def do_stop(intent):
@@ -1472,28 +1574,21 @@ def do_chat(intent, original, already_said=None):
 def handle(text, do_speak=True):
     spoken_input = text
     # Deterministic media/hallucination gate, BEFORE any LLM sees the
-    # text. Whisper hallucination loops repeat one phrase at high
-    # confidence, so they sail past the confident clarify-skip and land
-    # in route/chat ("Rydia, Desktop" x40 did exactly that, 2026-07-18);
-    # low-confidence media garbage otherwise reaches the clarifier,
-    # which maps it onto tasks from context. handsfree has the same
-    # check — this one also covers hotkey/CLI entry points.
-    words = re.findall(r"[\w']+", text.lower())
-    if len(words) >= 10 and len(set(words)) / len(words) < 0.4:
-        log("noise gate: hallucination-shaped, discarded %r" % text[:80])
+    # text (the shared heuristic in ignis_noise.py — repetition loops,
+    # hotword salad, and since 2026-07-21 Whisper's own
+    # compression_ratio/no_speech_prob signals, which catch the
+    # high-confidence hallucinations every avg_logprob threshold
+    # missed). handsfree gates too — this one also covers hotkey/CLI
+    # entry points. Shape and model-signal checks apply to everything;
+    # only the raw confidence floor exempts FAST_PATH (short
+    # stereotyped phrases score noisily), and elevation confirms lose
+    # even that exemption below.
+    conf0, comp0, nos0 = stt_signals(text)
+    if ignis_noise.looks_like_noise(text, None, comp0, nos0):
+        log("noise gate: shape/model-signal, discarded %r" % text[:80])
         return ""
-    # Hotword salad: whisper regurgitating its bias vocabulary as a
-    # comma-list ("amd, Orpheus, Whisper, ollama, ..." reached chat via
-    # a clarifier "repair" 2026-07-18 21:17). All-unique + high-conf,
-    # so the two checks around it miss it; no human utterance is 5+
-    # comma fields of (nearly all) single words.
-    fields = [f for f in (p.strip() for p in text.split(",")) if f]
-    if len(fields) >= 4 and \
-            sum(1 for f in fields if len(f.split()) == 1) >= 0.8 * len(fields):
-        log("noise gate: hotword-salad, discarded %r" % text[:80])
-        return ""
-    conf0 = stt_confidence(text)
-    if conf0 is not None and conf0 <= -0.9 and not FAST_PATH.match(text.strip()):
+    if conf0 is not None and conf0 <= ignis_noise.NOISE_CONF \
+            and not FAST_PATH.match(text.strip()):
         log("noise gate: stt conf %.2f, discarded %r" % (conf0, text[:80]))
         return ""
     # Elevation confirms don't get the FAST_PATH exemption above: while
@@ -1626,6 +1721,8 @@ def handle(text, do_speak=True):
         return reply
     elif kind == "stop":
         reply = do_stop(intent)
+    elif kind == "diff":
+        reply = do_diff(intent)
     elif kind == "projects":
         reply = do_projects()
     elif kind == "voicemode":
@@ -1681,6 +1778,8 @@ def main(argv):
                            "instruction": opts.get("instruction")}))
     elif cmd == "stop-job":
         print(do_stop({"intent": "stop", "target": args[0] if args else None}))
+    elif cmd == "diff":
+        print(do_diff({"intent": "diff", "target": args[0] if args else None}))
     elif cmd == "jobs":
         print(json.dumps(load_jobs(), indent=1))
     elif cmd == "status":

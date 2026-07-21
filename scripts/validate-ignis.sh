@@ -44,6 +44,10 @@ R="$(python3 "$CTL" route "stop task three" 2>/dev/null)"
 [ "$(jq -r .intent <<<"$R")" = "stop" ] \
     && ok "route-stop" || bad "route-stop" "$R"
 
+R="$(python3 "$CTL" route "what did task three change" 2>/dev/null)"
+[ "$(jq -r .intent <<<"$R")" = "diff" ] \
+    && ok "route-diff" || bad "route-diff" "$R"
+
 R="$(python3 "$CTL" route "delete old branches in tts amd with full permissions" 2>/dev/null)"
 [ "$(jq -r '.elevated // false' <<<"$R")" = "true" ] \
     && ok "route-elevated" || bad "route-elevated" "$R"
@@ -137,6 +141,43 @@ if [ -z "$OUT" ] && [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] \
 else bad "confirm-conf-gate" "out=${OUT:-<empty>} pending=$(ls "${IGNIS_AGENTS_DIR}/pending.json" 2>&1)"; fi
 rm -f "${JOBS_DIR}/job-9996.json" "${IGNIS_AGENTS_DIR}/pending.json"
 
+# A dispatch that names no project must ASK, not silently run in the main
+# repo (2026-07-20: three other-repo tasks failed in tts-amd and one agent
+# invented an entire feature in the repo root rather than admit the
+# mismatch). The question goes through clarify-pending so the spoken
+# answer merges with the original command.
+OUT="$(python3 "$CTL" dispatch --agent claude --instruction "add a webinar page" 2>/dev/null)"
+if grep -qi "which project" <<<"$OUT" && [ -f "${IGNIS_AGENTS_DIR}/clarify-pending.json" ] \
+    && [ -z "$(ls "$JOBS_DIR"/job-*.json 2>/dev/null)" ]; then
+    ok "dispatch-asks-project"
+else bad "dispatch-asks-project" "$OUT"; fi
+rm -f "${IGNIS_AGENTS_DIR}/clarify-pending.json"
+
+say "Diff intent (what a task changed, straight from git)"
+DDIR="$(mktemp -d /tmp/ignis-validate-diff-XXXXXX)"
+git -C "$DDIR" init -q
+echo hello > "$DDIR/greeting.txt"
+git -C "$DDIR" add -A
+git -C "$DDIR" -c user.email=t@t -c user.name=t commit -qm init
+echo more >> "$DDIR/greeting.txt"
+echo fresh > "$DDIR/newfile.txt"
+NOW=$(date +%s)
+cat > "${JOBS_DIR}/job-9995.json" <<EOF
+{"id": 9995, "agent": "claude", "dir": "${DDIR}", "prompt": "x", "status": "done", "name": "Testchar", "started": $((NOW - 60)), "updated": ${NOW}}
+EOF
+OUT="$(python3 "$CTL" diff "task 9995" 2>/dev/null)"
+if grep -q "2 files changed" <<<"$OUT" && grep -q "greeting.txt" <<<"$OUT" \
+    && grep -q "newfile.txt" <<<"$OUT" && grep -q "1 brand new" <<<"$OUT"; then
+    ok "diff-report"
+else bad "diff-report" "$OUT"; fi
+# A pristine repo reports "nothing", never invents changes.
+git -C "$DDIR" add -A && git -C "$DDIR" -c user.email=t@t -c user.name=t commit -qm wip
+OUT="$(python3 "$CTL" diff "task 9995" 2>/dev/null)"
+if grep -qi "commit" <<<"$OUT" && ! grep -qi "file.* changed" <<<"$OUT"; then
+    ok "diff-clean-tree"
+else bad "diff-clean-tree" "$OUT"; fi
+rm -rf "$DDIR" "${JOBS_DIR}/job-9995.json" "${IGNIS_AGENTS_DIR}/focus.json"
+
 say "Clarification layer (GLM turbo, cloud)"
 R="$(python3 "$CTL" clarify "status report" 2>/dev/null)"
 if jq -e '.command' <<<"$R" >/dev/null 2>&1 && ! jq -e '.question' <<<"$R" >/dev/null 2>&1; then
@@ -194,6 +235,15 @@ assert hf.looks_like_noise("Ignis, Rydia, Lulu, Desktop", -0.2)
 assert not hf.looks_like_noise("stop task three and give me a status report", -0.3)
 assert not hf.looks_like_noise("stop tasks one, two, three", -0.3)
 assert not hf.looks_like_noise("hello", None)
+# Whisper's own signals (captured 2026-07-21): degenerate repetition
+# compresses hugely even at HIGH confidence ("ehehehe..." -0.049 beat
+# every conf gate); high no_speech_prob + mediocre conf = non-speech.
+assert hf.looks_like_noise("ehehehehe hahahaha", -0.05, 8.0, 0.1)
+assert hf.looks_like_noise("thanks for watching", -0.6, 1.1, 0.9)
+# But a clean command never trips them, and a soft real command is not
+# dropped on no_speech alone when confidence is decent:
+assert not hf.looks_like_noise("status report", -0.3, 0.97, 0.01)
+assert not hf.looks_like_noise("stop task two", -0.2, 1.0, 0.7)
 print("ok")
 PYEOF
 )"

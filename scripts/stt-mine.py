@@ -68,20 +68,9 @@ def english_words():
         return set()
 
 
-def looks_like_noise(text, conf):
-    """Stdlib copy of the media-noise heuristic in ignis-handsfree.py /
-    ignis-ctl.py (this tool must run on host python3, which can't import
-    the handsfree module — it needs numpy). Keep the three checks in
-    sync: phrase repetition, hotword salad, confidence floor."""
-    words = re.findall(r"[\w']+", text.lower())
-    if len(words) >= 10 and len(set(words)) / len(words) < 0.4:
-        return True
-    fields = [f for f in (p.strip() for p in text.split(",")) if f]
-    if len(fields) >= 4:
-        single = sum(1 for f in fields if len(f.split()) == 1)
-        if single >= 0.8 * len(fields):
-            return True
-    return conf is not None and conf <= -0.9
+# One shared heuristic (scripts/ignis_noise.py) — the old stdlib copy
+# here hard-coded -0.9 and silently ignored IGNIS_NOISE_CONF.
+from ignis_noise import looks_like_noise  # noqa: E402
 
 
 def edit_distance(a, b, cap=3):
@@ -141,7 +130,9 @@ def main():
     # rows on 2026-07-20, nearly all TV — top "candidate hotword" was a
     # media codename with 199 uses). Mine only what the gates would keep.
     noisy = [r for r in cmd_rows
-             if looks_like_noise(r.get("text", ""), r.get("avg_logprob"))]
+             if looks_like_noise(r.get("text", ""), r.get("avg_logprob"),
+                                 r.get("compression_ratio"),
+                                 r.get("no_speech_prob"))]
     cmd_rows = [r for r in cmd_rows if r not in noisy]
 
     # Suspected mishears + candidate hotwords, command path only.

@@ -64,7 +64,11 @@ ACK_DIR = os.path.join(VOICE, "handsfree")
 LOG = os.environ.get("HANDSFREE_LOG", os.path.join(VOICE, "handsfree.log"))
 
 sys.path.insert(0, os.path.join(REPO, "orpheus"))
+sys.path.insert(0, os.path.join(REPO, "scripts"))
 from ipc import sock_recv_json, sock_send_json  # noqa: E402
+# One shared noise heuristic for listener/controller/miner — three
+# hand-synced copies drifted (only this file honored IGNIS_NOISE_CONF).
+from ignis_noise import looks_like_noise, NOISE_CONF  # noqa: E402,F401
 
 SR = 16000
 CHUNK = 512                      # samples per VAD frame (32 ms)
@@ -85,14 +89,8 @@ PREROLL_FRAMES = 16              # 512 ms kept from before speech onset
 CONV_IDLE_S = float(os.environ.get("IGNIS_CONV_IDLE_S", "90"))
 TTS_TAIL_S = 0.4                 # let the room decay after Ignis speaks
 
-# Overheard media gate: game/video dialogue through room acoustics
-# transcribes with low confidence (2026-07-18 evening: -0.9..-4.5 vs
-# clean commands ≥ -0.6), and Whisper hallucination loops repeat one
-# phrase at HIGH confidence ("Rydia, Desktop" x40 scored -0.17) — so
-# both checks are needed. Media held a hot-mic conversation open for
-# 10+ minutes that evening and the clarifier invented task commands
-# (including a job dispatch) from the noise.
-NOISE_CONF = float(os.environ.get("IGNIS_NOISE_CONF", "-0.9"))
+# Overheard media gate: the heuristic itself (and its history) lives in
+# ignis_noise.py; this streak closes a conversation the media holds open.
 NOISE_STREAK_MAX = int(os.environ.get("IGNIS_NOISE_STREAK", "3"))
 
 # Coherent media lines occasionally clear every noise gate (2026-07-20:
@@ -138,15 +136,41 @@ AEC_SOURCE = "ignis_aec_source"
 AEC_SINK = "ignis_aec_sink"
 
 
-def setup_aec():
+def setup_aec(attempts=3):
     """Load PipeWire's echo-cancel module (idempotent) and route our own
     speech through its sink so it becomes the cancellation reference.
     NEVER restart pipewire for this — a restart that misses wireplumber
-    leaves the whole audio graph unscheduled (learned 2026-07-17)."""
+    leaves the whole audio graph unscheduled (learned 2026-07-17).
+
+    Retries: without AEC there is NO voice barge-in at all (replies
+    block the mic), so a transient PipeWire hiccup at service start
+    must not silently cost the whole feature. Failure alerts the phone
+    — the fallback is easy to never notice otherwise."""
     global AEC
     if os.environ.get("IGNIS_AEC") == "0":
         log("AEC disabled by IGNIS_AEC=0")
         return
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(5)
+            log("AEC retry %d/%d" % (attempt + 1, attempts))
+        _try_aec()
+        if AEC:
+            return
+    log("AEC unavailable after %d attempts — voice barge-in OFF, "
+        "replies will block the mic" % attempts)
+    try:
+        subprocess.run(
+            ["bash", os.path.join(REPO, "scripts", "notify-phone.sh"),
+             "Ignis", "Echo-cancel failed to load — I cannot be "
+             "interrupted mid-reply until the audio stack is looked at."],
+            capture_output=True, timeout=15)
+    except Exception:
+        pass
+
+
+def _try_aec():
+    global AEC
     try:
         out = subprocess.run(["pactl", "list", "sources", "short"],
                              capture_output=True, text=True, timeout=10).stdout
@@ -176,9 +200,9 @@ def setup_aec():
             log("AEC active: capture=%s reference=%s"
                 % (os.environ["HANDSFREE_DEVICE"], AEC_SINK))
         else:
-            log("AEC unavailable (module load failed) — barge-in disabled")
+            log("AEC module load failed")
     except Exception as e:
-        log("AEC setup error: %s — barge-in disabled" % e)
+        log("AEC setup error: %s" % e)
 
 
 # ---------------------------------------------------------------- TTS state
@@ -240,30 +264,6 @@ def _stt_request(path, source=""):
         s.close()
 
 
-def looks_like_noise(text, conf):
-    """True when a transcript reads as overheard media or a Whisper
-    hallucination rather than the user: extreme phrase repetition, a
-    comma-list of the STT's own bias vocabulary, or STT confidence
-    below NOISE_CONF."""
-    words = re.findall(r"[\w']+", text.lower())
-    if len(words) >= 10 and len(set(words)) / len(words) < 0.4:
-        return True
-    # Hotword salad: whisper regurgitates its bias vocabulary verbatim
-    # ("Ignis, amd, Orpheus, Whisper, ollama, ..." woke him 2026-07-18
-    # 21:17). All-unique words at high confidence defeat both checks
-    # above — but no human utterance is 5+ comma-separated fields that
-    # are nearly all single words.
-    # 4 fields requires all-single ("Ignis, Rydia, Lulu, Desktop" kept
-    # recurring at conf just past the -0.9 line; its family once scored
-    # -0.17, which would slip every other check).
-    fields = [f for f in (p.strip() for p in text.split(",")) if f]
-    if len(fields) >= 4:
-        single = sum(1 for f in fields if len(f.split()) == 1)
-        if single >= 0.8 * len(fields):
-            return True
-    return conf is not None and conf <= NOISE_CONF
-
-
 # Timestamps of recent non-wake speech events (media chatter). Only the
 # idle wake-scan loop appends; a quiet room stays empty for hours.
 _chatter = collections.deque(maxlen=64)
@@ -292,10 +292,12 @@ def wake_demote(command, conf, media):
 
 
 def transcribe(samples, source=""):
-    """samples: int16 numpy array. Returns (text, avg_logprob) —
-    ("" , None) on failure. source tags the request in
-    .voice/stt-history.jsonl (wake-scan vs command) so the mishear
-    mining can separate background media from real commands."""
+    """samples: int16 numpy array. Returns (text, avg_logprob, sig) —
+    ("", None, {}) on failure; sig carries the daemon's worst-segment
+    compression_ratio / no_speech_prob for the noise gates. source tags
+    the request in .voice/stt-history.jsonl (wake-scan vs command) so
+    the mishear mining can separate background media from real
+    commands."""
     fd, path = tempfile.mkstemp(suffix=".wav", dir=ACK_DIR)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -313,7 +315,9 @@ def transcribe(samples, source=""):
                            capture_output=True, timeout=180)
             resp = _stt_request(path, source)
         if resp and resp.get("type") == "done":
-            return resp.get("text", "").strip(), resp.get("avg_logprob")
+            return (resp.get("text", "").strip(), resp.get("avg_logprob"),
+                    {"comp": resp.get("compression_ratio"),
+                     "no_speech": resp.get("no_speech_prob")})
     except Exception as e:
         log("STT error: %s" % e)
     finally:
@@ -321,7 +325,7 @@ def transcribe(samples, source=""):
             os.unlink(path)
         except OSError:
             pass
-    return "", None
+    return "", None, {}
 
 
 # ------------------------------------------------------------------ capture
@@ -504,14 +508,18 @@ def strip_wake(text):
     return text.strip()
 
 
-def handle_command(text, conf=None):
+def handle_command(text, conf=None, sig=None):
     """Route one command through ignis-ctl (it speaks the reply itself).
-    conf rides along in the env so ctl's gates see this utterance's
-    actual confidence even when stt-last.json is stale or disabled
-    (the 2026-07-20 ntfs3 wedge froze it mid-evening)."""
+    conf and the model signals ride along in the env so ctl's gates see
+    this utterance's actual scores even when stt-last.json is stale or
+    disabled (the 2026-07-20 ntfs3 wedge froze it mid-evening)."""
     env = os.environ.copy()
     if conf is not None:
         env["IGNIS_STT_CONF"] = "%.3f" % conf
+    for key, name in (("comp", "IGNIS_STT_COMP"),
+                      ("no_speech", "IGNIS_STT_NO_SPEECH")):
+        if sig and sig.get(key) is not None:
+            env[name] = "%.3f" % sig[key]
     log("command: %s" % text)
     try:
         subprocess.run(
@@ -556,7 +564,7 @@ def main():
     while True:
         # ---- IDLE: watch for the wake word
         seg = lst.capture_segment(WAKE_SIL_MS, WAKE_MAX_S)
-        text, conf = transcribe(seg, source="wake-scan")
+        text, conf, sig = transcribe(seg, source="wake-scan")
         if not text:
             continue
         m = WAKE_RE.match(text.strip())
@@ -566,7 +574,8 @@ def main():
             continue
         # Hotword bias makes "Ignis" show up in media transcripts too —
         # a noise-shaped wake segment is the TV, not the user.
-        if looks_like_noise(text.strip(), conf):
+        if looks_like_noise(text.strip(), conf,
+                            sig.get("comp"), sig.get("no_speech")):
             log("wake ignored as noise (conf %s): %s" % (conf, text[:80]))
             note_chatter()
             continue
@@ -582,12 +591,12 @@ def main():
         # ---- CONVERSE: command loop with follow-up windows
         duck("on")
         try:
-            _converse(lst, command, conf)
+            _converse(lst, command, conf, sig)
         finally:
             duck("off")
 
 
-def _converse(lst, command, conf=None):
+def _converse(lst, command, conf=None, sig=None):
         # Hot-mic: the conversation survives empty/garbled transcripts
         # (they used to END it — one STT hiccup kicked the user out) and
         # only closes on "dismissed", CONV_IDLE_S of true silence, or a
@@ -595,8 +604,9 @@ def _converse(lst, command, conf=None):
         # holds the mic open forever and feeds the clarifier garbage).
         acked = False
         noise_streak = 0
+        sig = sig or {}
 
-        def gate(text, conf, src):
+        def gate(text, conf, sig, src):
             """strip_wake + media filter. Returns the command ('' when
             the segment was dropped), or None when a noise streak says
             the room is media, not the user — close the conversation.
@@ -604,7 +614,9 @@ def _converse(lst, command, conf=None):
             user's STT hiccup must not end their conversation)."""
             nonlocal noise_streak
             cmd = strip_wake(text)
-            if cmd and looks_like_noise(cmd, conf):
+            if cmd and looks_like_noise(cmd, conf,
+                                        sig.get("comp"),
+                                        sig.get("no_speech")):
                 noise_streak += 1
                 log("noise dropped %d/%d (conf %s, %s): %s"
                     % (noise_streak, NOISE_STREAK_MAX, conf, src, cmd[:80]))
@@ -625,8 +637,8 @@ def _converse(lst, command, conf=None):
                         % CONV_IDLE_S)
                     break
                 hush()
-                text, conf = transcribe(seg, source="followup")
-                command = gate(text, conf, "followup")
+                text, conf, sig = transcribe(seg, source="followup")
+                command = gate(text, conf, sig, "followup")
                 if command is None:
                     log("media chatter — closing conversation")
                     break
@@ -643,14 +655,14 @@ def _converse(lst, command, conf=None):
                 # reply still had queued discards itself via the
                 # speak-epoch bump.
                 th = threading.Thread(target=handle_command,
-                                      args=(command, conf), daemon=True)
+                                      args=(command, conf, sig), daemon=True)
                 th.start()
                 command = ""
                 seg = lst.capture_segment(CMD_SIL_MS, CMD_MAX_S,
                                           armed_s=CONV_IDLE_S, barge=True,
                                           busy=th.is_alive)
             else:
-                handle_command(command, conf)
+                handle_command(command, conf, sig)
                 command = ""
                 wait_tts_done()
                 lst.flush()
@@ -660,8 +672,8 @@ def _converse(lst, command, conf=None):
                 log("conversation idle %.0fs — back to watch" % CONV_IDLE_S)
                 break
             hush()
-            text, conf = transcribe(seg, source="converse")
-            command = gate(text, conf, "converse")
+            text, conf, sig = transcribe(seg, source="converse")
+            command = gate(text, conf, sig, "converse")
             if command is None:
                 log("media chatter — closing conversation")
                 break
