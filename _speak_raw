@@ -6,11 +6,16 @@ SOCKET="${REPO_DIR}/orpheus/.snac.sock"
 PYTHON="${REPO_DIR}/MioTTS-Inference/.venv/bin/python"
 SPEAK_PY="${REPO_DIR}/orpheus/speak.py"
 
-if [ $# -eq 0 ]; then
+if [ $# -gt 0 ]; then
+    TEXT="$*"
+elif [ ! -t 0 ]; then
+    TEXT="$(cat)"
+else
     echo "Usage: $(basename "$0") <text>"
     echo "       echo <text> | $(basename "$0")"
     exit 1
 fi
+[ -n "${TEXT// /}" ] || exit 0
 
 if ! curl -sf "http://localhost:8000/api/tags" >/dev/null 2>&1; then
     echo "Ollama not running, starting it..."
@@ -38,5 +43,11 @@ ensure_daemon() {
 
 ensure_daemon
 
+# The text crosses TWO sh -c layers (here and dbox.sh run) — naive
+# interpolation dropped every utterance containing a double-quote
+# (14 in speak-debug.log) and was an injection seam for $(...)/backticks.
+# base64 is quote-proof end to end; speak.py reads stdin when --text is
+# absent.
+B64="$(printf '%s' "$TEXT" | base64 -w0)"
 exec "${REPO_DIR}/scripts/dbox.sh" run \
-    "$PYTHON $SPEAK_PY --text \"$*\""
+    "printf '%s' $B64 | base64 -d | $PYTHON $SPEAK_PY"

@@ -19,6 +19,15 @@ EPOCH_FILE="${VOICE_DIR}/speak-epoch"
 MAX_INPUT_CHARS=6000
 mkdir -p "${VOICE_DIR}"
 
+# Rotate the append-forever logs by rename, never truncate (ntfs3);
+# one previous generation each. mv on the same fs is an atomic rename,
+# so concurrent appenders just land in the fresh file.
+for _log in speak-debug.log agentspeak.log; do
+    if [ "$(stat -c%s "${VOICE_DIR}/${_log}" 2>/dev/null || echo 0)" -gt 2000000 ]; then
+        mv -f "${VOICE_DIR}/${_log}" "${VOICE_DIR}/${_log}.1" 2>/dev/null || true
+    fi
+done
+
 # Barge-in epoch, captured at enqueue: if the user interrupts (scripts/
 # hush.sh bumps the epoch) while this utterance waits for the lock or
 # composes its summary, it discards itself — a reply to a conversation the
