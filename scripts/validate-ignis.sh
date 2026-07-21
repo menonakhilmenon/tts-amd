@@ -48,6 +48,16 @@ R="$(python3 "$CTL" route "what did task three change" 2>/dev/null)"
 [ "$(jq -r .intent <<<"$R")" = "diff" ] \
     && ok "route-diff" || bad "route-diff" "$R"
 
+R="$(python3 "$CTL" route "undo what task two did" 2>/dev/null)"
+[ "$(jq -r .intent <<<"$R")" = "undo" ] \
+    && ok "route-undo" || bad "route-undo" "$R"
+
+R="$(python3 "$CTL" route "remind me in 20 minutes to stretch" 2>/dev/null)"
+if [ "$(jq -r .intent <<<"$R")" = "reminder" ] \
+    && jq -r '.when // ""' <<<"$R" | grep -q "20 minutes"; then
+    ok "route-reminder"
+else bad "route-reminder" "$R"; fi
+
 R="$(python3 "$CTL" route "delete old branches in tts amd with full permissions" 2>/dev/null)"
 [ "$(jq -r '.elevated // false' <<<"$R")" = "true" ] \
     && ok "route-elevated" || bad "route-elevated" "$R"
@@ -152,6 +162,50 @@ if grep -qi "which project" <<<"$OUT" && [ -f "${IGNIS_AGENTS_DIR}/clarify-pendi
     ok "dispatch-asks-project"
 else bad "dispatch-asks-project" "$OUT"; fi
 rm -f "${IGNIS_AGENTS_DIR}/clarify-pending.json"
+
+say "Undo intent (two-step, working-tree only)"
+UDIR="$(mktemp -d /tmp/ignis-validate-undo-XXXXXX)"
+git -C "$UDIR" init -q
+echo hello > "$UDIR/greeting.txt"
+git -C "$UDIR" add -A
+git -C "$UDIR" -c user.email=t@t -c user.name=t commit -qm init
+sleep 1
+NOW=$(date +%s)
+echo vandalized > "$UDIR/greeting.txt"
+echo fresh > "$UDIR/newfile.txt"
+cat > "${JOBS_DIR}/job-9994.json" <<EOF
+{"id": 9994, "agent": "claude", "dir": "${UDIR}", "prompt": "x", "status": "done", "name": "Testchar", "started": ${NOW}, "updated": ${NOW}}
+EOF
+OUT="$(python3 "$CTL" undo "task 9994" 2>/dev/null)"
+if grep -q "2 files" <<<"$OUT" && grep -qi "confirm" <<<"$OUT" \
+    && [ "$(jq -r .action "${IGNIS_AGENTS_DIR}/pending.json" 2>/dev/null)" = "undo" ]; then
+    ok "undo-pending"
+else bad "undo-pending" "$OUT"; fi
+OUT="$(python3 "$CTL" handle "confirm" 2>/dev/null)"
+if grep -qi "discarded" <<<"$OUT" && [ "$(cat "$UDIR/greeting.txt")" = "hello" ] \
+    && [ ! -f "$UDIR/newfile.txt" ] \
+    && [ "$(jq -r .status "${JOBS_DIR}/job-9994.json")" = "undone" ]; then
+    ok "undo-executes"
+else bad "undo-executes" "$OUT greeting=$(cat "$UDIR/greeting.txt" 2>/dev/null)"; fi
+# Committed work is refused — voice never reverts commits.
+echo again > "$UDIR/greeting.txt"
+git -C "$UDIR" add -A && git -C "$UDIR" -c user.email=t@t -c user.name=t commit -qm more
+OUT="$(python3 "$CTL" undo "task 9994" 2>/dev/null)"
+if grep -qi "commit" <<<"$OUT" && grep -qi "hands" <<<"$OUT"; then
+    ok "undo-refuses-commits"
+else bad "undo-refuses-commits" "$OUT"; fi
+rm -rf "$UDIR" "${JOBS_DIR}/job-9994.json" "${IGNIS_AGENTS_DIR}/focus.json" "${IGNIS_AGENTS_DIR}/pending.json"
+
+say "Reminder time parsing"
+R=ok
+[ "$(python3 "$CTL" parse-when "in 20 minutes")" = "1200" ] || R="in-20-min"
+[ "$(python3 "$CTL" parse-when "in twenty five minutes")" = "1500" ] || R="twenty-five"
+[ "$(python3 "$CTL" parse-when "in half an hour")" = "1800" ] || R="half-hour"
+[ "$(python3 "$CTL" parse-when "for five minutes")" = "300" ] || R="timer-for"
+[ "$(python3 "$CTL" parse-when "gibberish o clock")" = "-1" ] || R="unparseable"
+S="$(python3 "$CTL" parse-when "at 6 pm")"
+{ [ "$S" -gt 0 ] && [ "$S" -le 86400 ]; } || R="at-6pm"
+if [ "$R" = "ok" ]; then ok "reminder-parse"; else bad "reminder-parse" "$R"; fi
 
 say "Diff intent (what a task changed, straight from git)"
 DDIR="$(mktemp -d /tmp/ignis-validate-diff-XXXXXX)"

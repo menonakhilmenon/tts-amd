@@ -147,6 +147,7 @@ GREETING = re.compile(
     re.I)
 
 INTENTS = {"status", "dispatch", "send", "read", "stop", "diff",
+           "reminder", "undo",
            "projects", "voicemode", "silence", "chat", "confirm"}
 PENDING = os.path.join(AGENTS_DIR, "pending.json")
 
@@ -160,6 +161,7 @@ ROUTER_SCHEMA = {
         "instruction": {"type": ["string", "null"]},
         "setting": {"type": ["string", "null"], "enum": ["on", "off", None]},
         "text": {"type": ["string", "null"]},
+        "when": {"type": ["string", "null"]},
         "elevated": {"type": ["boolean", "null"]},
     },
     "required": ["intent"],
@@ -173,6 +175,8 @@ Intents:
 - "send": give a follow-up instruction to an EXISTING/most recent task, or to an active agent SESSION ("tell the claude session in tts amd to ..."). Fields: target (words identifying which task or session, null = latest), instruction.
 - "read": read out / repeat what a task, session, or agent SAID (its reply). Fields: target. NOT for memory/recollection questions.
 - "diff": what a task CHANGED on disk — files touched, edits, commits ("what did task three change", "what files did it touch", "show me the diff"). Fields: target.
+- "undo": throw away / revert a task's changes ("undo task three", "revert what Rydia did"). Fields: target. NOT for stopping a running task (that is "stop").
+- "reminder": remind or timer at a future time ("remind me in 20 minutes to stretch", "set a timer for five minutes"). Fields: when (the time phrase VERBATIM, e.g. "in 20 minutes", "at 6 pm"), text (what to say, null for a bare timer).
 - "stop": stop/cancel/kill a task. Fields: target.
 - "projects": list known projects.
 - "voicemode": mute/unmute spoken agent replies. Fields: setting ("on"/"off").
@@ -189,6 +193,10 @@ Examples:
 "what did the claude task say" -> {"intent":"read","target":"claude"}
 "what did task three change" -> {"intent":"diff","target":"task three"}
 "what files did the opencode task touch" -> {"intent":"diff","target":"opencode"}
+"undo what task two did" -> {"intent":"undo","target":"task two"}
+"remind me in 20 minutes to stretch" -> {"intent":"reminder","when":"in 20 minutes","text":"stretch"}
+"set a timer for five minutes" -> {"intent":"reminder","when":"in five minutes","text":null}
+"remind me at 6 pm to check the oven" -> {"intent":"reminder","when":"at 6 pm","text":"check the oven"}
 "cancel the opencode task" -> {"intent":"stop","target":"opencode"}
 "stop task three" -> {"intent":"stop","target":"task three"}
 "what projects do you know" -> {"intent":"projects"}
@@ -550,7 +558,7 @@ def murmur_watch(marker):
         if not os.path.isfile(marker) or speak_epoch() != epoch0:
             return
         line = random.choice(MURMUR_LINES[min(i, len(MURMUR_LINES) - 1)])
-        speak(line)
+        speak(line, ttl=15)
         print(line)
 
 
@@ -579,7 +587,7 @@ def speak_bg(text):
     try:
         subprocess.Popen(
             [os.path.join(REPO, "agentspeak"), "--force", "--raw",
-             "--source", "ignis", "--", text],
+             "--ttl", "20", "--source", "ignis", "--", text],
             start_new_session=True, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as e:
@@ -835,15 +843,19 @@ def speak_epoch():
         return "0"
 
 
-def speak(text, summarize=False):
+def speak(text, summarize=False, ttl=None):
     """Speak as Ignis. summarize=True routes long agent output through the
-    agentspeak condenser; otherwise the text is spoken verbatim."""
+    agentspeak condenser; otherwise the text is spoken verbatim. ttl:
+    filler (acks, murmurs) that waits longer than this on the speech
+    lock is dropped — 90s-late 'bear with me' is worse than silence."""
     if os.environ.get("IGNIS_NO_SPEAK"):
         log("(no-speak) %s" % text[:120])
         return
     args = [os.path.join(REPO, "agentspeak"), "--force", "--source", "ignis"]
     if not summarize:
         args.append("--raw")
+    if ttl:
+        args += ["--ttl", str(int(ttl))]
     args += ["--", text]
     try:
         subprocess.run(args, capture_output=True, timeout=300)
@@ -1087,6 +1099,8 @@ def do_confirm():
                       "it again.",
                       "Odd — that pending task is gone from my records. "
                       "Issue it afresh, if you would.")
+    if p.get("action") == "undo":
+        return _confirm_undo(p, job)
     job["perm"] = "full"
     job["status"] = "starting"
     job["updated"] = int(time.time())
@@ -1094,6 +1108,92 @@ def do_confirm():
     spawn_job(job, continue_text=p.get("continue"))
     log("confirmed elevated job %d" % job["id"])
     return "Confirmed. %s proceeds with full permissions." % job_label(job)
+
+
+def _confirm_undo(p, job):
+    """Execute a confirmed undo: restore the tracked files and delete
+    exactly the untracked ones RECORDED at pending time — never a blind
+    `git clean` (which would eat unrelated user files)."""
+    d = job.get("dir") or ""
+    label = job_label(job)
+    if not os.path.isdir(d):
+        return "%s's project directory is missing — nothing to undo." % label
+    try:
+        subprocess.run(["git", "-C", d, "checkout", "--", "."],
+                       capture_output=True, timeout=30, check=True)
+        for rel in p.get("untracked", []):
+            path = os.path.realpath(os.path.join(d, rel))
+            if path.startswith(os.path.realpath(d) + os.sep) \
+                    and os.path.isfile(path):
+                os.unlink(path)
+    except Exception as e:
+        log("undo failed for job %d: %s" % (job["id"], e))
+        return ("The undo hit a snag — %s. The tree may be part-restored; "
+                "best look with your own eyes." % e)
+    job["status"] = "undone"
+    job["updated"] = int(time.time())
+    save_job(job)
+    log("undo executed for job %d (%d untracked removed)"
+        % (job["id"], len(p.get("untracked", []))))
+    return "Done. %s's changes are discarded — the tree is back the way "\
+           "it was." % label
+
+
+def do_undo(intent):
+    """Two-step, like elevation: report what would be thrown away, arm
+    pending, and only a spoken Confirm executes. Working-tree changes
+    only — committed work is refused (that needs his hands)."""
+    job = resolve_job_target(intent.get("target"))
+    if job is None:
+        return canned("I have no task on record to undo.",
+                      "There is no task on my books to revert, I'm afraid.")
+    d = job.get("dir") or ""
+    label = job_label(job)
+    if not os.path.isdir(d):
+        return "%s's project directory is missing." % label
+    if job.get("status") == "running":
+        return ("%s is still at work — stop it first, then ask me to undo."
+                % label)
+    set_focus(job["id"])
+
+    def git(*a):
+        try:
+            r = subprocess.run(["git", "-C", d] + list(a),
+                               capture_output=True, text=True, timeout=15)
+            return r.stdout.strip() if r.returncode == 0 else None
+        except Exception:
+            return None
+
+    if git("rev-parse", "--git-dir") is None:
+        return "%s worked outside git — I cannot undo that safely." % label
+    if job.get("started"):
+        commits = [ln for ln in (git("log", "--format=%h",
+                                     "--since", time.strftime(
+                                         "%F %T",
+                                         time.localtime(job["started"])))
+                                 or "").splitlines() if ln]
+        if commits:
+            return ("%s's work includes %d commit%s — reverting commits "
+                    "needs your hands, not my voice." %
+                    (label, len(commits), "s" if len(commits) != 1 else ""))
+    modified = [ln.split("\t")[2] for ln in
+                (git("diff", "--numstat", "HEAD") or "").splitlines()
+                if len(ln.split("\t")) == 3]
+    untracked = [ln for ln in (git("ls-files", "--others",
+                                   "--exclude-standard") or "").splitlines()]
+    total = len(modified) + len(untracked)
+    if total == 0:
+        return "%s has changed nothing — there is nothing to undo." % label
+    if total > 50:
+        return ("That would discard %d files — too sweeping for a voice "
+                "command. Do it by hand." % total)
+    atomic_write_json(PENDING, {
+        "job_id": job["id"], "action": "undo", "untracked": untracked,
+        "expires": int(time.time()) + 120})
+    return ("%s touched %d file%s — %d edited, %d new. Say 'confirm' "
+            "within two minutes and I will discard the lot."
+            % (label, total, "s" if total != 1 else "",
+               len(modified), len(untracked)))
 
 
 def spawn_job(job, continue_text=None):
@@ -1228,6 +1328,93 @@ def do_read(intent):
     # as Ignis relaying the agent, not as raw agent-transcript playback.
     speak("%s reports the following. %s" % (label, msg), summarize=True)
     return "%s reports: %s" % (label, msg[:500])
+
+
+TIME_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+              "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+              "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40,
+              "fifty": 50, "sixty": 60, "ninety": 90, "a": 1, "an": 1}
+
+
+def parse_when(s):
+    """Seconds from now for spoken time phrases — 'in N minutes/hours',
+    'in twenty five minutes', 'in half an hour', 'at 6 pm', 'at 18:30'.
+    None when unparseable (the caller asks rather than guesses)."""
+    s = (s or "").lower().strip()
+    m = re.search(r"\b(?:in|after|for)\s+(half an?|\d+|[a-z]+(?:[ -][a-z]+)?)"
+                  r"\s*(hours?|minutes?|mins?|seconds?|secs?)\b", s)
+    if m:
+        qty_s, unit = m.group(1), m.group(2)
+        if qty_s.startswith("half"):
+            qty = 0.5
+        elif qty_s.isdigit():
+            qty = int(qty_s)
+        else:
+            parts = qty_s.replace("-", " ").split()
+            if all(p in TIME_WORDS for p in parts):
+                qty = sum(TIME_WORDS[p] for p in parts)
+                if len(parts) == 2 and TIME_WORDS[parts[0]] < 20:
+                    qty = None      # "five twenty" is a clock, not a count
+            else:
+                qty = TIME_WORDS.get(parts[0])
+        if qty is None:
+            return None
+        mult = (3600 if unit.startswith("hour")
+                else 60 if unit.startswith("min") else 1)
+        return int(qty * mult)
+    m = re.search(r"\bat\s+(\d{1,2})(?:[:.](\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\b", s)
+    if m:
+        h, mnt = int(m.group(1)), int(m.group(2) or 0)
+        ap = (m.group(3) or "").replace(".", "")
+        if h > 23 or mnt > 59:
+            return None
+        if ap == "pm" and h < 12:
+            h += 12
+        if ap == "am" and h == 12:
+            h = 0
+        now = time.localtime()
+        tgt = time.mktime((now.tm_year, now.tm_mon, now.tm_mday,
+                           h, mnt, 0, 0, 0, -1))
+        if tgt <= time.time() and not ap and h < 12:
+            tgt += 12 * 3600        # "at six" said in the afternoon = 18:00
+        if tgt <= time.time():
+            tgt += 86400            # otherwise: same time tomorrow
+        return int(tgt - time.time())
+    return None
+
+
+def do_reminder(intent):
+    when = intent.get("when") or ""
+    text = (intent.get("text") or intent.get("instruction") or "").strip()
+    secs = parse_when(when)
+    if secs is None:
+        # The router sometimes leaves the phrase in text ("timer for five
+        # minutes") — one more chance before asking.
+        secs = parse_when(text)
+    if secs is None:
+        return ("When shall I remind you? Say something like 'in twenty "
+                "minutes' or 'at six pm'.")
+    secs = max(10, min(secs, 86400))
+    say = text or "this is the reminder you asked for."
+    due = time.strftime("%H:%M", time.localtime(time.time() + secs))
+    try:
+        # systemd-run passes argv straight through — no shell layer, no
+        # quoting seam (the _speak_raw lesson). --collect reaps the
+        # transient units so they never accumulate.
+        subprocess.run(
+            ["systemd-run", "--user", "--collect", "--quiet",
+             "--on-active=%d" % secs,
+             "--timer-property=AccuracySec=1s",
+             os.path.join(REPO, "scripts", "ignis-remind.sh"), say],
+            capture_output=True, timeout=10, check=True)
+    except Exception as e:
+        log("reminder scheduling failed: %s" % e)
+        return "I could not schedule that — systemd declined the timer."
+    log("reminder set +%ds: %r" % (secs, say[:80]))
+    if secs < 3600:
+        return "Very good — %d minutes from now: %s" % (
+            max(1, round(secs / 60)), say)
+    return "Very good — at %s: %s" % (due, say)
 
 
 def do_diff(intent):
@@ -1723,6 +1910,10 @@ def handle(text, do_speak=True):
         reply = do_stop(intent)
     elif kind == "diff":
         reply = do_diff(intent)
+    elif kind == "undo":
+        reply = do_undo(intent)
+    elif kind == "reminder":
+        reply = do_reminder(intent)
     elif kind == "projects":
         reply = do_projects()
     elif kind == "voicemode":
@@ -1763,7 +1954,7 @@ def main(argv):
         epoch0 = speak_epoch()
         ack = gen_ack(" ".join(args))
         if speak_epoch() == epoch0:  # user hasn't barged in meanwhile
-            speak(ack)
+            speak(ack, ttl=20)
         print(ack)
     elif cmd == "murmur":
         murmur_watch(args[0])
@@ -1780,6 +1971,11 @@ def main(argv):
         print(do_stop({"intent": "stop", "target": args[0] if args else None}))
     elif cmd == "diff":
         print(do_diff({"intent": "diff", "target": args[0] if args else None}))
+    elif cmd == "undo":
+        print(do_undo({"intent": "undo", "target": args[0] if args else None}))
+    elif cmd == "parse-when":
+        secs = parse_when(args[0] if args else "")
+        print(-1 if secs is None else secs)
     elif cmd == "jobs":
         print(json.dumps(load_jobs(), indent=1))
     elif cmd == "status":

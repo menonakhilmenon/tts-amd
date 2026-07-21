@@ -37,6 +37,8 @@ ENQUEUE_EPOCH="$(cat "$EPOCH_FILE" 2>/dev/null || echo 0)"
 IGNIS=1
 RAW=0
 FORCE=0
+TTL=0
+ENQUEUE_TS="$(date +%s)"
 SOURCE="the agent"
 
 while [ $# -gt 0 ]; do
@@ -44,6 +46,7 @@ while [ $# -gt 0 ]; do
         --plain) IGNIS=0; shift ;;
         --raw) RAW=1; shift ;;
         --force) FORCE=1; shift ;;
+        --ttl) TTL="$2"; shift 2 ;;
         --source) SOURCE="$2"; shift 2 ;;
         -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -12; exit 0 ;;
         --) shift; break ;;
@@ -78,6 +81,14 @@ speak_locked() {
     _h="$(mktemp "${VOICE_DIR}/.holder.XXXXXX" 2>/dev/null)" \
         && printf 'since %s pid=%s: %s' "$(date '+%F %T')" "$$" "${1:0:80}" > "$_h" \
         && mv -f "$_h" "${VOICE_DIR}/speak-lock-holder" 2>/dev/null || true
+    # --ttl: acks and murmurs are only worth hearing NOW — one spoken
+    # "bear with me" landing 90s late (behind a long reply on this lock)
+    # is worse than silence. Expired filler drops; real replies never
+    # set a TTL.
+    if [ "$TTL" -gt 0 ] && [ $(( $(date +%s) - ENQUEUE_TS )) -gt "$TTL" ]; then
+        echo "[$(date '+%F %T')] discarded (ttl ${TTL}s exceeded): ${1:0:60}" >> "${VOICE_DIR}/speak-debug.log"
+        return 0
+    fi
     if [ "$(cat "$EPOCH_FILE" 2>/dev/null || echo 0)" != "$ENQUEUE_EPOCH" ]; then
         echo "[$(date '+%F %T')] discarded (barge-in): ${1:0:60}" >> "${VOICE_DIR}/speak-debug.log"
         return 0
