@@ -118,6 +118,18 @@ def build_hotwords(extra: str = "") -> str:
     return ", ".join(words[:40])
 
 
+# Mishears too phonetically distant for fix_vocab's character-level
+# fuzzy match ("Occam" vs "open" shares almost nothing). Keys are spoken
+# forms, values must be hotwords — an alias only fires when its target
+# is in the request's live vocabulary. Grown from observed mishears
+# (stt-mine surfaces candidates); per-box additions go in
+# .voice/stt-aliases.json with the same shape.
+STATIC_ALIASES = {
+    "occam code": "opencode",
+}
+ALIASES_FILE = os.path.join(REPO_ROOT, ".voice", "stt-aliases.json")
+
+
 def fix_vocab(text: str, hotwords: str):
     """Post-ASR vocabulary correction: map mangled forms of the hotword
     vocabulary back to their canonical spelling ("Occam code" ->
@@ -127,8 +139,9 @@ def fix_vocab(text: str, hotwords: str):
     recall gain), so the bias runs on the transcript instead.
 
     Conservative by design: a window of 1-3 words is replaced only when
-    its squashed form is a close fuzzy match for a hotword, so plain
-    speech passes through untouched. Returns (corrected_text, n_fixes).
+    its squashed form is a close fuzzy match for a hotword (or an exact
+    match for a known alias of one), so plain speech passes through
+    untouched. Returns (corrected_text, n_fixes).
     """
     from difflib import SequenceMatcher
 
@@ -144,6 +157,19 @@ def fix_vocab(text: str, hotwords: str):
     if not terms or not text:
         return text, 0
 
+    term_sq = {sq: surface for surface, sq in terms}
+    aliases = dict(STATIC_ALIASES)
+    try:
+        with open(ALIASES_FILE) as f:
+            aliases.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    amap = {}
+    for spoken, canon in aliases.items():
+        csq = squash(canon)
+        if csq in term_sq:
+            amap[squash(spoken)] = term_sq[csq]
+
     def ratio(a, b):
         return SequenceMatcher(None, a, b).ratio() if a else 0.0
 
@@ -157,6 +183,9 @@ def fix_vocab(text: str, hotwords: str):
             sq = squash("".join(words[i:i + span]))
             if len(sq) < 4:
                 continue
+            if sq in amap:
+                best = (1.0, span, amap[sq])
+                break
             for surface, tsq in terms:
                 # Squashed-form similarity; short vocab needs a near
                 # match, longer words can absorb more damage.

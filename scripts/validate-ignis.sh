@@ -303,6 +303,36 @@ PYEOF
 )"
 if [ "$R" = "ok" ]; then ok "noise-heuristic"; else bad "noise-heuristic" "$R"; fi
 
+# Post-ASR vocab correction (2026-07-25, Parakeet engine prep): mangled
+# hotword forms map back to canonical spelling, aliases cover what
+# character fuzz can't, and plain speech is never touched.
+R="$("${REPO_DIR}/MioTTS-Inference/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
+import importlib.util, sys
+sys.path.insert(0, sys.argv[1] + "/orpheus")
+spec = importlib.util.spec_from_file_location(
+    "tr", sys.argv[1] + "/orpheus/transcribe.py")
+tr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tr)
+hot = "claude, opencode, tts-amd, distrobox, worktree, Qwen"
+fix = lambda s: tr.fix_vocab(s, hot)[0]
+assert fix("Tell the Occam code session to stop") \
+    == "Tell the opencode session to stop"
+assert fix("What is the status of the Distro Box container?") \
+    == "What is the status of the distrobox container?"
+assert fix("commit the work tree changes") \
+    == "commit the worktree changes"
+# A window that merely CONTAINS a term must not swallow its neighbours:
+assert fix("Tell the opencode session to stop") \
+    == "Tell the opencode session to stop"
+# Plain speech passes through untouched:
+for s in ("the queen said hello", "start an open task",
+          "have a word with them"):
+    assert fix(s) == s, s
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "fix-vocab"; else bad "fix-vocab" "$R"; fi
+
 # Gray-band wake demotion (2026-07-20): coherent media lines that clear every
 # noise gate ("Ignis, that's a good one." conf -0.791) must fall back to a
 # bare "Sir?" confirm while media chatter is audible — and ONLY then.
