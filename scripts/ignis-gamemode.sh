@@ -3,6 +3,7 @@
 #
 #   ignis-gamemode on      pause Ignis + unload every model from VRAM
 #   ignis-gamemode off     restore Ignis exactly as it was, warm the LLM
+#   ignis-gamemode toggle  flip between the two (shell alias: ignis-toggle)
 #   ignis-gamemode status  show what's paused / loaded
 #
 # Why: a game + the resident models thrash amdgpu eviction (kfd_restore_wq
@@ -148,9 +149,10 @@ do_status() {
 case "${1:-status}" in
     on)     do_on ;;
     off)    do_off ;;
+    toggle) if [ -f "$STATE" ]; then do_off; else do_on; fi ;;
     status) do_status ;;
     *)
-        echo "Usage: $(basename "$0") on|off|status" >&2
+        echo "Usage: $(basename "$0") on|off|toggle|status" >&2
         exit 1
         ;;
 esac
