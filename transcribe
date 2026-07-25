@@ -9,6 +9,8 @@ SOCKET="${REPO_DIR}/orpheus/.stt.sock"
 PYTHON="${REPO_DIR}/MioTTS-Inference/.venv/bin/python"
 STT_PY="${REPO_DIR}/orpheus/transcribe.py"
 STT_MODEL="${STT_MODEL:-small}"
+# "whisper" (default) or "parakeet" — see ENGINE_DEFAULT in transcribe.py.
+STT_ENGINE="${STT_ENGINE:-whisper}"
 # Lock and log live in .voice/, NOT orpheus/: the old orpheus/.stt-daemon.log
 # inode got wedged in D-state truncates under ntfs3 (2026-07-17 herd
 # incident) and anything that opened it with O_TRUNC froze unkillably.
@@ -36,7 +38,7 @@ ensure_daemon() {
             # setsid -f, not nohup&: a caller that tears down its process
             # group (timeouts, Claude tool sessions) must not take the
             # daemon down with it.
-            setsid -f "${REPO_DIR}/scripts/dbox.sh" run "STT_MODEL=${STT_MODEL} ${PYTHON} ${STT_PY} serve" \
+            setsid -f "${REPO_DIR}/scripts/dbox.sh" run "STT_MODEL=${STT_MODEL} STT_ENGINE=${STT_ENGINE} ${PYTHON} ${STT_PY} serve" \
                 >> "$STT_LOG" 2>&1 8>&- </dev/null
         }
     fi

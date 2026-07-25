@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Local speech-to-text via faster-whisper — one-shot CLI and daemon mode.
+"""Local speech-to-text — one-shot CLI and daemon mode.
 
-Runs on CPU (int8) so the GPU stays free for Orpheus TTS. Mirrors the SNAC
+Two engines: faster-whisper (default) and sherpa-onnx Parakeet TDT
+(STT_ENGINE=parakeet, opt-in — see ENGINE_DEFAULT). Both run on CPU
+(int8) so the GPU stays free for Orpheus TTS. Mirrors the SNAC
 daemon pattern in speak.py: `transcribe.py serve` listens on a Unix socket,
 one-shot mode auto-starts the daemon and sends the request to it.
 
@@ -32,6 +34,18 @@ SOCKET_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".stt.
 MODEL_DEFAULT = os.environ.get("STT_MODEL", "small")
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Engine: "whisper" (faster-whisper, production default) or "parakeet"
+# (sherpa-onnx NeMo transducer — 2026-07-25 synthetic eval: 5.6% WER /
+# 87% vocab recall / 0.08s per clip vs whisper-small's 9.8% / 87% /
+# 0.62s). Parakeet is opt-in until the real-voice eval confirms and the
+# noise gates are recalibrated: it emits NO avg_logprob /
+# compression_ratio / no_speech_prob, so every conf-based media-noise
+# gate downstream fails open under it.
+ENGINE_DEFAULT = os.environ.get("STT_ENGINE", "whisper")
+PARAKEET_DIR = os.environ.get(
+    "STT_PARAKEET_DIR",
+    os.path.join(REPO_ROOT, "models", "stt",
+                 "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"))
 AGENTS_DIR = os.environ.get(
     "IGNIS_AGENTS_DIR", os.path.join(REPO_ROOT, ".voice", "agents"))
 PROJECTS_FILE = os.path.expanduser("~/.config/voicemode/projects")
@@ -182,9 +196,11 @@ def fix_vocab(text: str, hotwords: str):
 
 
 class SttDaemon:
-    def __init__(self, socket_path: str, model_name: str):
+    def __init__(self, socket_path: str, model_name: str,
+                 engine: str = ENGINE_DEFAULT):
         self.socket_path = socket_path
         self.model_name = model_name
+        self.engine = engine
         self.model = None
         self.running = False
         self.server_sock = None
@@ -230,11 +246,23 @@ class SttDaemon:
         # reply (False), so the wrapper keeps waiting instead of spawning.
         self.server_sock.listen(4)
 
-        from faster_whisper import WhisperModel
-
-        print(f"Loading faster-whisper model '{self.model_name}' (CPU int8)...", end=" ", flush=True)
         t0 = time.time()
-        self.model = WhisperModel(self.model_name, device="cpu", compute_type="int8")
+        if self.engine == "parakeet":
+            import sherpa_onnx
+            print(f"Loading parakeet model '{os.path.basename(PARAKEET_DIR)}'"
+                  " (CPU int8)...", end=" ", flush=True)
+            self.model = sherpa_onnx.OfflineRecognizer.from_transducer(
+                encoder=os.path.join(PARAKEET_DIR, "encoder.int8.onnx"),
+                decoder=os.path.join(PARAKEET_DIR, "decoder.int8.onnx"),
+                joiner=os.path.join(PARAKEET_DIR, "joiner.int8.onnx"),
+                tokens=os.path.join(PARAKEET_DIR, "tokens.txt"),
+                model_type="nemo_transducer",
+                num_threads=4,
+            )
+        else:
+            from faster_whisper import WhisperModel
+            print(f"Loading faster-whisper model '{self.model_name}' (CPU int8)...", end=" ", flush=True)
+            self.model = WhisperModel(self.model_name, device="cpu", compute_type="int8")
         print(f"✓ ({time.time() - t0:.1f}s)")
 
         self.server_sock.settimeout(1.0)
@@ -315,36 +343,54 @@ class SttDaemon:
         use_vad = bool(msg.get("vad", True))
         try:
             t0 = time.time()
-            segments, info = self.model.transcribe(
-                path,
-                language=language,
-                beam_size=5,
-                vad_filter=use_vad,
-                vad_parameters={"min_silence_duration_ms": 300},
-                hotwords=hotwords or None,
-            )
-            segs = list(segments)
-            text = " ".join(s.text.strip() for s in segs).strip()
-            # Duration-weighted confidence — downstream (ignis-ctl) skips
-            # the clarifier when this is high and the text has no vague
-            # references to resolve.
-            wsum = sum(s.end - s.start for s in segs)
-            conf = (sum(s.avg_logprob * (s.end - s.start) for s in segs)
-                    / wsum) if wsum else None
-            # Whisper's own hallucination signals, previously discarded:
-            # degenerate repetition ("ehehehe..." at avg_logprob -0.05)
-            # shows up as a huge compression_ratio, and text decoded from
-            # non-speech carries a high no_speech_prob — both catch what
-            # every avg_logprob threshold misses. Worst segment wins.
-            # Captured for history/callers now; gate thresholds get
-            # calibrated once real data accumulates.
-            comp = max((s.compression_ratio for s in segs), default=None)
-            no_speech = max((s.no_speech_prob for s in segs), default=None)
+            tok_conf = None
+            if self.engine == "parakeet":
+                # No VAD pass here: the transducer decodes silence to
+                # nothing on its own, and handsfree segments arrive
+                # pre-VAD'd anyway.
+                text, duration, tok_conf = self._decode_parakeet(path)
+                conf = comp = no_speech = None
+            else:
+                segments, info = self.model.transcribe(
+                    path,
+                    language=language,
+                    beam_size=5,
+                    vad_filter=use_vad,
+                    vad_parameters={"min_silence_duration_ms": 300},
+                    hotwords=hotwords or None,
+                )
+                segs = list(segments)
+                text = " ".join(s.text.strip() for s in segs).strip()
+                duration = info.duration
+                # Duration-weighted confidence — downstream (ignis-ctl) skips
+                # the clarifier when this is high and the text has no vague
+                # references to resolve.
+                wsum = sum(s.end - s.start for s in segs)
+                conf = (sum(s.avg_logprob * (s.end - s.start) for s in segs)
+                        / wsum) if wsum else None
+                # Whisper's own hallucination signals, previously discarded:
+                # degenerate repetition ("ehehehe..." at avg_logprob -0.05)
+                # shows up as a huge compression_ratio, and text decoded from
+                # non-speech carries a high no_speech_prob — both catch what
+                # every avg_logprob threshold misses. Worst segment wins.
+                # Captured for history/callers now; gate thresholds get
+                # calibrated once real data accumulates.
+                comp = max((s.compression_ratio for s in segs), default=None)
+                no_speech = max((s.no_speech_prob for s in segs), default=None)
+            # Canonical-vocab correction on the final transcript — for
+            # whisper this catches what hotword biasing still misses
+            # (synthetic eval: recall 87%->93%), for parakeet it IS the
+            # biasing mechanism. IGNIS_STT_FIX=0 disables.
+            fixes = 0
+            if os.environ.get("IGNIS_STT_FIX", "1") != "0":
+                text, fixes = fix_vocab(text, hotwords)
             elapsed = time.time() - t0
             resp = {
                 "type": "done",
                 "text": text,
-                "duration": round(info.duration, 2),
+                "engine": self.engine,
+                "vocab_fixes": fixes,
+                "duration": round(duration, 2),
                 "elapsed": round(elapsed, 2),
                 "hotwords": hotwords,
             }
@@ -354,21 +400,43 @@ class SttDaemon:
                 resp["compression_ratio"] = round(comp, 3)
             if no_speech is not None:
                 resp["no_speech_prob"] = round(no_speech, 3)
+            if tok_conf is not None:
+                # Parakeet's per-token log-probs, a DIFFERENT scale than
+                # whisper's avg_logprob — captured for gate calibration,
+                # never fed to the existing conf thresholds.
+                resp["avg_token_logprob"] = round(tok_conf, 3)
             self._save_last(text, conf, comp, no_speech)
             self._append_history({
                 "ts": round(time.time(), 2),
                 "text": text,
+                "engine": self.engine,
+                "vocab_fixes": fixes,
                 "avg_logprob": None if conf is None else round(conf, 3),
                 "compression_ratio": None if comp is None else round(comp, 3),
                 "no_speech_prob": (None if no_speech is None
                                    else round(no_speech, 3)),
-                "duration": round(info.duration, 2),
+                "avg_token_logprob": (None if tok_conf is None
+                                      else round(tok_conf, 3)),
+                "duration": round(duration, 2),
                 "elapsed": round(elapsed, 2),
                 "source": str(msg.get("source", ""))[:24],
             })
             sock_send_json(conn, resp)
         except Exception as e:
             sock_send_json(conn, {"type": "error", "msg": str(e)})
+
+    def _decode_parakeet(self, path):
+        """Returns (text, audio_duration_s, mean_token_logprob)."""
+        import soundfile as sf
+        samples, sr = sf.read(path, dtype="float32", always_2d=True)
+        mono = samples.mean(axis=1)
+        stream = self.model.create_stream()
+        stream.accept_waveform(sr, mono)  # resamples to 16k internally
+        self.model.decode_stream(stream)
+        r = stream.result
+        ys = list(getattr(r, "ys_log_probs", None) or [])
+        tok_conf = (sum(ys) / len(ys)) if ys else None
+        return r.text.strip(), len(mono) / float(sr), tok_conf
 
     # Set by _probe_voice_writable(); stays False when .voice can't take
     # new dentries, and _save_last then no-ops for the daemon's lifetime.
@@ -508,8 +576,10 @@ def main():
         parser = argparse.ArgumentParser(prog="transcribe.py serve")
         parser.add_argument("--socket", default=SOCKET_DEFAULT)
         parser.add_argument("--model", default=MODEL_DEFAULT)
+        parser.add_argument("--engine", default=ENGINE_DEFAULT,
+                            choices=("whisper", "parakeet"))
         args = parser.parse_args(sys.argv[2:])
-        SttDaemon(args.socket, args.model).start()
+        SttDaemon(args.socket, args.model, args.engine).start()
         return
 
     parser = argparse.ArgumentParser(description="Transcribe a WAV file (auto-starts STT daemon)")

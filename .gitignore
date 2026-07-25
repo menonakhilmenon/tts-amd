@@ -49,6 +49,9 @@ orpheus/ignis_voice_lines/synthetic_emotion/
 
 # Voice pipeline runtime state (recordings, locks, sockets, logs)
 .voice/
+
+# Downloaded STT model exports (sherpa-onnx ONNX dirs, ~500MB each)
+models/
 .stt.sock
 
 # MioTTS venv
