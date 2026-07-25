@@ -104,6 +104,83 @@ def build_hotwords(extra: str = "") -> str:
     return ", ".join(words[:40])
 
 
+def fix_vocab(text: str, hotwords: str):
+    """Post-ASR vocabulary correction: map mangled forms of the hotword
+    vocabulary back to their canonical spelling ("Occam code" ->
+    "opencode", "work tree" -> "worktree"). Whisper gets these right via
+    decode-time hotword biasing; Parakeet/NeMo decoding has no working
+    equivalent (modified_beam_search hotwords tested 2026-07-25: zero
+    recall gain), so the bias runs on the transcript instead.
+
+    Conservative by design: a window of 1-3 words is replaced only when
+    its squashed form is a close fuzzy match for a hotword, so plain
+    speech passes through untouched. Returns (corrected_text, n_fixes).
+    """
+    from difflib import SequenceMatcher
+
+    def squash(s):
+        return "".join(c for c in s.lower() if c.isalnum())
+
+    terms = []
+    for t in (hotwords or "").split(","):
+        t = t.strip()
+        sq = squash(t)
+        if len(sq) >= 4:
+            terms.append((t, sq))
+    if not terms or not text:
+        return text, 0
+
+    def ratio(a, b):
+        return SequenceMatcher(None, a, b).ratio() if a else 0.0
+
+    words = text.split()
+    out, fixes, i = [], 0, 0
+    while i < len(words):
+        best = None  # (ratio, span, surface); ties prefer smaller span
+        for span in (1, 2, 3):
+            if i + span > len(words):
+                break
+            sq = squash("".join(words[i:i + span]))
+            if len(sq) < 4:
+                continue
+            for surface, tsq in terms:
+                # Squashed-form similarity; short vocab needs a near
+                # match, longer words can absorb more damage.
+                thr = 0.74 if len(tsq) < 6 else 0.70
+                r = 1.0 if sq == tsq else ratio(sq, tsq)
+                if r < thr:
+                    continue
+                if span > 1:
+                    # Both edge words must earn their place — otherwise
+                    # a window that merely CONTAINS the term swallows
+                    # its neighbours ("the opencode" -> "opencode").
+                    r_wo_first = ratio(
+                        squash("".join(words[i + 1:i + span])), tsq)
+                    r_wo_last = ratio(
+                        squash("".join(words[i:i + span - 1])), tsq)
+                    if r <= max(r_wo_first, r_wo_last):
+                        continue
+                if best is None or (r, -span) > (best[0], -best[1]):
+                    best = (r, span, surface)
+        if best:
+            _, span, surface = best
+            # Preserve trailing punctuation of the window's last word.
+            tail = ""
+            for c in reversed(words[i + span - 1]):
+                if c.isalnum():
+                    break
+                tail = c + tail
+            repl = surface + tail
+            if " ".join(words[i:i + span]) != repl:
+                fixes += 1
+            out.append(repl)
+            i += span
+        else:
+            out.append(words[i])
+            i += 1
+    return " ".join(out), fixes
+
+
 class SttDaemon:
     def __init__(self, socket_path: str, model_name: str):
         self.socket_path = socket_path
