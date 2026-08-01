@@ -1,0 +1,37 @@
+# Runtime dependencies for the Ignis voice stack.
+#
+# Install into the venv every script expects:
+#     .venv/bin/python -m pip install -r requirements/runtime.txt
+#
+# Run this INSIDE the distrobox container (scripts/dbox.sh enter), not on the
+# host — the GPU libraries only exist there.
+#
+# IMPORTANT — PyTorch: snac pulls torch from PyPI, which is the CUDA build and
+# will not see an AMD card. Always follow this file with
+#     scripts/ollama.sh fix-torch
+# which reinstalls torch from https://download.pytorch.org/whl/rocm7.2 in place.
+# install.sh does that for you. Re-run it any time the venv is rebuilt.
+#
+# The host-side controller (scripts/ignis-ctl.py, ignis_memory.py, ignis_noise.py,
+# stt-mine.py, and transcribe.py in client mode) is deliberately stdlib-only and
+# runs on /usr/bin/python3 with nothing installed.
+
+# --- audio synthesis -------------------------------------------------------
+torch                 # replaced with the ROCm build by `ollama.sh fix-torch`
+snac                  # 24 kHz neural codec; decodes Orpheus tokens to PCM
+numpy
+
+# --- speech recognition ----------------------------------------------------
+faster-whisper        # default STT engine; also bundles the Silero VAD the
+                      # hands-free listener uses for segmentation
+
+# --- misc ------------------------------------------------------------------
+requests
+
+# --- optional: the Parakeet STT engine (STT_ENGINE=parakeet) ---------------
+# Faster than faster-whisper but emits no per-word confidence, so every
+# confidence-based noise gate downstream fails open. Leave these out unless you
+# have measured that the trade is worth it, and fetch the model export with
+# scripts/fetch-stt-model.sh.
+# sherpa-onnx
+# soundfile

@@ -1,0 +1,34 @@
+# Dependencies for rebuilding the Ignis voice from scratch.
+#
+# Only needed if you are retraining — see docs/training.md. A normal install
+# does not need any of this.
+#
+#     .venv/bin/python -m pip install -r requirements/training.txt
+#
+# Install inside the distrobox container, and run `scripts/ollama.sh fix-torch`
+# afterwards so torch stays on the ROCm wheels.
+
+-r runtime.txt
+
+# --- fine-tuning -----------------------------------------------------------
+transformers<5        # 5.x moved APIs the training scripts use
+peft                  # LoRA adapters
+datasets
+accelerate
+
+# --- audio processing ------------------------------------------------------
+torchaudio
+soundfile
+pydub
+
+# --- dataset construction --------------------------------------------------
+speechbrain           # ECAPA speaker embeddings, to find Ignis's lines
+openai-whisper        # transcription during dataset build. Deliberately NOT
+                      # faster-whisper here: the reference implementation is the
+                      # ROCm-safe one for this workload.
+silero-vad            # standalone package; the training scripts do not go
+                      # through faster-whisper's bundled copy
+
+# --- game-archive extraction ----------------------------------------------
+lz4                   # optional; imported lazily by orpheus/earc_extract.py
+                      # only for LZ4-compressed archive entries

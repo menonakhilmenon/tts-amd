@@ -1,0 +1,15 @@
+# Dependencies for the evaluation and benchmarking tools in scripts/.
+#
+#     .venv/bin/python -m pip install -r requirements/dev.txt
+#
+# Covers scripts/stt-eval.py, scripts/stt-eval-engines.py and
+# scripts/bench-voice.sh. scripts/stt-mine.py is stdlib-only and needs nothing.
+
+-r runtime.txt
+
+# --- engine comparison -----------------------------------------------------
+# stt-eval-engines.py scores faster-whisper against sherpa-onnx Parakeet, so it
+# needs the Parakeet engine even if you run whisper in production. Fetch the
+# model export with scripts/fetch-stt-model.sh.
+sherpa-onnx
+soundfile
