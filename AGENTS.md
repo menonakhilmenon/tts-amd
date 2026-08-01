@@ -14,7 +14,7 @@ speak [--ignis] "some text"
                            |
                            +--> Ensures Ollama is running (scripts/ollama.sh)
                            +--> Ensures SNAC daemon is running (orpheus/.snac.sock)
-                           +--> Calls orpheus/speak.py (via MioTTS venv Python)
+                           +--> Calls orpheus/speak.py (via .venv Python)
                                     |
                                     +--> Ollama (port 8000) generates audio tokens
                                            using ignis-orpheus GGUF model (AMD GPU)
@@ -93,9 +93,25 @@ fallbacks) routes them to intents:
 | "tell the claude session in X to ..." | Relays into an ACTIVE session (any claude session, not just his jobs) via the Stop-hook inbox |
 | "what did the claude task/session say" | Reads the last reply aloud (summarized) — works for active sessions too |
 | "stop task three" | Kills the job's process group |
+| "what did task three change" | Reads the job dir's git state aloud: files edited, brand-new files, commits since start — truthful template, no LLM numbers |
+| "undo task three" | Two-step: reports what would be discarded, then a spoken "confirm" restores tracked files and deletes only the untracked paths recorded at arm time; refuses committed work and >50 files |
+| "remind me in 20 minutes to X" / "set a timer for 5 minutes" | Transient systemd-run timer → speaks (`--force`, outranks voicemode) + phone push; word-numbers and clock times parse (`parse_when`) |
+| "what reminders do I have" / "cancel the X reminder" | Lists/cancels pending reminder units (records in `.voice/agents/reminders.jsonl`) |
 | "list projects" | Known projects (`~/.config/voicemode/projects` + learned from sessions) |
 | "voicemode off" / "be quiet" | Mute integrations / stop current speech |
 | anything else | Ignis answers in character |
+
+A dispatch that names NO project asks "Which project is that for?"
+instead of silently defaulting to tts-amd (2026-07-20: three other-repo
+tasks failed here and one agent invented a whole feature in the repo
+root). `IGNIS_DISPATCH_DEFAULT=<project>` restores the old default.
+Confirm-shaped phrases ("go ahead", "do it") clearing a pending
+elevation/undo additionally require STT confidence ≥ `IGNIS_CONFIRM_CONF`
+(-0.6) — a TV line at gray confidence can no longer elevate a job.
+The media/hallucination noise heuristic lives ONCE in
+`scripts/ignis_noise.py` (repetition, hotword salad, conf floor, and
+Whisper's own compression_ratio/no_speech_prob signals — knobs
+`IGNIS_NOISE_CONF/-COMP/-NO_SPEECH`); import it, never copy it.
 
 Infrastructure:
 
@@ -419,18 +435,18 @@ This repo runs inside an Ubuntu 22.04 distrobox container named `tts-amd`.
 # 2. Install Ollama with ROCm support
 ./scripts/ollama.sh install
 
-# 3. Fix PyTorch in the MioTTS venv to use ROCm instead of CUDA
+# 3. Fix PyTorch in the venv to use ROCm instead of CUDA
 ./scripts/ollama.sh fix-torch
 
 # 4. Install SNAC in the venv
-./scripts/dbox.sh run "/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python -m pip install snac"
+./scripts/dbox.sh run "/var/mnt/hdd/tts-amd/.venv/bin/python -m pip install snac"
 
 # 5. Create the ignis-orpheus model in Ollama
 ./scripts/ollama.sh start-ollama
 cd orpheus && ollama create ignis-orpheus -f Modelfile.ignis
 
 # 6. Voice pipeline extras
-MioTTS-Inference/.venv/bin/python -m pip install faster-whisper   # STT (in container)
+.venv/bin/python -m pip install faster-whisper   # STT (in container)
 OLLAMA_HOST=localhost:8000 ollama pull llama3.2:3b                # small local fallback
 OLLAMA_HOST=localhost:8000 ollama pull \
     hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M         # smart local model
@@ -447,15 +463,15 @@ OLLAMA_HOST=localhost:8000 ollama pull \
 ./speak "Hello world!"
 
 # Alternative: batch generation to WAV
-./scripts/dbox.sh run "cd /var/mnt/hdd/tts-amd && MioTTS-Inference/.venv/bin/python orpheus/run_orpheus.py \
+./scripts/dbox.sh run "cd /var/mnt/hdd/tts-amd && .venv/bin/python orpheus/run_orpheus.py \
     --text 'Hello world!' --voice ignis --output output.wav"
 ```
 
 ## Service Management
 
 ```bash
-./scripts/ollama.sh start    # Start all services (ollama + miotts + gradio)
-./scripts/ollama.sh stop     # Stop all services
+./scripts/ollama.sh start    # Start Ollama
+./scripts/ollama.sh stop     # Stop Ollama
 ./scripts/ollama.sh status   # Check what's running
 ./scripts/ollama.sh logs ollama   # Tail Ollama log
 ```
@@ -465,7 +481,7 @@ OLLAMA_HOST=localhost:8000 ollama pull \
 - **GPU:** AMD Radeon RX 9070 XT (RDNA4 / gfx1201) — natively supported by ROCm 7.2
 - No `HSA_OVERRIDE_GFX_VERSION` needed
 - The script unsets `HSA_OVERRIDE_GFX_VERSION` and `HIP_VISIBLE_DEVICES` before starting Ollama
-- MioTTS's Python venv uses ROCm PyTorch (`torch==2.12.0+rocm7.2`) — if `uv sync` replaces it with CUDA, run `./scripts/ollama.sh fix-torch`
+- The project venv (`.venv`) uses ROCm PyTorch (`torch==2.12.0+rocm7.2`) — if anything re-resolves dependencies and replaces it with CUDA, run `./scripts/ollama.sh fix-torch`
 - **Qwen+Orpheus coexistence**: the smart model's `num_gpu` is 24
   (`IGNIS_SMART_NUM_GPU` / `LOCAL_LLM_NUM_GPU`); 26 stopped fitting
   2026-07-17 and made the two models evict each other on every
@@ -500,6 +516,6 @@ OLLAMA_HOST=localhost:8000 ollama pull \
 | `scripts/claude-notification-hook.sh` | Claude Code Notification hook → agentspeak |
 | `scripts/install-voice.sh` | Idempotent installer for hooks/plugin/hotkey/ydotoold |
 | `scripts/validate-voice.sh` | Automated end-to-end validation |
-| `scripts/ollama.sh` | Manages Ollama + MioTTS + Gradio services |
+| `scripts/ollama.sh` | Manages the Ollama service |
 | `scripts/dbox.sh` | Manages the distrobox container |
-| `MioTTS-Inference/.venv/` | Python runtime (torch+ROCm, snac, faster-whisper) |
+| `.venv/` | Python runtime (torch+ROCm, snac, faster-whisper) |

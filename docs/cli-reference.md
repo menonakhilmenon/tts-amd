@@ -1,0 +1,394 @@
+# CLI reference
+
+Every command in the repo root, in the order you are likely to meet them.
+For the helper scripts under `scripts/`, see [scripts-reference.md](scripts-reference.md).
+
+All of these are bash, run `set -euo pipefail`, and resolve the repo through a
+`REPO_DIR` constant baked in at install time (see
+[installation.md § path relocation](installation.md#path-relocation)).
+`voicemode` is the only one that does not touch the repo at all.
+
+| Command | One line |
+|---|---|
+| [`speak`](#speak) | Say text aloud, optionally rewritten in the Ignis persona |
+| [`_speak_raw`](#_speak_raw) | Lowest-level TTS driver — text straight to audio |
+| [`ignisify`](#ignisify) | Rewrite text in Ignis's voice, then speak it |
+| [`listen`](#listen) | Record the mic, transcribe locally, deliver the text |
+| [`transcribe`](#transcribe) | Transcribe an audio file via the local STT daemon |
+| [`voice`](#voice) | Voice REPL against Claude Code or OpenCode |
+| [`voicemode`](#voicemode) | Global on/off switch for spoken agent replies |
+| [`ignis`](#ignis) | The master controller — routes spoken commands to intents |
+| [`agentspeak`](#agentspeak) | Condense an agent reply to 1–3 sentences and speak it |
+
+---
+
+## `speak`
+
+Front door for text-to-speech.
+
+```bash
+speak "Dinner is ready."                 # neutral synthesis
+speak --ignis "the build passed"         # rewritten in character first
+echo "some text" | speak                 # stdin also works
+```
+
+| Flag | Effect | Default |
+|---|---|---|
+| `-i`, `--ignis` | Rewrite through [`ignisify`](#ignisify) before synthesis | off |
+| `-s`, `--silent` | Send child stdout/stderr to `/dev/null` | **on** |
+| `-v`, `--verbose` | Show child output (execs the child, inherits its streams) | off |
+| `-h`, `--help` | Usage | — |
+| `--` | End of options | — |
+
+Text comes from the positional arguments (joined with spaces), or from stdin when
+there are no arguments and stdin is not a TTY. No arguments and a TTY prints usage
+and exits 1.
+
+Flags must come **before** the text — the parse loop breaks on the first non-flag token.
+
+Reads no environment variables.
+
+> Because `--silent` is the default, a broken TTS stack looks exactly like "nothing
+> happened". Reach for `-v` first when debugging.
+> `--ignis` adds a full LLM round-trip before any audio plays.
+
+---
+
+## `_speak_raw`
+
+The bottom of the TTS stack: makes sure Ollama and the SNAC decoder daemon are up,
+then pipes text into `orpheus/speak.py` inside the container. `speak` and
+`agentspeak` both end here. You rarely call it directly, but it is the right place
+to test when synthesis is broken.
+
+```bash
+_speak_raw "testing one two three"
+```
+
+No flags. Text from arguments or stdin; whitespace-only input exits 0 silently.
+
+What it does, in order:
+
+1. Probes `http://localhost:8000/api/tags`; if Ollama is not answering, runs
+   `scripts/ollama.sh start-ollama`.
+2. If `orpheus/.snac.sock` is absent, spawns the SNAC decoder daemon via
+   `scripts/dbox.sh run … speak.py serve`, logging to `orpheus/.snac-daemon.log`,
+   and waits for the socket for up to 30 s (60 × 0.5 s).
+3. Base64-encodes the text and hands it to `orpheus/speak.py` in the container,
+   which streams PCM to `paplay`.
+
+The base64 hop is deliberate: the text crosses two `sh -c` layers, where quoting
+used to be mangled and `$(...)` was a command-injection seam.
+
+Tunables live in `orpheus/speak.py`, not here — `ORPHEUS_FIRST_FRAMES` (3),
+`ORPHEUS_CTX_FRAMES` (4), `ORPHEUS_FADE_MS` (5), `ORPHEUS_STREAM_DUMP` (unset).
+See [configuration.md](configuration.md).
+
+**Requires:** the `tts-amd` container, `.venv`, the `ignis-orpheus`
+Ollama model, and a default sink that is actually draining — `speak.py` drops audio
+if the sink stalls (an unplugged HDMI output will do it).
+
+---
+
+## `ignisify`
+
+Rewrites arbitrary text into Ignis Scientia's speaking style with one LLM call, then
+execs `_speak_raw` on the result. This is what `speak --ignis` calls.
+
+```bash
+ignisify "the tests are green"
+```
+
+No flags at all, not even `-h`. Text from arguments or stdin.
+
+Uses the cloud path in `scripts/llm.sh` (OpenCode server on port 4096, model
+`LLM_MODEL`, default `zai-coding-plan/glm-5.1`). An empty model response is a hard
+error: `ERROR: Empty response from model`, exit 1.
+
+**Requires** a tool-less `oneshot` agent in `~/.config/opencode/opencode.jsonc`.
+Without it the default agent has bash available and has been observed running
+`./speak` itself, server-side. See
+[configuration.md § opencode](configuration.md#configopencodeopencodejsonc).
+
+---
+
+## `listen`
+
+Records the microphone, transcribes it locally, and delivers the transcript however
+you ask. This is the input half of every voice flow.
+
+```bash
+listen                                   # push-to-talk: record until Enter, print
+listen --toggle --type --notify          # what the Meta+Alt+V hotkey runs
+listen --copy                            # transcript onto the clipboard
+listen --exec "ignis --handle"           # hand the transcript to a command
+```
+
+| Flag | Effect |
+|---|---|
+| `--toggle` | Hotkey mode: first call starts recording, second stops and delivers |
+| `--type` | Type the transcript as keystrokes (`ydotool type`) |
+| `--copy` | Copy to the Wayland clipboard (`wl-copy`) |
+| `--notify` | Show it via `notify-send -a listen` |
+| `--stdout` | Print it — the implicit default when no other delivery flag is given |
+| `--exec "<cmd>"` | Run `<cmd> "<transcript>"` **detached** via `setsid -f` |
+| `-h`, `--help` | Usage |
+
+Delivery flags combine. Without `--toggle` it is interactive push-to-talk: it prints
+`🎙 Recording... press Enter to stop.` and blocks on `/dev/tty`.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LISTEN_NAME` | `record` | Namespaces the pidfile and WAV so two hotkeys do not trample each other. `record` → `.voice/last-recording.wav`; anything else → `.voice/<name>-recording.wav`. `ignis` sets this to `ignis`. |
+| `MIC_TARGET` | resolved via `wpctl inspect @DEFAULT_AUDIO_SOURCE@` | Numeric PipeWire node id for `pw-record --target` |
+| `MIC_PULSE_DEVICE` | unset | Capture with `parecord --device=` instead — the only way to record a sink monitor |
+| `YDOTOOL_SOCKET` | `/run/user/$(id -u)/.ydotool_socket` | Exported before `ydotool type` |
+
+Side effects on each recording start: `scripts/hush.sh` (barge-in — kills any active
+utterance and bumps `.voice/speak-epoch`) and `scripts/duck.sh on` (ducks other
+streams), with `duck.sh off` at the end.
+
+> **PipeWire capture needs a numeric node id.** Targeting by name, or letting the
+> stream autoconnect, records perfect silence with no error. This is why `listen`
+> resolves the id through `wpctl` first.
+>
+> **Dead-mic guard:** if the recorded WAV's peak sample is ≤ 5, `listen` refuses to
+> transcribe and tells you to replug the mic. This catches the Blue-mic firmware
+> wedge, and will occasionally false-positive on a genuinely very quiet recording.
+>
+> Stopping sends `SIGINT`, waits 2 s, then `SIGKILL` — a killed recorder can leave a
+> truncated WAV. `--exec` detaches, so errors in the handler go to `/dev/null` and
+> are invisible.
+
+---
+
+## `transcribe`
+
+Transcribes an audio file through the local STT daemon, starting the daemon in the
+container if it is not already up.
+
+```bash
+transcribe recording.wav
+transcribe recording.wav --json          # full response incl. confidence
+```
+
+The wrapper only checks that it got at least one argument, then execs
+`orpheus/transcribe.py`, which owns the real argument surface:
+
+| Argument | Effect | Default |
+|---|---|---|
+| `path` | Audio file to transcribe (required) | — |
+| `--socket` | Daemon socket | `orpheus/.stt.sock` |
+| `--model` | Whisper model size | `$STT_MODEL` or `small` |
+| `--language` | Language code | `en` |
+| `--json` | Print the whole JSON response, not just the text | off |
+| `--hotwords` | Extra comma-separated hotwords for this request | `""` |
+| `--source` | History tag. `cli` marks real dictation (mined for mishears); empty means test/eval replay and is excluded | `""` |
+| `serve` | Subcommand — run the daemon in the foreground: `serve [--socket] [--model] [--engine whisper\|parakeet]` | — |
+
+| Variable | Default | Effect |
+|---|---|---|
+| `STT_MODEL` | `small` | Whisper model size, passed into the daemon's environment at spawn |
+| `STT_ENGINE` | `whisper` | `whisper` (faster-whisper) or `parakeet` (sherpa-onnx) |
+| `STT_PARAKEET_DIR` | `models/stt/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8` | Where the Parakeet export lives |
+| `IGNIS_STT_FIX` | `1` | Set `0` to disable fuzzy vocabulary correction |
+
+Concurrency is handled with `flock -n` on `.voice/stt-spawn.lock`, so parallel
+`transcribe` calls cannot stack daemons that unlink each other's sockets. The daemon
+socket is polled for up to **120 s** on a cold start — the first call after boot
+loads the model and genuinely can take that long.
+
+> The daemon log lives in `.voice/stt-daemon.log`, is **append-only**, and is rotated
+> by `mv` rather than truncation. That is an ntfs3 workaround, not a style choice —
+> see [troubleshooting.md § ntfs3](troubleshooting.md#processes-are-stuck-in-uninterruptible-d-state-or-the-disk-wedges).
+>
+> The `parakeet` engine emits no per-word confidence, so every confidence-based noise
+> gate downstream fails open. Keep `whisper` unless you have measured otherwise.
+
+---
+
+## `voice`
+
+A voice REPL against a coding agent: you speak, the agent works, you hear a summary.
+
+```bash
+voice                                    # Claude Code, mic in, speech out
+voice --agent opencode
+voice --type                             # typed input, spoken replies
+voice --once "what changed in this repo"
+```
+
+| Flag | Effect | Default |
+|---|---|---|
+| `--agent <claude\|opencode>` | Backend | `claude` |
+| `--model <model>` | Model override, in the agent's own format | unset |
+| `--plain` | Neutral summaries instead of the Ignis persona | persona on |
+| `--no-speak` | Print replies, never speak | speaking on |
+| `--type` | Typed input instead of the mic | mic |
+| `--once "<text>"` | Handle one input and exit | unset |
+| `-h`, `--help` | Usage | — |
+
+Say or type `quit`, `exit`, or `goodbye` to leave.
+
+Session continuity is kept in memory for the life of the REPL: Claude sessions come
+back via `--resume <session_id>`, OpenCode sessions are recovered by filtering
+`opencode session list` on the `voice-repl` title.
+
+> Claude is invoked with `--settings '{"disableAllHooks":true}'` and OpenCode with
+> `--pure`. Both are load-bearing: without them the machine's global Stop hook would
+> speak every reply a second time.
+>
+> Agent stderr is discarded, so an authentication failure surfaces only as
+> `(claude call failed)`.
+
+---
+
+## `voicemode`
+
+The global kill switch for spoken agent replies. Honoured by `agentspeak` and every
+hook and plugin integration.
+
+```bash
+voicemode on
+voicemode off
+voicemode status      # also the default with no argument
+```
+
+State is a single zero-byte file, `~/.config/voicemode/enabled` — its *existence* is
+the entire state. The file does not exist until something creates it, so a manual or
+partial install starts **off**. A full `./install.sh` run turns it on for you as the
+last step of its host-integration stage.
+
+Note that this gates less than the name suggests. `agentspeak --force` bypasses it, and
+most of Ignis's own speech uses `--force` — status reports, chat replies, dispatch
+acknowledgements, job completions and reminders all still speak with voicemode off. What
+it silences is the hook-and-plugin path: Claude Code and OpenCode replies reading
+themselves aloud.
+
+The only command here that does not depend on the repo path.
+
+---
+
+## `ignis`
+
+The master controller. Routes freely-phrased spoken commands to intents — status
+reports, dispatching work to coding agents, follow-ups, reminders, memory. Bound to
+**Meta+Alt+I** by the installer, and normally running as the hands-free service.
+
+```bash
+ignis                                    # voice REPL
+ignis --once "status report"             # one command — best for testing
+ignis --route "have claude fix the tests" # show the routing decision, do nothing
+ignis --handsfree                        # wake-word daemon in the foreground
+```
+
+Only `$1` is inspected, so these are mutually exclusive:
+
+| Flag | Effect |
+|---|---|
+| *(none)* | Voice REPL; `dismissed`/`quit`/`exit`/`goodbye` ends it |
+| `--type` | Typed REPL, mic-less |
+| `--once "<text>"` | Handle one command and exit |
+| `--route "<text>"` | Print the routing decision without acting |
+| `--toggle` | Hotkey mode — `listen --toggle --notify --exec "ignis --handle"` |
+| `--handle "<text>"` | Internal: handle text, log to `.voice/ignis.log`, notify, always exit 0 |
+| `--handsfree` | Run the wake-word + VAD loop in the foreground |
+| `--dream` | Nightly memory consolidation pass |
+| `--memory` | Print the current memory block |
+| `--recall "<query>"` | Query long-term memory |
+| `-h`, `--help` | Usage |
+
+It sets `LISTEN_NAME=ignis` for its own recordings so they do not collide with plain
+dictation. The intents themselves live in `scripts/ignis-ctl.py`; memory in
+`scripts/ignis_memory.py`; the hands-free loop in `scripts/ignis-handsfree.py`. All
+their tunables are catalogued in [configuration.md](configuration.md).
+
+> `--once` is the fastest way to test a change without speaking to the machine.
+>
+> `--dream` and `--recall` need `nomic-embed-text` pulled in Ollama.
+>
+> The REPL's error message points at `.voice/ignis.log`, but only `--handle`
+> actually redirects stderr there.
+
+---
+
+## `agentspeak`
+
+Takes an agent's reply, condenses it to 1–3 spoken sentences with one LLM call, and
+speaks it. Serialized behind a lock, gated by `voicemode`. This is what every hook
+and plugin calls.
+
+```bash
+agentspeak "long agent reply text"
+agentspeak --raw "speak this verbatim"
+agentspeak --force --ttl 10 --source claude "…"
+```
+
+| Flag | Effect | Default |
+|---|---|---|
+| `--plain` | Neutral professional summary, no persona | persona on |
+| `--raw` | Skip the LLM, speak verbatim | off |
+| `--force` | Ignore the `voicemode` kill switch | off |
+| `--ttl <seconds>` | Discard if it waited longer than N seconds for the lock | `0` (never expire) |
+| `--source <name>` | Names the agent in the prompt and the log | `the agent` |
+| `-h`, `--help` | Usage | — |
+| `--` | End of options | — |
+
+Summarization tries the **local** model first (`LOCAL_LLM_MODEL`, Qwen3-30B on
+Ollama) and falls back to the cloud model (`LLM_MODEL`) only if that fails. If both
+fail it still speaks a canned line — *"The agent has finished its task. Do have a
+look when you can."* — rather than going silent.
+
+Input over 6000 characters is truncated head+tail with a `[... middle truncated ...]`
+marker. Leading and trailing double quotes are stripped from the summary, because
+small local models like to wrap their answers in them.
+
+State it owns:
+
+| Path | Role |
+|---|---|
+| `.voice/speak.lock` | One utterance at a time; 120 s maximum wait |
+| `.voice/speak-lock-holder` | Timestamp, pid and first 80 chars of the holder, so a lock timeout can name the culprit |
+| `.voice/speak-epoch` | Barge-in epoch — captured at enqueue, re-checked under the lock |
+| `.voice/speak-debug.log` | `_speak_raw` output, return codes, discard reasons |
+| `.voice/agentspeak.log` | Every spoken summary |
+
+> Silent no-op when voicemode is off and `--force` is not passed — exit 0, no
+> message. This is the single most common "why is it not talking" cause. Note that
+> the controller passes `--force` on nearly every reply, so this bites hook-driven
+> speech far more often than it bites Ignis himself.
+>
+> The `9>&-` when calling `_speak_raw` is load-bearing: daemons auto-started
+> downstream used to inherit the lock file descriptor and hold the speech lock
+> forever.
+>
+> `--ttl` exists because the 120 s lock wait can otherwise stall a hook. Acks and
+> murmurs, which are only worth hearing *now*, always pass one.
+
+---
+
+## How they fit together
+
+```
+speak ──┬─► ignisify ──► llm.sh (opencode :4096) ──┐
+        └──────────────────────────────────────────┴─► _speak_raw ──► orpheus/speak.py ──► paplay
+
+listen ──► hush.sh, duck.sh ──► transcribe ──► orpheus/transcribe.py (daemon)
+
+voice  ──► listen ──► claude | opencode ──► agentspeak
+ignis  ──► listen ──► ignis-ctl.py ──► agentspeak / ignis-job.sh / ignis_memory.py
+
+agentspeak ──► llm.sh (ollama :8000, then opencode :4096) ──► duck.sh ──► _speak_raw
+voicemode  ──► ~/.config/voicemode/enabled  (read by agentspeak and every hook)
+```
+
+| Port | Service |
+|---|---|
+| 8000 | Ollama — note, **not** the default 11434 |
+| 4096 | OpenCode server |
+
+| Socket | Purpose |
+|---|---|
+| `orpheus/.snac.sock` | SNAC audio decoder daemon |
+| `orpheus/.stt.sock` | Speech-to-text daemon |
+| `/run/user/<uid>/.ydotool_socket` | Keystroke injection |

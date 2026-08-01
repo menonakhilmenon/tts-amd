@@ -1,5 +1,14 @@
 # Reproducing the Ignis Voice Stack from a Fresh Clone
 
+> **Start with [`docs/installation.md`](docs/installation.md) instead.** A fresh
+> clone is installed with `./install.sh`, which does everything below in the
+> right order, checks prerequisites first, and rewrites the hardcoded repo path
+> so the clone location no longer has to match.
+>
+> This file remains the **disaster-recovery** reference: §1 lists what is not in
+> git and must be backed up, and §8 covers rebuilding the voice weights. The
+> rest is kept as the manual, step-by-step account of the same install.
+
 Everything needed to rebuild the complete project — Orpheus TTS with the
 Ignis fine-tuned voice, local STT, the hands-free wake-word loop, the
 Ignis master controller, and all coding-agent integrations — on a fresh
@@ -47,23 +56,25 @@ Minimal backup set for a full restore:
   stuck on ntfs3: never open files with O_TRUNC from concurrent
   processes — append instead.
 
-**Ports used**: 8000 (Ollama — *not* the default 11434), 8001 (MioTTS
-API), 7860 (Gradio, optional), 4096 (opencode server).
+**Ports used**: 8000 (Ollama — *not* the default 11434), 4096 (opencode
+server).
 
 ---
 
 ## 3. Clone — the path is load-bearing
 
-Every script hardcodes `REPO_DIR=/var/mnt/hdd/tts-amd`. Clone to exactly
-that path (or sed the constant across `scripts/`, `transcribe`,
-`agentspeak`, `listen`, `speak`, `_speak_raw`, `ignis`, `voice`,
-`orpheus/Modelfile.ignis` — the path appears in ~30 files):
+Every script hardcodes `REPO_DIR=/var/mnt/hdd/tts-amd`; the literal appears
+in ~65 tracked files, including `orpheus/Modelfile.ignis`, `distrobox.ini`
+and the systemd unit templates inside the installers.
+
+`./install.sh --stage relocate` rewrites it to wherever you cloned, so you
+no longer have to match this path. Do that instead of the manual sed. The
+rest of this section describes the original fixed-path layout.
 
 ```bash
 sudo mkdir -p /var/mnt/hdd && sudo chown $USER /var/mnt/hdd
 git clone <remote> /var/mnt/hdd/tts-amd
-cd /var/mnt/hdd/tts-amd
-git submodule update --init          # MioTTS-Inference (Aratako/MioTTS-Inference)
+cd /var/mnt/hdd/tts-amd               # no submodules — a plain clone is complete
 ```
 
 Now restore the backed-up artifacts from §1: the `*.gguf` files into
@@ -85,19 +96,23 @@ created on demand by the scripts — no manual mkdirs needed.
 
 ### Python venv (inside the container)
 
-The venv lives at `MioTTS-Inference/.venv` and is referenced by that
-path everywhere. There is no requirements file — install imperatively:
+The venv lives at the repo root, `.venv`, and is referenced by that path
+everywhere. (It used to sit one level down, inside a vendored submodule;
+older notes and backups may still show it there.)
 
 ```bash
 ./scripts/dbox.sh enter
-cd MioTTS-Inference && uv venv && uv sync        # or follow that repo's README
+cd /var/mnt/hdd/tts-amd
+uv venv --python 3.12                            # pin the interpreter — the
+                                                 # container's system python is
+                                                 # 3.10 and this stack wants 3.12
+.venv/bin/python -m pip install -r requirements/runtime.txt
 ./scripts/ollama.sh fix-torch                    # replace CUDA torch with
                                                  # torch==2.12.0+rocm7.2 wheels
-MioTTS-Inference/.venv/bin/python -m pip install snac faster-whisper
 ```
 
-`fix-torch` exists because `uv sync` restores CUDA torch — rerun it any
-time the venv is rebuilt. SNAC weights (`hubertsiuzdak/snac_24khz`) and
+`fix-torch` exists because installing `snac` drags in the CUDA torch build
+from PyPI — rerun it any time the venv is rebuilt. SNAC weights (`hubertsiuzdak/snac_24khz`) and
 the faster-whisper `small` model download themselves on first use.
 
 ---
@@ -107,8 +122,7 @@ the faster-whisper `small` model download themselves on first use.
 ```bash
 ./scripts/ollama.sh install          # Ollama v0.24.0 + ROCm runtime into
                                      # ~/.local/bin + ~/.local/lib/ollama
-./scripts/ollama.sh start            # serves on PORT 8000, OLLAMA_KEEP_ALIVE=24h;
-                                     # also starts MioTTS API (8001)
+./scripts/ollama.sh start            # serves on PORT 8000, OLLAMA_KEEP_ALIVE=24h
 ```
 
 Pull/create every model (note `OLLAMA_HOST` — port 8000):
@@ -140,10 +154,12 @@ Ignis's voice (Ollama token generation → SNAC decode → paplay).
                                       #   Meta+Alt+V (listen) / Meta+Alt+I (ignis),
                                       #   ~/.config/voicemode/projects seed, voicemode on
 ./scripts/install-opencode-service.sh # opencode-server.service (port 4096) + health timer
-./scripts/install-voicestack-service.sh # ignis-voicestack.service: ollama + MioTTS at boot
+./scripts/install-voicestack-service.sh # ignis-voicestack.service: ollama at boot
 ./scripts/install-handsfree.sh        # ignis-handsfree.service (wake word + VAD loop,
                                       #   echo-cancel barge-in; ordered after voicestack)
 ./scripts/install-dream-timer.sh      # ignis-dream.timer (03:30 nightly memory consolidation)
+./scripts/install-bench-timer.sh      # ignis-bench.timer (hourly latency tripwire; install
+                                      #   LAST — it exercises everything above)
 ```
 
 Claude Code sessions started *before* `install-voice.sh` keep their old
@@ -219,7 +235,7 @@ systemctl --user status opencode-server ignis-handsfree ydotoold
 Then say "Ignis, status report" out loud.
 
 **Boot note**: `ignis-voicestack.service` (installed above) brings
-ollama + MioTTS up at login with retries, and hands-free orders itself
+ollama up at login with retries, and hands-free orders itself
 after it — reboots need no manual steps. **Warm reboots wedge the Blue
 mic** (no power cut; see §2): hands-free will log "mic delivers NO
 frames" and push a phone alert — replug the cable at the mic end.
@@ -254,8 +270,7 @@ before deployment.
 
 | Piece | Runs | Started by |
 |---|---|---|
-| Ollama (ignis-orpheus + Qwen3-30B + embeddings), port 8000 | container | `./scripts/ollama.sh start` (manual after boot) |
-| MioTTS API, port 8001 | container | same |
+| Ollama (ignis-orpheus + Qwen3-30B + embeddings), port 8000 | **host** (`~/.local/bin/ollama serve`, not the container) | `./scripts/ollama.sh start` (or `ignis-voicestack.service` at login) |
 | SNAC decode daemon (`orpheus/.snac.sock`) | container | lazily by `_speak_raw` |
 | STT daemon (`orpheus/.stt.sock`, faster-whisper small, CPU int8) | container | lazily by `./transcribe` (flock-serialized) |
 | opencode server, port 4096 | host, systemd user | `opencode-server.service` (auto) |
