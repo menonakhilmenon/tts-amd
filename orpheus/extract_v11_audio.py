@@ -13,6 +13,7 @@ Usage: extract_v11_audio.py [--filter SUBSTR] [--limit N]
 import os
 import sys
 import csv
+import shutil
 import subprocess
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -23,7 +24,10 @@ INDEX = os.path.join(BASE, "earc_audio_index.tsv")
 RAW_DIR = os.path.join(BASE, "raw_banks")
 WAV_DIR = os.path.join(BASE, "wav")
 MANIFEST = os.path.join(BASE, "decode_manifest.tsv")
-VGMSTREAM = "/home/akhil/.claude/jobs/edcb4da8/tmp/vgmstream-cli"
+# Point this at your own vgmstream-cli build: either put it on $PATH or set
+# VGMSTREAM_CLI. It is not vendored here — build it from
+# https://github.com/vgmstream/vgmstream, or install your distribution's package.
+VGMSTREAM = os.environ.get("VGMSTREAM_CLI") or shutil.which("vgmstream-cli") or "vgmstream-cli"
 
 LANG_DIRS = {"jp", "de", "fr", "ru", "es", "it", "br", "mx", "ko", "tc",
              "sc", "sl", "tl", "cn", "hk"}

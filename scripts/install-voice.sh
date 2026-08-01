@@ -50,6 +50,7 @@ systemctl --user enable --now ydotoold.service
 echo "   service active: $(systemctl --user is-active ydotoold.service)"
 
 echo "== KDE global hotkey (Meta+Alt+V -> listen --toggle --type --notify)"
+mkdir -p "${HOME}/.local/share/applications"
 cat > "${HOME}/.local/share/applications/net.local.voice-listen.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -61,8 +62,15 @@ NoDisplay=true
 StartupNotify=false
 Terminal=false
 EOF
-kbuildsycoca6 2>/dev/null || true
-echo "   desktop file written; shortcut registers live via ksycoca"
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+    kbuildsycoca6 2>/dev/null || true
+    echo "   desktop file written; shortcut registers live via ksycoca"
+else
+    echo "   WARNING: kbuildsycoca6 not found -- this is not KDE, so X-KDE-Shortcuts"
+    echo "            is ignored and NO hotkey was registered. Bind the Exec= line"
+    echo "            above in your desktop's own shortcut settings."
+    echo "            See docs/installation.md#hotkeys-on-non-kde-desktops"
+fi
 
 echo "== KDE global hotkey (Meta+Alt+I -> ignis --toggle)"
 cat > "${HOME}/.local/share/applications/net.local.ignis.desktop" <<EOF
@@ -76,8 +84,15 @@ NoDisplay=true
 StartupNotify=false
 Terminal=false
 EOF
-kbuildsycoca6 2>/dev/null || true
-echo "   desktop file written; shortcut registers live via ksycoca"
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+    kbuildsycoca6 2>/dev/null || true
+    echo "   desktop file written; shortcut registers live via ksycoca"
+else
+    echo "   WARNING: kbuildsycoca6 not found -- this is not KDE, so X-KDE-Shortcuts"
+    echo "            is ignored and NO hotkey was registered. Bind the Exec= line"
+    echo "            above in your desktop's own shortcut settings."
+    echo "            See docs/installation.md#hotkeys-on-non-kde-desktops"
+fi
 
 echo "== Ignis controller state"
 mkdir -p "${REPO_DIR}/.voice/agents/registry" "${REPO_DIR}/.voice/agents/jobs"

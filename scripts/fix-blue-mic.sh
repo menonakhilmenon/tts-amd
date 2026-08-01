@@ -14,7 +14,15 @@ export PATH="$PATH:/home/linuxbrew/.linuxbrew/bin"
 
 VID="046d"
 PID="0ab7"
-DESKTOP_USER="${SUDO_USER:-akhil}"
+# Whose PipeWire session to verify capture against. sudo sets SUDO_USER; if this
+# was invoked some other way, name the desktop user explicitly:
+#   DESKTOP_USER=alice scripts/fix-blue-mic.sh
+DESKTOP_USER="${DESKTOP_USER:-${SUDO_USER:-}}"
+if [ -z "$DESKTOP_USER" ]; then
+    echo "error: cannot tell which desktop user to test capture as." >&2
+    echo "       run this with sudo, or set DESKTOP_USER=<your-username>." >&2
+    exit 1
+fi
 DESKTOP_UID="$(id -u "$DESKTOP_USER")"
 
 if [ "$(id -u)" -ne 0 ]; then
