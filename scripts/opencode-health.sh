@@ -16,6 +16,9 @@ LOG="/var/mnt/hdd/tts-amd/.voice/opencode-health.log"
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$1" >> "$LOG"; }
 
+# Rotate by rename, never truncate (ntfs3); one previous generation.
+[ "$(stat -c%s "$LOG" 2>/dev/null || echo 0)" -gt 2000000 ] && mv -f "$LOG" "$LOG.1" 2>/dev/null || true
+
 # Piggyback: reconcile zombie registry records every run (cheap; before
 # the early-exit restart paths so it always happens).
 bash /var/mnt/hdd/tts-amd/scripts/agent-registry.sh sweep 2>/dev/null || true

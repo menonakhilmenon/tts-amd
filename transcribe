@@ -6,7 +6,7 @@ set -euo pipefail
 
 REPO_DIR="/var/mnt/hdd/tts-amd"
 SOCKET="${REPO_DIR}/orpheus/.stt.sock"
-PYTHON="${REPO_DIR}/MioTTS-Inference/.venv/bin/python"
+PYTHON="${REPO_DIR}/.venv/bin/python"
 STT_PY="${REPO_DIR}/orpheus/transcribe.py"
 STT_MODEL="${STT_MODEL:-small}"
 # "whisper" (default) or "parakeet" — see ENGINE_DEFAULT in transcribe.py.
@@ -17,6 +17,8 @@ STT_ENGINE="${STT_ENGINE:-whisper}"
 # The log is append-only for the same reason — never truncate on ntfs3.
 SPAWN_LOCK="${REPO_DIR}/.voice/stt-spawn.lock"
 STT_LOG="${REPO_DIR}/.voice/stt-daemon.log"
+# Rotate by rename, never truncate (ntfs3); one previous generation.
+[ "$(stat -c%s "$STT_LOG" 2>/dev/null || echo 0)" -gt 2000000 ] && mv -f "$STT_LOG" "$STT_LOG.1" 2>/dev/null || true
 
 check_daemon() {
     /usr/bin/python3 - "$SOCKET" <<'EOF' 2>/dev/null

@@ -8,7 +8,7 @@ models RELATIVE to each other — re-check the winner against a real voice
 before trusting absolute numbers.
 
 Run inside the container venv:
-  dbox.sh run "MioTTS-Inference/.venv/bin/python scripts/stt-eval.py [--render] [--dir DIR]"
+  dbox.sh run ".venv/bin/python scripts/stt-eval.py [--render] [--dir DIR]"
 --render (re)generates missing eval clips via orpheus/speak.py; omit to
 reuse existing clips. --dir scores a different clip directory (e.g.
 .voice/stt-eval-real from record-eval-set.sh) against the same
@@ -23,7 +23,7 @@ import time
 REPO = "/var/mnt/hdd/tts-amd"
 CLIP_DIR = os.path.join(REPO, ".voice", "stt-eval")
 SPEAK = os.path.join(REPO, "orpheus", "speak.py")
-VENV_PY = os.path.join(REPO, "MioTTS-Inference", ".venv", "bin", "python")
+VENV_PY = os.path.join(REPO, ".venv", "bin", "python")
 
 # Command-shaped sentences over the live vocabulary (agents, projects,
 # codenames, controller verbs) plus plain-speech controls. Shared with
@@ -83,8 +83,17 @@ def main():
     hot = build_hotwords("")
     print("%d clips, hotwords: %s...\n" % (len(clips), hot[:60]))
 
+    # Vocab recall: did the special words survive? Corpus WER hides
+    # exactly what matters — one mangled codename in a 12-word sentence
+    # is 8% WER but 100% command failure. Terms are the production
+    # hotword list, matched as substrings of the normalized texts
+    # (norm strips the hyphen in tts-amd etc.).
+    terms = sorted({norm(t) for t in hot.split(",")} - {""})
+
+    from collections import Counter
     from faster_whisper import WhisperModel
-    print("%-18s %8s %8s   %s" % ("model", "WER", "s/clip", "worst clip"))
+    print("%-18s %8s %8s %8s   %s"
+          % ("model", "WER", "vocab", "s/clip", "worst clip"))
     for name in MODELS:
         try:
             m = WhisperModel(name, device="cpu", compute_type="int8")
@@ -95,20 +104,34 @@ def main():
         list(m.transcribe(clips[0][0], language="en", beam_size=5,
                           hotwords=hot)[0])
         total_w, total_t, worst = 0.0, 0.0, ("", 0.0)
+        v_hits, v_all, missed = 0, 0, Counter()
         for path, ref in clips:
             t0 = time.time()
             segs, _ = m.transcribe(path, language="en", beam_size=5,
                                    hotwords=hot)
             hyp = " ".join(s.text for s in segs).strip()
             dt = time.time() - t0
-            w = wer(norm(ref), norm(hyp))
+            nref, nhyp = norm(ref), norm(hyp)
+            w = wer(nref, nhyp)
             total_w += w
             total_t += dt
+            for t in terms:
+                if t in nref:
+                    v_all += 1
+                    if t in nhyp:
+                        v_hits += 1
+                    else:
+                        missed[t] += 1
             if w > worst[1]:
                 worst = ("%s -> %s" % (ref[:34], hyp[:44]), w)
         n = len(clips)
-        print("%-18s %7.1f%% %7.2fs   %s" % (name, 100 * total_w / n,
-                                             total_t / n, worst[0]))
+        recall = "%.0f%%" % (100 * v_hits / v_all) if v_all else "n/a"
+        print("%-18s %7.1f%% %8s %7.2fs   %s"
+              % (name, 100 * total_w / n, recall, total_t / n, worst[0]))
+        if missed:
+            print("%-18s missed vocab: %s"
+                  % ("", ", ".join("%s x%d" % kv
+                                   for kv in missed.most_common(5))))
         del m
 
 

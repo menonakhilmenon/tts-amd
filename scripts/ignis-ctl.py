@@ -147,8 +147,9 @@ GREETING = re.compile(
     re.I)
 
 INTENTS = {"status", "dispatch", "send", "read", "stop", "diff",
-           "reminder", "undo",
+           "reminder", "reminders", "undo",
            "projects", "voicemode", "silence", "chat", "confirm"}
+REMINDERS_FILE = os.path.join(AGENTS_DIR, "reminders.jsonl")
 PENDING = os.path.join(AGENTS_DIR, "pending.json")
 
 ROUTER_SCHEMA = {
@@ -159,7 +160,8 @@ ROUTER_SCHEMA = {
         "project": {"type": ["string", "null"]},
         "target": {"type": ["string", "null"]},
         "instruction": {"type": ["string", "null"]},
-        "setting": {"type": ["string", "null"], "enum": ["on", "off", None]},
+        "setting": {"type": ["string", "null"],
+                    "enum": ["on", "off", "cancel", None]},
         "text": {"type": ["string", "null"]},
         "when": {"type": ["string", "null"]},
         "elevated": {"type": ["boolean", "null"]},
@@ -177,6 +179,7 @@ Intents:
 - "diff": what a task CHANGED on disk — files touched, edits, commits ("what did task three change", "what files did it touch", "show me the diff"). Fields: target.
 - "undo": throw away / revert a task's changes ("undo task three", "revert what Rydia did"). Fields: target. NOT for stopping a running task (that is "stop").
 - "reminder": remind or timer at a future time ("remind me in 20 minutes to stretch", "set a timer for five minutes"). Fields: when (the time phrase VERBATIM, e.g. "in 20 minutes", "at 6 pm"), text (what to say, null for a bare timer).
+- "reminders": list pending reminders, or cancel one/all. Fields: setting ("cancel" to cancel, null to list), target (which reminder by its words, "all", or null).
 - "stop": stop/cancel/kill a task. Fields: target.
 - "projects": list known projects.
 - "voicemode": mute/unmute spoken agent replies. Fields: setting ("on"/"off").
@@ -197,6 +200,9 @@ Examples:
 "remind me in 20 minutes to stretch" -> {"intent":"reminder","when":"in 20 minutes","text":"stretch"}
 "set a timer for five minutes" -> {"intent":"reminder","when":"in five minutes","text":null}
 "remind me at 6 pm to check the oven" -> {"intent":"reminder","when":"at 6 pm","text":"check the oven"}
+"what reminders do i have" -> {"intent":"reminders"}
+"cancel the stretch reminder" -> {"intent":"reminders","setting":"cancel","target":"stretch"}
+"cancel all reminders" -> {"intent":"reminders","setting":"cancel","target":"all"}
 "cancel the opencode task" -> {"intent":"stop","target":"opencode"}
 "stop task three" -> {"intent":"stop","target":"task three"}
 "what projects do you know" -> {"intent":"projects"}
@@ -1396,13 +1402,17 @@ def do_reminder(intent):
                 "minutes' or 'at six pm'.")
     secs = max(10, min(secs, 86400))
     say = text or "this is the reminder you asked for."
-    due = time.strftime("%H:%M", time.localtime(time.time() + secs))
+    due_ts = int(time.time() + secs)
+    due = time.strftime("%H:%M", time.localtime(due_ts))
+    unit = "ignis-reminder-%d" % int(time.time() * 1000 % 10**9)
     try:
         # systemd-run passes argv straight through — no shell layer, no
         # quoting seam (the _speak_raw lesson). --collect reaps the
-        # transient units so they never accumulate.
+        # transient units so they never accumulate; the explicit unit
+        # name makes list/cancel possible.
         subprocess.run(
             ["systemd-run", "--user", "--collect", "--quiet",
+             "--unit", unit,
              "--on-active=%d" % secs,
              "--timer-property=AccuracySec=1s",
              os.path.join(REPO, "scripts", "ignis-remind.sh"), say],
@@ -1410,11 +1420,81 @@ def do_reminder(intent):
     except Exception as e:
         log("reminder scheduling failed: %s" % e)
         return "I could not schedule that — systemd declined the timer."
-    log("reminder set +%ds: %r" % (secs, say[:80]))
+    try:
+        with open(REMINDERS_FILE, "a") as f:
+            f.write(json.dumps({"unit": unit, "text": say,
+                                "due": due_ts}) + "\n")
+    except OSError:
+        pass
+    log("reminder set +%ds (%s): %r" % (secs, unit, say[:80]))
     if secs < 3600:
         return "Very good — %d minutes from now: %s" % (
             max(1, round(secs / 60)), say)
     return "Very good — at %s: %s" % (due, say)
+
+
+def active_reminders():
+    """Pending reminders: records whose transient timer still exists.
+    The jsonl is append-only (ntfs3); dead entries are simply skipped,
+    and the file is tiny — no compaction needed."""
+    recs = []
+    try:
+        seen = set()
+        for line in open(REMINDERS_FILE):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("unit") and r["unit"] not in seen:
+                seen.add(r["unit"])
+                recs.append(r)
+    except OSError:
+        return []
+    out = []
+    for r in recs:
+        if r.get("due", 0) < time.time() - 5:
+            continue
+        try:
+            st = subprocess.run(
+                ["systemctl", "--user", "is-active", r["unit"] + ".timer"],
+                capture_output=True, text=True, timeout=5)
+            if st.stdout.strip() in ("active", "activating"):
+                out.append(r)
+        except Exception:
+            pass
+    return sorted(out, key=lambda r: r.get("due", 0))
+
+
+def do_reminders(intent):
+    """List or cancel pending reminders."""
+    active = active_reminders()
+    if intent.get("setting") != "cancel":
+        if not active:
+            return "No reminders pending."
+        parts = ["at %s, %s" % (time.strftime(
+            "%H:%M", time.localtime(r["due"])), r["text"]) for r in active]
+        return "%d reminder%s pending: %s." % (
+            len(active), "s" if len(active) != 1 else "", "; ".join(parts))
+    if not active:
+        return "There is nothing to cancel — no reminders pending."
+    target = (intent.get("target") or "all").lower()
+    if target in ("all", "everything", "them all", ""):
+        victims = active
+    else:
+        want = set(norm(target))
+        victims = [r for r in active if want & set(norm(r["text"]))]
+        if not victims:
+            return ("No pending reminder matches %r. Say 'cancel all "
+                    "reminders' to clear the lot." % target)
+    for r in victims:
+        for suffix in (".timer", ".service"):
+            subprocess.run(["systemctl", "--user", "stop",
+                            r["unit"] + suffix],
+                           capture_output=True, timeout=5)
+        log("reminder cancelled (%s): %r" % (r["unit"], r["text"][:60]))
+    if len(victims) == 1:
+        return "Cancelled: %s." % victims[0]["text"]
+    return "Cancelled %d reminders." % len(victims)
 
 
 def do_diff(intent):
@@ -1914,6 +1994,8 @@ def handle(text, do_speak=True):
         reply = do_undo(intent)
     elif kind == "reminder":
         reply = do_reminder(intent)
+    elif kind == "reminders":
+        reply = do_reminders(intent)
     elif kind == "projects":
         reply = do_projects()
     elif kind == "voicemode":
@@ -1976,6 +2058,10 @@ def main(argv):
     elif cmd == "parse-when":
         secs = parse_when(args[0] if args else "")
         print(-1 if secs is None else secs)
+    elif cmd == "reminders":
+        print(do_reminders({"intent": "reminders",
+                            "setting": args[0] if args else None,
+                            "target": args[1] if len(args) > 1 else None}))
     elif cmd == "jobs":
         print(json.dumps(load_jobs(), indent=1))
     elif cmd == "status":

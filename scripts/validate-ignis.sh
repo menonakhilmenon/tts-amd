@@ -207,6 +207,25 @@ S="$(python3 "$CTL" parse-when "at 6 pm")"
 { [ "$S" -gt 0 ] && [ "$S" -le 86400 ]; } || R="at-6pm"
 if [ "$R" = "ok" ]; then ok "reminder-parse"; else bad "reminder-parse" "$R"; fi
 
+# Set -> list -> cancel round-trip on a real transient unit (10 min out,
+# cancelled immediately — nothing survives the test).
+R="$(python3 - "$CTL" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ctl", sys.argv[1])
+ctl = importlib.util.module_from_spec(spec); spec.loader.exec_module(ctl)
+a = ctl.do_reminder({"when": "in 10 minutes", "text": "validate suite ping"})
+b = ctl.do_reminders({})
+c = ctl.do_reminders({"setting": "cancel", "target": "validate suite"})
+d = ctl.do_reminders({})
+assert "10 minutes" in a, a
+assert "validate suite ping" in b and "pending" in b, b
+assert "Cancelled" in c, c
+assert d == "No reminders pending.", d
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "reminder-cycle"; else bad "reminder-cycle" "$R"; fi
+
 say "Diff intent (what a task changed, straight from git)"
 DDIR="$(mktemp -d /tmp/ignis-validate-diff-XXXXXX)"
 git -C "$DDIR" init -q
@@ -276,7 +295,7 @@ if [ -z "$OUT" ]; then ok "conf-env-gate"; else bad "conf-env-gate" "$OUT"; fi
 # handsfree looks_like_noise(): repetition and low STT confidence are noise;
 # a normal command at normal confidence is not. Same venv the service uses
 # (host python3 lacks numpy).
-R="$("${REPO_DIR}/MioTTS-Inference/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
+R="$("${REPO_DIR}/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location(
     "hf", sys.argv[1] + "/scripts/ignis-handsfree.py")
@@ -306,7 +325,7 @@ if [ "$R" = "ok" ]; then ok "noise-heuristic"; else bad "noise-heuristic" "$R"; 
 # Post-ASR vocab correction (2026-07-25, Parakeet engine prep): mangled
 # hotword forms map back to canonical spelling, aliases cover what
 # character fuzz can't, and plain speech is never touched.
-R="$("${REPO_DIR}/MioTTS-Inference/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
+R="$("${REPO_DIR}/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
 import importlib.util, sys
 sys.path.insert(0, sys.argv[1] + "/orpheus")
 spec = importlib.util.spec_from_file_location(
@@ -336,7 +355,7 @@ if [ "$R" = "ok" ]; then ok "fix-vocab"; else bad "fix-vocab" "$R"; fi
 # Gray-band wake demotion (2026-07-20): coherent media lines that clear every
 # noise gate ("Ignis, that's a good one." conf -0.791) must fall back to a
 # bare "Sir?" confirm while media chatter is audible — and ONLY then.
-R="$("${REPO_DIR}/MioTTS-Inference/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
+R="$("${REPO_DIR}/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location(
     "hf", sys.argv[1] + "/scripts/ignis-handsfree.py")

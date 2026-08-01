@@ -17,6 +17,8 @@ MSG="${2:-}"
 [ -n "$MSG" ] || exit 0
 
 LOG="/var/mnt/hdd/tts-amd/.voice/notify-phone.log"
+# Rotate by rename, never truncate (ntfs3); one previous generation.
+[ "$(stat -c%s "$LOG" 2>/dev/null || echo 0)" -gt 2000000 ] && mv -f "$LOG" "$LOG.1" 2>/dev/null || true
 NTFY_SERVER="${NTFY_SERVER:-https://ntfy.sh}"
 TOPIC_FILE="${HOME}/.config/voicemode/ntfy-topic"
 
