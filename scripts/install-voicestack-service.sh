@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Install ignis-voicestack.service: brings up ollama (port 8000, inside
-# the distrobox) + the MioTTS API at login/boot, with retries while the
-# container/network settle. Idempotent.
+# Install ignis-voicestack.service: brings up ollama (port 8000, on the
+# HOST -- ollama.sh nohups $HOME/.local/bin/ollama, there is no distrobox
+# wrapper on that path) at login/boot, with retries while the network and
+# the container settle. Idempotent.
 #
 # Before this unit existed the stack needed a manual `ollama.sh start`
 # after every reboot (discovered 2026-07-17), leaving hands-free up but
@@ -13,7 +14,7 @@ REPO_DIR="/var/mnt/hdd/tts-amd"
 mkdir -p "${HOME}/.config/systemd/user"
 cat > "${HOME}/.config/systemd/user/ignis-voicestack.service" <<EOF
 [Unit]
-Description=Ignis voice stack (ollama + MioTTS via distrobox)
+Description=Ignis voice stack (Ollama)
 
 [Service]
 Type=oneshot

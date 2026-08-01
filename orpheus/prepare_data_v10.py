@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python
+#!/var/mnt/hdd/tts-amd/.venv/bin/python
 """v10 data prep: re-cut the ORIGINAL FFXV Ignis game audio into clips.
 
 Recovered from the deleted v1 prepare_data.py (git 5103676^). v8 and v9

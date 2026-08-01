@@ -45,8 +45,8 @@ case "${1:-}" in
         ;;
     --handsfree)
         # Wake word + VAD conversation loop (see scripts/ignis-handsfree.py).
-        # Needs the MioTTS venv (numpy + faster-whisper's silero VAD).
-        exec "${REPO_DIR}/MioTTS-Inference/.venv/bin/python" \
+        # Needs the project venv (numpy + faster-whisper's silero VAD).
+        exec "${REPO_DIR}/.venv/bin/python" \
             "${REPO_DIR}/scripts/ignis-handsfree.py"
         ;;
     --dream)

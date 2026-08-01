@@ -54,10 +54,7 @@ orpheus/ignis_voice_lines/synthetic_emotion/
 models/
 .stt.sock
 
-# MioTTS venv
-MioTTS-Inference/.venv/
 orpheus/training_data_v8/
 orpheus/ignis_lora_adapters_v8/
 orpheus/ignis_model_merged_v8/
 orpheus/outputs_v8/
-llama.cpp/

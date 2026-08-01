@@ -48,7 +48,7 @@ t "handle: chat e2e"   python3 "$CTL" handle "what do you make of the weather"
 t "recall (archival)"  python3 "${REPO_DIR}/scripts/ignis_memory.py" recall "voice pipeline"
 
 # TTS (first-chunk latency is what the ear notices)
-OUT="$("${RUNTIME_DIR}/MioTTS-Inference/.venv/bin/python" "${RUNTIME_DIR}/orpheus/speak.py" \
+OUT="$("${RUNTIME_DIR}/.venv/bin/python" "${RUNTIME_DIR}/orpheus/speak.py" \
     --text "A quick benchmark sentence, nothing more." \
     --output "$SANDBOX/tts-bench.wav" --no-play 2>&1 | tail -1)" \
     || OUT="(TTS failed)"

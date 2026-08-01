@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python
+#!/var/mnt/hdd/tts-amd/.venv/bin/python
 """Assemble the v8 dataset from the filtered v8 clips (single source: the
 v7 clips no longer exist on disk; v8 regenerates everything from the
 current model, which is the pattern anyway)."""

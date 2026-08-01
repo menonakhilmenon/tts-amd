@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_DIR="/var/mnt/hdd/tts-amd"
 SOCKET="${REPO_DIR}/orpheus/.snac.sock"
-PYTHON="${REPO_DIR}/MioTTS-Inference/.venv/bin/python"
+PYTHON="${REPO_DIR}/.venv/bin/python"
 SPEAK_PY="${REPO_DIR}/orpheus/speak.py"
 
 if [ $# -gt 0 ]; then

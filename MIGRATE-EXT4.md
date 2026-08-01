@@ -24,7 +24,7 @@ REPRODUCE.md §3) — solved with a bind mount, zero code changes.
 ```bash
 # 0. Stop everything that writes to the tree
 systemctl --user stop ignis-handsfree opencode-server opencode-health.timer
-scripts/ollama.sh stop        # also stops MioTTS
+scripts/ollama.sh stop
 P='transcribe.py serve'; pkill -f "$P"; P='speak.py serve'; pkill -f "$P"
 
 # 1. Copy (HDD -> NVMe, ~88G; expect 10-20 min)

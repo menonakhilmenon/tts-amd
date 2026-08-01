@@ -8,7 +8,7 @@ Parakeet candidates run bare (no biasing support for TDT decoding —
 part of what this eval measures is whether they need it at all).
 
 Run inside the container venv:
-  dbox.sh run "MioTTS-Inference/.venv/bin/python scripts/stt-eval-engines.py [--dir DIR]"
+  dbox.sh run ".venv/bin/python scripts/stt-eval-engines.py [--dir DIR]"
 --dir scores a different clip directory (e.g. .voice/stt-eval-real)
 against the same sentence list. Clips must exist — render them with
 stt-eval.py --render first.

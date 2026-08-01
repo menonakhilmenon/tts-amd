@@ -26,7 +26,7 @@ failed to load, or IGNIS_AEC=0) behavior falls back to the old
 discard-while-speaking rule.
 
 Run via `ignis --handsfree` (foreground) or the ignis-handsfree systemd
-user service (scripts/install-handsfree.sh). Needs the MioTTS venv python
+user service (scripts/install-handsfree.sh). Needs the project venv python
 (numpy + faster-whisper's bundled silero ONNX), works on the host.
 
 Env overrides (mainly for the sandboxed validation):

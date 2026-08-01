@@ -71,7 +71,7 @@ section "TTS -> WAV (Orpheus, silent)"
 TTS_TEXT="The system check has completed successfully. All components are functioning."
 # Generate inside the repo (the container only sees the repo dir), then copy.
 rm -f "$VOICE_DIR/validate-tts.wav"
-./scripts/dbox.sh run "MioTTS-Inference/.venv/bin/python orpheus/speak.py --no-play --text '${TTS_TEXT}' --output .voice/validate-tts.wav" >/dev/null 2>&1
+./scripts/dbox.sh run ".venv/bin/python orpheus/speak.py --no-play --text '${TTS_TEXT}' --output .voice/validate-tts.wav" >/dev/null 2>&1
 cp "$VOICE_DIR/validate-tts.wav" "$SCRATCH/tts.wav" 2>/dev/null
 if [ -s "$SCRATCH/tts.wav" ] && [ "$(wav_peak "$SCRATCH/tts.wav")" -gt 500 ]; then
     ok "TTS generated non-silent WAV"

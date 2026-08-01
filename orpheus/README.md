@@ -14,7 +14,7 @@ Emotionally expressive text-to-speech using Orpheus 3B via Ollama + SNAC codec, 
 
 - Distrobox container created: `./scripts/dbox.sh create`
 - Ollama installed: `./scripts/ollama.sh install`
-- MioTTS venv exists with ROCm PyTorch: `./scripts/ollama.sh fix-torch` if needed
+- Project venv exists with ROCm PyTorch: `./scripts/ollama.sh fix-torch` if needed
 
 ## Setup
 
@@ -33,13 +33,13 @@ Emotionally expressive text-to-speech using Orpheus 3B via Ollama + SNAC codec, 
 ### 3. Install SNAC in the venv
 
 ```bash
-./scripts/dbox.sh run "/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python -m pip install snac"
+./scripts/dbox.sh run "/var/mnt/hdd/tts-amd/.venv/bin/python -m pip install snac"
 ```
 
 ### 4. Verify
 
 ```bash
-./scripts/dbox.sh run "/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python -c \"import torch; from snac import SNAC; print(f'GPU: {torch.cuda.is_available()}, SNAC: OK')\""
+./scripts/dbox.sh run "/var/mnt/hdd/tts-amd/.venv/bin/python -c \"import torch; from snac import SNAC; print(f'GPU: {torch.cuda.is_available()}, SNAC: OK')\""
 ```
 
 ## Usage
@@ -47,7 +47,7 @@ Emotionally expressive text-to-speech using Orpheus 3B via Ollama + SNAC codec, 
 ### Basic synthesis
 
 ```bash
-./scripts/dbox.sh run "cd /var/mnt/hdd/tts-amd && MioTTS-Inference/.venv/bin/python orpheus/run_orpheus.py \
+./scripts/dbox.sh run "cd /var/mnt/hdd/tts-amd && .venv/bin/python orpheus/run_orpheus.py \
     --text 'Hello world!' \
     --voice tara \
     --output output.wav"
@@ -56,7 +56,7 @@ Emotionally expressive text-to-speech using Orpheus 3B via Ollama + SNAC codec, 
 ### With emotion tags
 
 ```bash
-./scripts/dbox.sh run "cd /var/mnt/hdd/tts-amd && MioTTS-Inference/.venv/bin/python orpheus/run_orpheus.py \
+./scripts/dbox.sh run "cd /var/mnt/hdd/tts-amd && .venv/bin/python orpheus/run_orpheus.py \
     --text 'That is so funny <chuckle> I cannot believe it.' \
     --voice leah \
     --output emotional.wav"

@@ -8,7 +8,7 @@ and miner hard-coded -0.9 while the listener honored IGNIS_NOISE_CONF,
 so tuning the env var silently retuned only one gate of three.
 
 Stdlib only, deliberately: stt-mine runs on host python3 (no numpy),
-the listener runs in the MioTTS venv, ignis-ctl on host python3.
+the listener runs in the project venv, ignis-ctl on host python3.
 
 History of the checks (each one bought with a live incident):
 - Phrase repetition: Whisper hallucination loops repeat one phrase at

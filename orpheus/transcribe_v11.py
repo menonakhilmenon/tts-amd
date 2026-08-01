@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python
+#!/var/mnt/hdd/tts-amd/.venv/bin/python
 """Select Ignis clips (kNN scores) and transcribe with Whisper medium.
 
 Selection: (knn_ignis > 0.5 AND margin > 0.08 AND 1s <= dur <= 15s)

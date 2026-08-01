@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python
+#!/var/mnt/hdd/tts-amd/.venv/bin/python
 """Assemble the v11 dataset: game-extracted Ignis clips ONLY.
 
 No synthetic clips this time — v8/v9 showed training on v7_2's own

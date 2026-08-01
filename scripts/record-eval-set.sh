@@ -15,7 +15,7 @@
 # rerunning resumes at the first missing clip).
 #
 # Then score every whisper candidate on the real clips:
-#   scripts/dbox.sh run "MioTTS-Inference/.venv/bin/python \
+#   scripts/dbox.sh run ".venv/bin/python \
 #       scripts/stt-eval.py --dir .voice/stt-eval-real"
 # The TTS-rendered comparison (2026-07-17) ranked base.en best (9.3%
 # WER, 0.35s/clip vs small's 10.1%/0.79s) but synthetic audio can
@@ -98,4 +98,4 @@ n=$(ls "$OUT_DIR"/clip*.wav 2>/dev/null | wc -l)
 echo
 echo "=== Done: ${n}/${total} clips in ${OUT_DIR} ==="
 echo "Score with:"
-echo "  scripts/dbox.sh run \"MioTTS-Inference/.venv/bin/python scripts/stt-eval.py --dir .voice/stt-eval-real\""
+echo "  scripts/dbox.sh run \".venv/bin/python scripts/stt-eval.py --dir .voice/stt-eval-real\""

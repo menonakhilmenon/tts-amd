@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python
+#!/var/mnt/hdd/tts-amd/.venv/bin/python
 """Assemble the v10 dataset from TWO sources:
 
   A. training_data_v10/original — real FFXV Ignis clips re-cut from the

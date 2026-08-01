@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python
+#!/var/mnt/hdd/tts-amd/.venv/bin/python
 """Classify every extracted FFXV voice wav by speaker (v11 dataset).
 
 Seeds per-character voiceprints from filename-marked lines (dedicated

@@ -4,7 +4,7 @@
 # Run INSIDE the container: ./scripts/dbox.sh run scripts/run-v8-probe.sh
 set -euo pipefail
 cd /var/mnt/hdd/tts-amd/orpheus
-V=/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python
+V=/var/mnt/hdd/tts-amd/.venv/bin/python
 D=training_data_v8
 
 $V generate_synthetic_v8.py --sentences-csv $D/probe.csv \

@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python
+#!/var/mnt/hdd/tts-amd/.venv/bin/python
 """Re-score speaker similarity with kNN over clean spoken seeds.
 
 The centroid approach in classify_speakers_v11.py mixed battle grunts

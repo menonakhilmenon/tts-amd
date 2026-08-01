@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/MioTTS-Inference/.venv/bin/python
+#!/var/mnt/hdd/tts-amd/.venv/bin/python
 """Build the v11 original-audio dataset from transcribed Ignis clips.
 
 Applies the final quality gate to ignis_transcripts.tsv, resamples the
