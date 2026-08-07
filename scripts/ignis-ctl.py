@@ -1643,15 +1643,17 @@ def do_reminders(intent, caller="voice"):
         if not victims:
             return ("No pending reminder matches %r. Say 'cancel all "
                     "reminders' to clear the lot." % target)
-    for r in victims:
-        for suffix in (".timer", ".service"):
-            subprocess.run(["systemctl", "--user", "stop",
-                            r["unit"] + suffix],
-                           capture_output=True, timeout=5)
-        log("reminder cancelled (%s): %r" % (r["unit"], r["text"][:60]))
-    if len(victims) == 1:
-        return "Cancelled: %s." % victims[0]["text"]
-    return "Cancelled %d reminders." % len(victims)
+    r = ignis_ops.execute("reminder.cancel",
+                          {"units": [v["unit"] for v in victims]},
+                          _ctx(caller))
+    # `victims` is the fallback for the one case the op can refuse that
+    # bind() cannot see coming: every named timer expiring between the two
+    # reads. Nothing was stopped, but nothing will ring either, and the
+    # sentence is the one this branch has always produced.
+    done = r["data"]["cancelled"] if r["ok"] else victims
+    if len(done) == 1:
+        return "Cancelled: %s." % done[0]["text"]
+    return "Cancelled %d reminders." % len(done)
 
 
 def phrase_diff(r):

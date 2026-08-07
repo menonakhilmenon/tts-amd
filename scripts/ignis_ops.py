@@ -594,6 +594,22 @@ def _coerce(key, spec, value):
         want = dict if typ == "object" else list
         if not isinstance(value, want):
             return Err("bad_args", "%s must be a %s" % (key, typ), arg=key)
+        if typ == "array":
+            # `minItems` and a per-element `items` schema, so an op that
+            # takes a list of identities (reminder.cancel's unit names) does
+            # not check element types in its own body — the one rule the
+            # dispatcher exists to keep out of the ops.
+            if len(value) < spec.get("minItems", 0):
+                return Err("bad_args", "%s must not be empty" % key, arg=key)
+            item = spec.get("items")
+            if item:
+                items = []
+                for v in value:
+                    got = _coerce(key, item, v)
+                    if isinstance(got, Err):
+                        return got
+                    items.append(got)
+                return items
         return value
     return Err("bad_args", "%s has an unknown declared type %r" % (key, typ),
                arg=key)
@@ -1428,6 +1444,49 @@ def reminder_list(ctx):
     return Ok(reminders=[{"unit": r.get("unit"), "text": r.get("text"),
                           "due": r.get("due")} for r in rows],
               count=len(rows))
+
+
+@op("reminder.cancel",
+    args={"units": {"type": "array", "required": True, "minItems": 1,
+                    "items": {"type": "string", "minLength": 1}}},
+    mutates=True, confirm="none",
+    speech="Cancel reminders that are still pending.",
+    cli=True, ui=True, voice=True)
+def reminder_cancel(ctx, units):
+    """Stop named transient timers. EXACT unit names, never words.
+
+    "cancel the stretch reminder" and "cancel all" are bind(): they turn
+    speech into unit names in front of execute(), the same rule job_id
+    follows (§2.19). An op handed a word would have to guess which timer was
+    meant, and guessing is the thing this layer exists to stop.
+
+    A unit that is not pending is silently absent from `cancelled` rather
+    than an error: `systemctl stop` on a dead unit is a no-op and the
+    postcondition — that unit will not ring — holds either way. Only the
+    case where NOTHING is pending is refused, because then the caller asked
+    to cancel something that does not exist at all.
+
+    Both halves go: the .timer is what is armed, the .service is what it
+    would start, and stopping only the first leaves a firing in flight."""
+    pending = {r.get("unit"): r for r in active_reminders()}
+    if not pending:
+        return Err("nothing_to_do", "no reminders pending")
+    cancelled = []
+    for unit in units:
+        rec = pending.get(unit)
+        if rec is None:
+            continue
+        for suffix in (".timer", ".service"):
+            try:
+                subprocess.run(["systemctl", "--user", "stop", unit + suffix],
+                               capture_output=True, timeout=5)
+            except Exception as e:                               # noqa: BLE001
+                ctx.log("reminder cancel (%s%s) failed: %s"
+                        % (unit, suffix, e))
+        ctx.log("reminder cancelled (%s): %r"
+                % (unit, (rec.get("text") or "")[:60]))
+        cancelled.append({"unit": unit, "text": rec.get("text")})
+    return Ok(cancelled=cancelled, count=len(cancelled))
 
 
 if __name__ == "__main__":
