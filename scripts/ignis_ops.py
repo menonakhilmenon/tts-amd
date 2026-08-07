@@ -70,6 +70,13 @@ REMIND_SH = os.path.join(REPO, "scripts", "ignis-remind.sh")
 # Append-only, and never compacted in place: this disk is ntfs3 and the file
 # is tiny. Dead entries are skipped on read, not rewritten (§5.5).
 REMINDERS_FILE = os.path.join(AGENTS_DIR, "reminders.jsonl")
+# The relay queue the global Stop hook drains. It follows IGNIS_AGENTS_DIR
+# because that is where ignis-ctl.py has always written it — note that
+# agent-registry.sh withdraws a marked session's file from
+# $IGNIS_REGISTRY_ROOT/inbox instead (agent-registry.sh:401), and the Stop
+# hook reads the real path unconditionally. The three agree everywhere but a
+# sandboxed validation run; fixing that is not this refactor's to do.
+INBOX_DIR = os.path.join(AGENTS_DIR, "inbox")
 # agent-registry.sh remains the SOLE WRITER of the registry. Nothing in this
 # module writes a registry record; the session ops shell out to it exactly as
 # ignis-web.py's _run_agent_op did.
@@ -1592,6 +1599,71 @@ def job_send(ctx, job_id, instruction, elevated):
     spawn_job(job, continue_text=instruction)
     return Ok(job_id=job["id"], name=job.get("name"), status="starting",
               continued=True)
+
+
+@op("session.send",
+    args={"session": {"type": "session", "required": True},
+          "instruction": {"type": "string", "required": True, "minLength": 1}},
+    mutates=True, confirm="none", private_guard=True,
+    speech="Relay an instruction into a live agent session.",
+    cli=True, ui=True, voice=True)
+def session_send(ctx, session, instruction):
+    """Queue an instruction in a session's inbox. The global Stop hook
+    delivers it — as a blocked-stop reason — when that session next finishes
+    a turn; an idle session holds it until it runs again.
+
+    `private_guard=True`, and it is the FOURTH lock on that door, not the
+    first. Every caller filters marked sessions out of its candidates before
+    it gets here, `agent-registry.sh` withdraws a queued file the moment the
+    mark goes on, the Stop hook drops rather than delivers one it finds — and
+    now execute() refuses before the body runs. All four stay: writing the
+    file at all is the thing to avoid, and the cheapest guard is the one
+    declared at the registration where it can be read back out (§2.12, §5.1).
+
+    COALESCING, not replacement: a second instruction for a session that has
+    not run yet is appended ("<prev>; also: <new>") rather than dropped or
+    overwritten. Two things said to an agent that has not looked up yet were
+    both said to it.
+
+    The filename is `claude-<id>.json` regardless of `kind`, which is what
+    the Stop hook looks for and therefore what this must keep writing — the
+    inbox is a Claude Code mechanism and opencode has no equivalent hook.
+    Verbatim, including the `/` → `_` squash, which is now belt-and-braces
+    behind AGENT_ID_RE."""
+    rec = find_session(session["kind"], session["id"])
+    if rec is None:
+        return Err("no_such_session", "no %s session %s on record"
+                   % (session["kind"], session["id"]), session=session)
+    os.makedirs(INBOX_DIR, exist_ok=True)
+    path = os.path.join(INBOX_DIR,
+                        "claude-%s.json" % session["id"].replace("/", "_"))
+    prev = ""
+    try:
+        with open(path) as fh:
+            prev = json.load(fh).get("text", "")
+    except Exception:                                            # noqa: BLE001
+        pass
+    text = ("%s; also: %s" % (prev, instruction)) if prev else instruction
+    # Per-process tmp name, not a fixed "<path>.tmp": two relays racing for
+    # one session would otherwise open the same path with O_TRUNC, which on
+    # this ntfs3 disk is the pattern that strands a sized-but-empty file
+    # (§5.5). Never leave the tmp behind either.
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w") as f:
+            json.dump({"text": text, "ts": int(time.time()),
+                       "from": "akhil"}, f)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    ctx.log("inbox queued for %s: %r"
+            % (session["id"][:12], instruction[:80]))
+    return Ok(session=session, queued=True, status=rec.get("status") or "",
+              coalesced=bool(prev))
 
 
 if __name__ == "__main__":

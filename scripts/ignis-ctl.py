@@ -1100,37 +1100,44 @@ def private_session_named(target):
     return sess if named else None
 
 
-def send_to_session(sess, instruction):
-    """Queue an instruction in the session's inbox; the global Stop hook
-    delivers it (as a blocked-stop reason) when the session next finishes
-    a turn. Idle sessions hold it until they run again."""
-    # Belt and braces: every caller filters private sessions out before
-    # getting here, and the Stop hook drops an inbox file for a marked
-    # session rather than delivering it. This is the third lock on the same
-    # door, and the cheapest — writing the file at all is the thing to avoid.
+def send_to_session(sess, instruction, caller="voice"):
+    """phrase() over `session.send` — and the privacy refusal in front of it.
+
+    That check stays on THIS side of the boundary even though the op now
+    carries `private_guard=True`, because the two answer different questions:
+    the op refuses, the wrapper says what the refusal means, and this is the
+    sentence the user has always heard. It is the third of four locks on that
+    door (every caller filters, agent-registry.sh withdraws, this refuses,
+    execute() refuses again) and all four stay — writing the file at all is
+    the thing to avoid.
+
+    The running/idle distinction is phrasing, so it lives here: the op
+    returns the session's `status` and lets the caller decide what it means
+    (docs/command-protocol.md §2.12)."""
     if session_is_private(sess):
         log("refused inbox write to private session %s"
             % (sess.get("session_id") or "?")[:12])
         return ("%s is private — you asked me to leave it be, so I shall."
                 % session_label(sess).capitalize())
-    os.makedirs(INBOX_DIR, exist_ok=True)
     label = session_label(sess)
-    path = os.path.join(
-        INBOX_DIR, "claude-%s.json" % sess["session_id"].replace("/", "_"))
-    prev = ""
-    try:
-        prev = json.load(open(path)).get("text", "")
-    except Exception:
-        pass
-    text = ("%s; also: %s" % (prev, instruction)) if prev else instruction
-    with open(path + ".tmp", "w") as f:
-        json.dump({"text": text, "ts": int(time.time()), "from": "akhil"}, f)
-    os.replace(path + ".tmp", path)
-    log("inbox queued for %s: %r" % (sess["session_id"][:12], instruction[:80]))
-    if sess.get("status") == "running":
+    r = ignis_ops.execute("session.send",
+                          {"session": {"kind": sess.get("kind"),
+                                       "id": sess.get("session_id")},
+                           "instruction": instruction}, _ctx(caller))
+    if not r["ok"]:
+        e = r["error"]
+        if e["code"] == "private_session":
+            # The fourth lock, reached only if the mark landed between the
+            # check above and the op. Same sentence: the user asked for it.
+            return ("%s is private — you asked me to leave it be, so I shall."
+                    % label.capitalize())
+        if e["code"] == "no_such_session":
+            return "%s is no longer on my books." % label.capitalize()
+        return "I could not queue that for %s: %s" % (label, e["message"])
+    if r["data"]["status"] == "running":
         return "Relayed to %s — it will take it up as it wraps its current step." % label
     return ("Noted for %s. It is %s just now, so it will hear of it the "
-            "next time it works a turn." % (label, sess.get("status") or "idle"))
+            "next time it works a turn." % (label, r["data"]["status"] or "idle"))
 
 
 def set_pending(job_id, continue_text):
@@ -1442,7 +1449,7 @@ def do_send(intent, caller="voice"):
                     % session_label(hands_off).capitalize())
         sess = resolve_session_target(target)
         if sess is not None:
-            return send_to_session(sess, instruction)
+            return send_to_session(sess, instruction, caller=caller)
         if prefer_session:
             job = resolve_job_target(target)
     if job is None:
