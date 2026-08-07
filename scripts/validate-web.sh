@@ -163,6 +163,37 @@ export IGNIS_WEB_RELEASE_GPU=0
 export IGNIS_WEB_PRESENCE_LINGER=3
 export IGNIS_WEB_LOG="$SRV_LOG"
 export IGNIS_CTL_STUB_LOG="$CTL_LOG"
+# ---------------------------------------------------------------------------
+# The FRONT-END's half of the contract. Everything else in this file drives
+# the server and asserts what comes back; nothing asserted what the PAGE puts
+# on the socket, and since Phase 3b that is where the interesting behaviour
+# is — the rules that keep a click safe (a folded row offers nothing, a
+# private row offers one thing, a redraw cannot retarget an armed
+# confirmation) live in web/app.js and the server has no way to check them.
+#
+# scripts/web-page-eval.js loads app.js unmodified into a DOM shim and
+# asserts on the JSON it hands to WebSocket.send. It needs no server, no
+# network and no state, so it runs before the server is started and in
+# --quick too. `web/` itself still has no build step and no dependencies:
+# node is the HARNESS's requirement, never the page's, and if it is absent
+# this section says so rather than pretending the page was covered.
+say "Front-end controls (web/app.js sends ops — protocol section 3.4)"
+if command -v node >/dev/null 2>&1; then
+    PAGE_OUT="${SANDBOX}/page.out"
+    node "${REPO_DIR}/scripts/web-page-eval.js" > "$PAGE_OUT" 2>"${SANDBOX}/page.err"
+    PN=0
+    while read -r _tag nm st detail; do
+        PN=$((PN + 1))
+        if [ "$st" = "PASS" ]; then ok "$nm"; note "$detail"
+        else bad "$nm" "$detail"; fi
+    done < <(grep '^RESULT ' "$PAGE_OUT" 2>/dev/null)
+    [ "$PN" -gt 0 ] || bad "page-suite" \
+        "no assertions ran: $(tail -3 "${SANDBOX}/page.err" 2>/dev/null | tr '\n' ' ')"
+else
+    note "node is not installed — web/app.js was NOT asserted this run \
+(the page does not need node; this harness does)"
+fi
+
 # Point the speech sink at THIS server, not at whatever holds the default
 # port. Without it, running the suite on an alternate port (the only way to
 # run it at all while ignis-web.service is up) sends the sink probes into the

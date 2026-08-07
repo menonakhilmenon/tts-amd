@@ -958,8 +958,191 @@ async def suite_ops(args, res):
                 len(entries) >= 20 and shaped and "job.stop" in entries,
                 "%d ops, every one shaped and invocable from the ui"
                 % len(entries))
+        # The page builds its controls from this and draws nothing for an op
+        # that is not in it, so the ones §3.4 lists have to be here.
+        want = ["job.focus", "job.stop", "job.read", "job.diff", "job.undo",
+                "job.send", "job.dispatch", "session.private", "session.read",
+                "session.send", "session.dismiss", "reminder.list",
+                "reminder.create", "reminder.cancel", "voicemode.set",
+                "projects.list"]
+        missing = [o for o in want if o not in entries]
+        res.add("ops-catalogue-covers-the-page", not missing,
+                "every control in web-protocol §3.4 has its op"
+                if not missing else "missing: %s" % ", ".join(missing))
+        # ...and what the dispatch picker's choices are generated from.
+        agent_arg = ((entries.get("job.dispatch") or {}).get("args")
+                     or {}).get("agent") or {}
+        res.add("ops-catalogue-carries-the-enums",
+                agent_arg.get("enum") == ["claude", "opencode"],
+                "job.dispatch.agent enum = %s" % (agent_arg.get("enum"),))
+
+        # -- the legacy elevation path is gone (§3.5) ---------------------
+        # `{"t":"confirm"}` redeemed the `pending.json` singleton through
+        # `ignis-ctl.py confirm-id`. Store, verbs, both hand-rolled token
+        # derivations and this message went together, because the store held
+        # the untracked list an undo deletes from: half a removal leaves an
+        # armed confirmation that nothing can redeem.
+        nerr = len(cli.find("error"))
+        await cli.send({"t": "confirm", "id": "elevation:1:1"})
+        e = await cli.wait(lambda ev: ev.get("t") == "error", 10,
+                           "refusal of the retired message")
+        res.add("ops-legacy-confirm-message-is-gone",
+                len(cli.find("error")) > nerr and "unknown" in e.get("msg", ""),
+                e.get("msg", "")[:60])
+        res.add("ops-no-legacy-pending-file",
+                not os.path.exists(os.path.join(agents_dir, "pending.json")),
+                "no pending.json singleton under %s" % agents_dir)
+
+        await _pending_cards(res, cli, agents_dir, op)
     finally:
         await cli.close()
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(agents_dir, "jobs", "job-%d.json" % jid))
+
+
+async def _pending_cards(res, cli, agents_dir, op):
+    """Confirmations armed ELSEWHERE, redeemed from the page (§3.5).
+
+    A confirmation armed by voice has no control on the page to ask from —
+    the thing that armed it was a sentence spoken at the room — so the server
+    lists the armed records and the page redeems one by re-sending its op
+    with its token. That re-send is the only route that reaches an op body
+    with the record's `captured` blob, which is what makes an undo delete
+    exactly the files it saw and an elevation grant `perm:"full"`
+    (docs/command-protocol.md §5.4).
+
+    `job.undo` is what this redeems, deliberately: it is the one gated op
+    whose execution can be proved without spawning a coding agent or
+    signalling a process. It runs against a throwaway git repo in tmpfs.
+    """
+    import shutil
+    import subprocess
+
+    spec = importlib.util.spec_from_file_location(
+        "ignis_ops_eval", os.path.join(REPO, "scripts", "ignis_ops.py"))
+    ops = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ops)
+
+    # /dev/shm, never the repo disk: ntfs3, and this churns a git index.
+    repo = os.path.join("/dev/shm", "ignis-web-eval-undo-%s"
+                        % secrets.token_hex(4))
+    os.makedirs(repo)
+    jid = 91000 + secrets.randbelow(900)
+    try:
+        def git(*a):
+            subprocess.run(["git", "-C", repo] + list(a),
+                           capture_output=True, timeout=30)
+        git("init", "-q")
+        with open(os.path.join(repo, "kept.txt"), "w") as fh:
+            fh.write("hello\n")
+        git("add", "-A")
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "i")
+        await asyncio.sleep(1.1)          # a commit inside the job's window
+        started = int(time.time())        # would be `has_commits`
+        with open(os.path.join(repo, "kept.txt"), "w") as fh:
+            fh.write("vandalised\n")
+        with open(os.path.join(repo, "gone.txt"), "w") as fh:
+            fh.write("new\n")
+        job = {"id": jid, "agent": "claude", "project": "web-eval",
+               "dir": repo, "prompt": "fixture", "status": "done",
+               "perm": "edits", "name": "Rydia", "started": started,
+               "updated": started}
+        with open(os.path.join(agents_dir, "jobs",
+                               "job-%d.json" % jid), "w") as fh:
+            json.dump(job, fh)
+
+        # Armed as VOICE, in this process but through the real arming path —
+        # every guard, the capture, the token derivation.
+        seen = len(cli.find("pending"))
+        env = ops.execute("job.undo", {"job_id": jid},
+                          ops.Ctx(caller="voice"))
+        armed = (env.get("confirm") or {}).get("id", "")
+        res.add("pending-voice-arms-a-record",
+                env.get("ok") is False
+                and env["error"]["code"] == "needs_confirm"
+                and armed.startswith("job.undo:"),
+                "armed %s" % armed[:28])
+
+        # The server's own tick is what notices a record armed in another
+        # process; there is nothing to wake it.
+        deadline = time.monotonic() + 20
+        card = None
+        while time.monotonic() < deadline:
+            for ev in cli.find("pending")[seen:]:
+                for c in ev.get("cards") or []:
+                    if c.get("id") == armed:
+                        card = c
+            if card:
+                break
+            await asyncio.sleep(0.2)
+        res.add("pending-card-reaches-the-page", card is not None,
+                "the page is told about a confirmation it did not arm"
+                if card else "no {\"t\":\"pending\"} card within 20s")
+        if card is None:
+            return
+        res.add("pending-card-carries-its-redeem",
+                card.get("op") == "job.undo"
+                and card.get("args") == {"job_id": jid}
+                and card.get("kind") == "undo"
+                and (card.get("summary") or {}).get("total") == 2,
+                "op/args/summary present, so a re-send can be byte-identical")
+
+        # A file created while the user was deciding must survive: the redeem
+        # deletes exactly what was captured, never a blind `git clean`.
+        with open(os.path.join(repo, "while-deciding.txt"), "w") as fh:
+            fh.write("mine\n")
+
+        r = await op("p1", card["op"], card["args"], card["id"], timeout=40)
+        restored = open(os.path.join(repo, "kept.txt")).read().strip()
+        res.add("pending-redeem-is-the-op-re-sent",
+                r.get("ok") is True and r["data"]["now"] == "undone"
+                and restored == "hello"
+                and not os.path.exists(os.path.join(repo, "gone.txt"))
+                and os.path.exists(os.path.join(repo,
+                                                "while-deciding.txt")),
+                "captured state reached the body: 1 restored, 1 removed, the "
+                "file created during the window kept")
+
+        r = await op("p2", card["op"], card["args"], card["id"], timeout=40)
+        res.add("pending-token-single-use",
+                r.get("ok") is False
+                and r["error"]["code"] == "nothing_pending",
+                "a redeemed card cannot be replayed (%s)"
+                % r["error"]["code"])
+
+        # ...and the card goes away by itself, because the server sends the
+        # SET. The singleton this replaced had no way to say "that one is
+        # gone", so a superseded Confirm button sat there looking live.
+        deadline = time.monotonic() + 20
+        cleared = False
+        while time.monotonic() < deadline:
+            last = cli.find("pending")[-1]
+            if all(c.get("id") != armed for c in last.get("cards") or []):
+                cleared = True
+                break
+            await asyncio.sleep(0.2)
+        res.add("pending-card-clears-itself", cleared,
+                "the redeemed card is out of the broadcast set"
+                if cleared else "the card is still being advertised")
+
+        # A confirmation the UI armed for itself is NOT a card: the control
+        # that armed it asks in place, and one single-use token with two
+        # buttons is a button that always loses.
+        r = await op("p3", "session.dismiss",
+                     {"session": {"kind": "claude",
+                                  "id": "web-eval-not-a-card"}})
+        ui_id = (r.get("confirm") or {}).get("id", "")
+        # Longer than one agent-overview tick (IGNIS_WEB_AGENTS_POLL, 4 s),
+        # which is what would broadcast a changed set if this were one.
+        await asyncio.sleep(6.0)
+        last = cli.find("pending")[-1]
+        res.add("pending-omits-ui-armed-confirmations",
+                bool(ui_id) and all(c.get("id") != ui_id
+                                    for c in last.get("cards") or []),
+                "the row asks in place; no second button for %s"
+                % ui_id[:28])
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
         with contextlib.suppress(OSError):
             os.unlink(os.path.join(agents_dir, "jobs", "job-%d.json" % jid))
 
