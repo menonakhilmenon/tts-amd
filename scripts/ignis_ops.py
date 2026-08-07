@@ -168,6 +168,28 @@ def save_job(job):
     return p
 
 
+def spawn_job(job, continue_text=None):
+    """Write the record and hand it to `ignis-job.sh` in its own session.
+
+    Detached on purpose (`start_new_session=True`): the controller is a
+    short-lived process and the agent it starts outlives it. The runner is
+    given the record's PATH rather than its contents, so there is exactly one
+    copy of a job's state and it is the file.
+
+    The .log is opened in APPEND mode and never truncated — ntfs3, §5.5 — and
+    the handle is deliberately left to the child.
+
+    It lives here rather than in ignis-ctl.py because it is a mutation, and
+    `job.send` needs it now; `job.dispatch` needs it in Phase 1c."""
+    path = save_job(job)
+    args = [os.path.join(REPO, "scripts", "ignis-job.sh"), path]
+    if continue_text is not None:
+        args += ["continue", continue_text]
+    logf = open(os.path.splitext(path)[0] + ".log", "a")
+    subprocess.Popen(args, start_new_session=True, stdout=logf, stderr=logf,
+                     stdin=subprocess.DEVNULL)
+
+
 def load_job_exact(job_id):
     """One job by its literal id, or None. No fuzzy matching, ever.
 
@@ -1487,6 +1509,89 @@ def reminder_cancel(ctx, units):
                 % (unit, (rec.get("text") or "")[:60]))
         cancelled.append({"unit": unit, "text": rec.get("text")})
     return Ok(cancelled=cancelled, count=len(cancelled))
+
+
+def _send_target(ctx, job_id):
+    """(job, None) or (None, Err) — the checks `do_send` makes before it
+    decides whether to spawn or to arm, in the order it makes them.
+
+    Shared by the body and by `_send_prepare`, because an ELEVATED send never
+    runs the body: `execute()` arms a token instead, and a task that has just
+    been retired or is still running has to be refused at arm time too. Same
+    checks, same order, one copy."""
+    job = load_job_exact(job_id)
+    if job is None:
+        return None, Err("no_such_job", "no job %s on record" % job_id,
+                         job_id=job_id)
+    # Focus moves to whatever was named, running or not, and BEFORE the
+    # running check — the user has just told us which task they mean, and
+    # "it is still at work" is an answer about that task, not a reason to
+    # forget which one it was.
+    set_focus(job["id"], ctx.log)
+    if job.get("status") == "running":
+        return None, Err("job_running", "task %s is still at work" % job["id"],
+                         job_id=job["id"], name=job.get("name"))
+    return job, None
+
+
+def _send_prepare(ctx, job_id, instruction, elevated):
+    """Arm-time half of an elevated follow-up.
+
+    ARMING IS NOT SIDE-EFFECT FREE HERE, and that is deliberate. `do_send`
+    sets the job's status to "pending" and saves the record BEFORE the
+    confirmation, so an unconfirmed elevation leaves a real job-N.json on
+    disk and a row on the board — the board shows what is waiting on you
+    (docs/command-protocol.md §2.7, §3.1). That reservation is why it lives
+    in prepare(): the body does not run on the arming pass."""
+    job, err = _send_target(ctx, job_id)
+    if err is not None:
+        return err
+    job["updated"] = int(time.time())
+    job["status"] = "pending"
+    save_job(job)
+    return {"captured": {},
+            "summary": {"job_id": job["id"], "name": job.get("name"),
+                        "elevated": True}}
+
+
+@op("job.send",
+    args={"job_id": {"type": "integer", "required": True},
+          "instruction": {"type": "string", "required": True, "minLength": 1},
+          "elevated": {"type": "boolean", "default": False}},
+    mutates=True, confirm="token", ttl=120,
+    confirm_if=lambda a: bool(a.get("elevated")),
+    confirm_when="when the follow-up asks for full permissions",
+    prepare=_send_prepare,
+    speech="Give a finished task a follow-up instruction.",
+    cli=True, ui=True, voice=True)
+def job_send(ctx, job_id, instruction, elevated):
+    """Re-run a task with a follow-up, continuing its own session.
+
+    `do_send`'s first half is NOT here and must not come here: the
+    job-or-session preference ("session" in the target), the named-private
+    refusal, the fuzzy session fallback are all bind(), and by the time the
+    caller reaches this op it has already decided between `job.send` and
+    `session.send` (§2.8).
+
+    `job_running` rather than a queue: a running agent is not interruptible,
+    and quietly stacking a second instruction onto one is how two prompts end
+    up interleaved in one transcript. Stop it first.
+
+    PERMISSIONS — READ BEFORE WIRING confirm.redeem. This body never sets
+    `perm`, so a redeemed elevation currently spawns with whatever the job
+    already had, i.e. "edits". Today the elevation is granted by
+    `do_confirm_id` (`job["perm"] = "full"`), which is Phase 1c's to move,
+    and §5.4 is explicit that only the redeem route may write it. The failure
+    mode meanwhile is a silent DOWNGRADE, which is the right direction to
+    fail — but it is a real gap and Phase 1c owns closing it."""
+    job, err = _send_target(ctx, job_id)
+    if err is not None:
+        return err
+    job["updated"] = int(time.time())
+    job["status"] = "starting"
+    spawn_job(job, continue_text=instruction)
+    return Ok(job_id=job["id"], name=job.get("name"), status="starting",
+              continued=True)
 
 
 if __name__ == "__main__":

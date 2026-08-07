@@ -1345,14 +1345,10 @@ def do_undo(intent):
                len(modified), len(untracked)))
 
 
-def spawn_job(job, continue_text=None):
-    path = save_job(job)
-    args = [os.path.join(REPO, "scripts", "ignis-job.sh"), path]
-    if continue_text is not None:
-        args += ["continue", continue_text]
-    logf = open(os.path.splitext(path)[0] + ".log", "a")
-    subprocess.Popen(args, start_new_session=True, stdout=logf, stderr=logf,
-                     stdin=subprocess.DEVNULL)
+# Write the record and hand it to ignis-job.sh, detached. A mutation, so it
+# moved to ignis_ops with the first op that spawns one (job.send);
+# do_dispatch and do_confirm_id keep calling it under the same name.
+spawn_job = ignis_ops.spawn_job
 
 
 # ------------------------------------------------------------------ intents
@@ -1415,7 +1411,15 @@ def do_dispatch(intent):
             "when it is done." % (codename, jid, agent, name))
 
 
-def do_send(intent):
+def do_send(intent, caller="voice"):
+    """Relay an instruction to a task or a session.
+
+    Everything above the op is bind(), and all of it guesses on purpose: the
+    job-or-session preference ("the session" prefers a live interactive
+    session, anything else prefers Ignis's own tasks), the named-private
+    refusal, and the fuzzy session fallback. The op layer has two ops,
+    `job.send` and `session.send`, and by the time either is called this
+    function has already chosen (docs/command-protocol.md §2.8)."""
     instruction = (intent.get("instruction") or "").strip()
     if not instruction:
         return "What shall I tell it? Do repeat the instruction."
@@ -1445,21 +1449,45 @@ def do_send(intent):
         return canned("I have no tasks on record to send that to.",
                       "There is no task on my books to receive that, "
                       "I'm afraid.")
-    set_focus(job["id"])
-    if job.get("status") == "running":
-        return ("%s is still at work. Wait for it to finish, or stop it first."
-                % job_label(job))
-    job["updated"] = int(time.time())
-    if intent.get("elevated"):
-        job["status"] = "pending"
-        save_job(job)
-        set_pending(job["id"], instruction)
-        return ("That follow-up for %s would run with FULL permissions. "
-                "Press Confirm on the page within two minutes to proceed."
-                % job_label(job))
-    job["status"] = "starting"
-    spawn_job(job, continue_text=instruction)
-    return "Understood. %s shall hear of it." % job_label(job)
+    r = ignis_ops.execute("job.send",
+                          {"job_id": job["id"], "instruction": instruction,
+                           "elevated": bool(intent.get("elevated"))},
+                          _ctx(caller))
+    if not r["ok"]:
+        e = r["error"]
+        if e["code"] == "needs_confirm":
+            # The op has armed a token and reserved the job record (status
+            # "pending", on disk and on the board). The BUTTON, however,
+            # still redeems through the legacy singleton: do_confirm_id reads
+            # pending.json and ignis-web.py renders its Confirm from the same
+            # file. So the pending record is written here, unchanged, until
+            # Phase 1c moves confirm.redeem onto ignis_ops' store and deletes
+            # both this line and set_pending.
+            set_pending(job["id"], instruction)
+            return ("That follow-up for %s would run with FULL permissions. "
+                    "Press Confirm on the page within two minutes to proceed."
+                    % job_label(job))
+        if e["code"] == "job_running":
+            return ("%s is still at work. Wait for it to finish, or stop it "
+                    "first." % job_label({"id": e["job_id"],
+                                          "name": e.get("name")}))
+        if e["code"] in ("no_such_job", "bad_args"):
+            # The record went away between bind() and the op, or the
+            # instruction was empty after all — the same sentence the
+            # resolver's own miss produces.
+            return canned("I have no tasks on record to send that to.",
+                          "There is no task on my books to receive that, "
+                          "I'm afraid.")
+        # io_error, and anything execute() catches on the way out. This used
+        # to be an exception out of spawn_job; a sentence is strictly better,
+        # and it must not be the "no such task" one — the task exists, and
+        # saying otherwise sends the user looking in the wrong place
+        # (docs/command-protocol.md §1.3.5, and phrase_stop's precedent).
+        return "I could not pass that to %s: %s" % (
+            job_label(job), e.get("detail") or e["message"])
+    d = r["data"]
+    return "Understood. %s shall hear of it." % job_label(
+        {"id": d["job_id"], "name": d.get("name")})
 
 
 def do_read(intent, caller="voice"):
@@ -2260,7 +2288,7 @@ def main(argv):
                            caller="cli"))
     elif cmd == "send":
         print(do_send({"intent": "send", "target": args[0] if args else None,
-                       "instruction": " ".join(args[1:])}))
+                       "instruction": " ".join(args[1:])}, caller="cli"))
     elif cmd == "read":
         print(do_read({"intent": "read", "target": args[0] if args else None},
                       caller="cli"))
