@@ -8,7 +8,7 @@ component only.** Rationale and the five-phase plan are in
 `docs/command-layer.md`; this is the thing Phase 1 implements and Phases 2–4
 consume.
 
-Status: **Phases 1, 2 and 3a complete, 2026-08-07.** All twenty ops in §2 are
+Status: **Phases 1, 2, 3a and 3b complete, 2026-08-07.** All twenty ops in §2 are
 implemented in `scripts/ignis_ops.py` and the `do_*` functions are wrappers
 over them; the `file:line` references describe the code each op was extracted
 from, at the commit this was written against (`eab5b3d`), and are history
@@ -21,13 +21,22 @@ WebSocket transport (§4.2): `{"t":"op"}` / `{"t":"op-result"}` on
 `{"t":"agent-op"}` kept as an alias for one release, and the in-memory row
 confirm store deleted in favour of this document's.
 
-**Not yet built:** the page's own controls and the resolver layer. Phase 3b
-is what makes `web/app.js` send `{"t":"op"}` instead of the alias, and it is
-what retires the legacy `pending.json` singleton — the elevation button still
-redeems through `do_confirm_id`, so `set_pending`, `pending_token`,
-`_confirm_undo` and `read_pending` all stay until the UI that uses them is
-replaced (§2.20). `bind()` is Phase 4, which is why `plan` is honestly
-partial (§4.1).
+**Phase 3b made the page a caller.** Every control in `web/app.js` — the row
+actions, a dispatch form, reminders, a voicemode toggle, a project list —
+sends `{"t":"op"}` with arguments the click already held, built from the
+catalogue rather than from a copy of the schema (`docs/web-protocol.md` §3.4).
+The composer prefill that this whole layer exists to delete
+(`docs/command-layer.md` §1.1) is gone. And with the page redeeming through
+the op transport, **the legacy `pending.json` singleton is gone too**:
+`set_pending`, `pending_token`, `do_confirm_id`, `_confirm_undo`,
+`read_pending`, the `confirm-id` and `pending-id` verbs and the
+`{"t":"confirm"}` message were deleted together, because the store held the
+untracked list the undo redeem deletes from and a partial removal would have
+left an armed confirmation unredeemable (§2.20, `docs/web-protocol.md` §3.5).
+There is one confirm store, one derivation, and one redeem route.
+
+**Not yet built:** the resolver layer. `bind()` is Phase 4, which is why
+`plan` is honestly partial (§4.1).
 
 ---
 
@@ -471,19 +480,18 @@ job's own directory) moves with the code and is not optional.
 Phase 1c put every guard in the table above into `prepare()`, and the `Err`
 return is the half worth stating: they all run **before a token is armed**, so
 the user is never offered a button for something that cannot happen.
-`summary` carries the two file lists as well as the counts, because the
-legacy `pending.json` the page still redeems through needs the untracked list
-verbatim — see §2.20.
+`summary` carries the two file lists as well as the counts, so the surface
+that renders the question can say what is about to be discarded without
+re-deriving it.
 
-**The legacy execution path is still live and is not this op.**
-`_confirm_undo` (`ignis-ctl.py:1276`) still reads `pending.json`, because the
-page's Confirm button still redeems through `do_confirm_id`. `do_undo`
-therefore writes *both* records — the op's confirm record and the legacy
-singleton — and the two must stay consistent until **Phase 3b** deletes the
-singleton, `set_pending`, `pending_token` and `_confirm_undo` together.
-Phase 3a did not: the page's Confirm button is still the only caller of
-`do_confirm_id`, and deleting a store while its one consumer still reads it
-is how an armed elevation stops being redeemable at all.
+**The legacy execution path is gone (Phase 3b).** `_confirm_undo` read
+`pending.json` and deleted the untracked list recorded there; it was the one
+consumer that kept the singleton alive, and `do_undo` wrote both records to
+feed it. Now `do_undo` arms once, the page lists the record through the server
+(`docs/web-protocol.md` §3.5) and redeems it by re-sending `job.undo` with its
+token — which is the branch that hands this body `captured`, and therefore the
+only one that deletes anything at all. Called without a redeemed record,
+`captured` is `None` and the untracked half is a no-op.
 
 ### 2.12 `session.send`
 
@@ -634,10 +642,16 @@ upstream.
 
 If `op`/`args` are supplied they must match the armed record exactly;
 mismatch is `Err("mismatch")` **without consuming the token**. Supplying them
-is how the board's row buttons keep today's `(op, kind, id)` binding
-(`ignis-web.py:1388`) after the token itself became content-derived; supplying
-only `id` is how the elevation button works today
-(`{"t":"confirm","id":…}`, `ignis-web.py:1883-1904`). Both remain valid.
+is how the board's row buttons kept the old `(op, kind, id)` binding after the
+token itself became content-derived; supplying only `id` is for a caller that
+holds nothing else.
+
+**No transport reaches this op any more, and that is fine.** The page redeems
+by re-sending the op (§4.2, `docs/web-protocol.md` §3.4-3.5) and so does the
+CLI's `op … --confirm` (§4.1) — both for the reason below, which is that only
+that route hands a body `captured`. `confirm.redeem` stays for a caller that
+has an id and nothing else, and its `voice=False` flag stays load-bearing
+whether or not anything calls it (§3.4).
 
 **It does not re-implement the redeem — it delegates.** The body reads the
 record to learn which op was armed, checks any supplied `op`/`args` against
@@ -647,16 +661,18 @@ consume, one expiry check, and one place where `captured` reaches a body. Two
 redeem routes with two copies of that logic is how one of them silently stops
 granting what it should — see §5.4, which is the bug this phase found.
 
-**Two stores, until Phase 3b.** `do_dispatch`, `do_send` and `do_undo` write
-the legacy `pending.json` *as well as* arming an op token, because the page's
-Confirm button still redeems through `do_confirm_id` and `read_pending`
-renders from that file. Phase 3a wired the *row* half onto this store and
-left the elevation button exactly where it was, deliberately: the button is
-UI, replacing it is Phase 3b, and deleting `pending.json` before then would
-leave an armed elevation with no route that could redeem it. `confirm.redeem`
-has had a CLI caller since Phase 2. Until Phase 3b both records are armed for
-the same request and must stay consistent — the legacy one carries the
-untracked list `_confirm_undo` deletes from.
+**One store, since Phase 3b.** `do_dispatch`, `do_send` and `do_undo` used to
+write the legacy `pending.json` *as well as* arming an op token, because the
+page's Confirm button redeemed through `do_confirm_id` and `read_pending`
+rendered from that file. All of it went at once — the store, both hand-rolled
+token derivations, `set_pending`, `do_confirm_id`, `_confirm_undo`, the
+`confirm-id`/`pending-id` verbs and `{"t":"confirm"}` — and it had to be at
+once in both directions: deleting the store while the redeem route still read
+it would leave an armed undo deleting nothing, and deleting the route while
+the store remained would leave an armed elevation with nothing able to redeem
+it. What replaced the button is `docs/web-protocol.md` §3.5: the server lists
+the armed records through `ignis_ops.pending_records()` and the page re-sends
+the op with its token.
 
 Note which redeem route the page must take when it gets there.
 `{"t":"op", …, "confirm": …}` — re-executing the op with its token — is the
@@ -671,20 +687,20 @@ id and nothing else. A page that "simplified" its elevation button onto
 ## 3. Confirmation, unified
 
 There were **two** mechanisms and **one** refusal. Phase 3a collapsed the
-second into this document's store; the first survives only because the UI
-that redeems through it does:
+second into this document's store and Phase 3b collapsed the first, once the
+UI that redeemed through it was replaced:
 
 | | Elevation / undo | Row actions |
 | --- | --- | --- |
-| Store | `pending.json` on disk, singleton (`ignis-ctl.py:1186`) — **still live**, and Phase 3b's to delete | ~~`hub.agent_confirms`, in memory~~ → **`<agents-dir>/confirm/`, §3.2** |
-| Id | content-derived `kind:job_id:expires` (`:1202-1219`) | ~~random `uuid4().hex[:12]`~~ → derived, §3.3 |
-| Binding | the id changes with the record, so a stale click cannot confirm a newer request | ~~explicit `(op, kind, id)` tuple compare~~ → falls out of the derivation |
+| Store | ~~`pending.json` on disk, singleton~~ → **`<agents-dir>/confirm/`, §3.2** | ~~`hub.agent_confirms`, in memory~~ → **the same store** |
+| Id | ~~content-derived `kind:job_id:expires`, derived by hand in two files~~ → derived, once, §3.3 | ~~random `uuid4().hex[:12]`~~ → derived, §3.3 |
+| Binding | ~~the id changes with the record~~ → covers `(op, args, captured, expires)` | ~~explicit `(op, kind, id)` tuple compare~~ → falls out of the derivation |
 | TTL | 120 s | 20 s, unchanged |
 | Survives a server restart | yes | ~~**no**~~ → yes |
-| Redeem route | `ignis-ctl.py confirm-id <id>` | `{"t":"op", …, "confirm": …}`, and the `agent-op` alias over it |
+| Redeem route | ~~`ignis-ctl.py confirm-id <id>`~~ → `{"t":"op", …, "confirm": …}` | `{"t":"op", …, "confirm": …}`, and the `agent-op` alias over it |
 
-The row half is done. What is left is one legacy singleton with one caller —
-the page's Confirm button — and it goes when that button does.
+**Both halves are done (Phase 3b).** One store, one derivation, one redeem
+route, and it is the only route that hands an op body `captured` (§5.4).
 
 ### 3.1 Arming
 
@@ -722,10 +738,24 @@ token the caller quotes stays exactly as derived (§3.3):
  "op": "job.undo",
  "args": {"job_id": 3},
  "captured": {"untracked": ["notes.md", "tmp/x.py"], "modified": 5},
+ "summary": {"job_id": 3, "name": "Rydia", "total": 7,
+             "modified": [...], "untracked": [...]},
+ "ttl": 120,
  "expires": 1786106429,
  "armed_by": "voice",
  "ts": 1786106309}
 ```
+
+- **`summary` is stored, and `armed_by` is load-bearing (Phase 3b).** Arming
+  and clicking need not happen in the same process: a spoken "undo task three"
+  arms inside the controller subprocess and the button that redeems it is in a
+  browser talking to `ignis-web.py`, which renders the question from the
+  record alone. `ignis_ops.pending_records()` is how it reads them, and
+  `armed_by` is how it tells a confirmation a *control* already asked about
+  from one only a card can answer (`docs/web-protocol.md` §3.5). `summary` is
+  outside the token derivation on purpose — it is what the record SAYS, not
+  what it DOES, and binding a redemption to a sentence would refuse it over a
+  reworded label.
 
 - **`captured` is why this is a record and not just a token.** `job.undo`
   deletes exactly the untracked files it saw at arm time (`:1322-1326`); a
@@ -745,11 +775,11 @@ token the caller quotes stays exactly as derived (§3.3):
   restart does not silently disarm a confirmation the user is holding — the
   in-memory `hub.agent_confirms` this replaced lost them all, every restart.
   Row confirmations moved here in Phase 3a.
-- **Many, not one.** `set_pending()` overwrites (`:1186-1189`), so arming a
-  second elevation silently discards the first; the board can legitimately
+- **Many, not one.** The `set_pending()` singleton overwrote, so arming a
+  second elevation silently discarded the first; the board can legitimately
   have several rows armed at once. Keyed by id, each with its own expiry.
-  `pending_elevation()` (`:1192`) becomes "any unexpired record exists" and
-  keeps feeding `do_confirm`'s refusal.
+  `pending_elevation()` is now `ignis_ops.pending_any()` — "any unexpired
+  record exists" — and keeps feeding `do_confirm`'s refusal unchanged.
 
 ### 3.3 The token
 
@@ -776,11 +806,12 @@ secret:
    (`ignis-web.py:1388`), now falling out of the derivation for free rather
    than being a second compare in a second place.
 
-Because the id is derived, `read_pending()`'s hand-rolled re-derivation
-(`ignis-web.py:1183-1184`) — which exists only so the server can label a button
-and which `validate-ignis.sh`'s `pending-id-agrees` exists to keep in step —
-**goes away entirely**: the server reads the record and uses its `id` field.
-One derivation, in `ignis_ops.py`, imported by both.
+Because the id is derived, `read_pending()`'s hand-rolled re-derivation —
+which existed only so the server could label a button, and which
+`validate-ignis.sh`'s `pending-id-agrees` existed to keep in step — **is gone
+entirely (Phase 3b)**, along with `pending_token()`, the other copy. The
+server reads the record and uses its `id` field. One derivation, in
+`ignis_ops.py`, imported by both.
 
 ### 3.4 Redeeming, and why voice may arm but never redeem
 
@@ -895,7 +926,7 @@ gone — it is what drift #1-#10 of §6 measured, and a list that cannot drift i
 the whole argument for a registry.
 
 Every existing verb (`handle`, `route`, `dispatch`, `stop-job`, `stop-job-id`,
-`focus-job`, `send`, `read`, `diff`, `undo`, `confirm-id`, `pending-id`,
+`focus-job`, `send`, `read`, `diff`, `undo`,
 `reminders`, `parse-when`, `status-facts`, `jobs`, `status`, `clarify`,
 `clarify-prompt`, `resolve`, `ack`, `murmur`) stays as a thin alias for one
 release: `agentspeak`, `ignis-job.sh`, `hush.sh`, the hooks, `ignis`, and both
@@ -937,8 +968,10 @@ Server → client:
   tabs still see that the board moved. Neither happens for an op the
   confirmation gate stopped: nothing changed, so there is nothing to tell
   anyone about.
-- `{"t":"agent-op"}` and `{"t":"confirm"}` remain as aliases for one release
-  (`docs/web-protocol.md` §3.2 keeps its table until Phase 5). `agent-op` is
+- `{"t":"agent-op"}` remains as an alias for one release
+  (`docs/web-protocol.md` §3.2 keeps its table until Phase 5), though since
+  Phase 3b nothing sends it; `{"t":"confirm"}` is **gone**, with the singleton
+  it redeemed. `agent-op` is
   now a pure translation — `(op, kind, id)` to `(op, args)` — over the same
   `run_op`, and it is where the target **type** check landed: a job op
   requires `kind:"job"`, a session op refuses it (§5.3, drift #23).
@@ -1184,15 +1217,15 @@ the docstring, `docs/scripts-reference.md`'s subcommand table and this file's
 | 21 | `_run_agent_op`'s docstring says "Runs in CTL_POOL"; it is submitted to `AUX_POOL`, and unlike `run_command`/`run_confirm` it takes no `cmd_lock` — so a row action can execute while a command is still routing | `ignis-web.py:1304` vs `:1339`, `:1405`, `:1437` | **closed (Phase 3a)** — `OPS_POOL` (neither of the two it was confused between, and for a stated reason), and `cmd_lock` iff the op mutates. `_run_agent_op` is gone |
 | 22 | `ROUTER_SCHEMA`'s `setting` enum admits `"cancel"`, which `do_voicemode` will happily pass to the `voicemode` script; the exit status is never checked and the reply is chosen by `setting != "on"`, so a failed call reports "the agents are muted" | `ignis-ctl.py:190-191`, `:2036-2040` | ✓ — §2.15 |
 | 23 | `on_text` validates the op name and the shape of `kind`/`id` but never that the op suits the target **type**: `private-on` on `kind:"job"` writes a mark named `job-42` | `ignis-web.py:1913-1923` | **closed (Phase 3a)** — twice: the alias declares each row action's target type, and `ignis_ops`' `session` coercion refuses `kind == "job"` for every transport. `ops-job-is-not-a-session` pins the second |
-| 24 | The confirm-token derivation exists twice, by hand: `pending_token()` and `read_pending()`. `validate-ignis.sh` (`pending-id-agrees`) exists solely to catch them drifting | `ignis-ctl.py:1202-1219` vs `ignis-web.py:1183-1184` | ✗ — **still open after Phase 3a**, and it is the legacy singleton's, not the row store's. Both hand-rolled derivations serve `pending.json` and the elevation button that reads it; they go with it, in Phase 3b. The row half now has exactly one derivation (`ignis_ops.confirm_id`) |
+| 24 | The confirm-token derivation exists twice, by hand: `pending_token()` and `read_pending()`. `validate-ignis.sh` (`pending-id-agrees`) exists solely to catch them drifting | `ignis-ctl.py:1202-1219` vs `ignis-web.py:1183-1184` | **closed (Phase 3b)** — both hand-rolled copies are deleted with the singleton they served, and `pending-id-agrees` went with them: there is nothing left for it to compare. `ignis_ops.confirm_id` is the one derivation |
 
 **24 items.** Seventeen are mechanically fixed by generating the catalogue;
 six are documentation edits that Phase 5 makes.
 
-**Phase 3a closed two more**, #21 and #23 — the two the row actions carried.
-Five remain: #12, #14, #19 and #22 are documentation or Phase 5's
-regeneration, and #24 is Phase 3b's, because it belongs to the legacy
-`pending.json` store rather than to anything this phase touched.
+**Phase 3a closed two more**, #21 and #23 — the two the row actions carried,
+and **Phase 3b closed #24** by deleting the store both hand-rolled derivations
+served. Four remain: #12, #14, #19 and #22, all documentation or Phase 5's
+regeneration.
 
 **Phase 2 closed ten of them** — #1 through #11 except #10's sibling rows, i.e.
 every row whose fix was "the help stops being written by hand": #1-#9 (the

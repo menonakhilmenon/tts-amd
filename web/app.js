@@ -90,6 +90,41 @@
     agents: $('agents'),
     agentsSummary: $('agents-summary'),
     agentsRefresh: $('agents-refresh'),
+    agentsHint: $('agents-hint'),
+
+    // The controls (protocol §3.4). Every one of these sends {"t":"op"}.
+    targetForm: $('target-form'),
+    targetName: $('target-name'),
+    targetText: $('target-text'),
+    targetElev: $('target-elev'),
+    targetElevRow: $('target-elev-row'),
+    targetClear: $('target-clear'),
+    targetConfirm: $('target-confirm'),
+
+    dispatchCard: $('dispatch-card'),
+    dispatchForm: $('dispatch-form'),
+    dispatchNote: $('dispatch-note'),
+    dispatchConfirm: $('dispatch-confirm'),
+    dAgent: $('d-agent'),
+    dProject: $('d-project'),
+    dInstruction: $('d-instruction'),
+    dElevated: $('d-elevated'),
+
+    remindersCard: $('reminders-card'),
+    reminders: $('reminders'),
+    remindersSummary: $('reminders-summary'),
+    remindersRefresh: $('reminders-refresh'),
+    remindForm: $('remind-form'),
+    rMins: $('r-mins'),
+    rText: $('r-text'),
+
+    machineCard: $('machine-card'),
+    voicemodeRow: $('voicemode-row'),
+    vmOn: $('vm-on'),
+    vmOff: $('vm-off'),
+    projects: $('projects'),
+    projectsRow: $('projects-row'),
+    projectsRefresh: $('projects-refresh'),
   };
 
   /* ------------------------------------------------------------------ *
@@ -151,10 +186,36 @@
     // rather than by index: the board re-sorts itself as statuses change, and
     // an expansion that followed position would jump to a different group.
     agentExpanded: {},
-    // The armed row-action confirmation, if any: {id, op, kind, target,
-    // summary, label}. Exactly one at a time — a second gated click supersedes
-    // the first, and the server's token is single-use either way.
-    agentConfirm: null,
+
+    // ---- the command layer (protocol §3.3, §3.4) ----------------------
+    // What this page may invoke, from {"t":"ops"} on connect. The controls
+    // are built from it: which ones exist at all, the agent picker's
+    // choices, the reminder field's range. Not a copy of the schema kept
+    // here — that is the drift the registry exists to delete.
+    catalog: null,
+    // Outstanding {"t":"op"} requests, by the `rid` they will be answered
+    // on. A result has to say which request it answers: the page can have
+    // several in flight (a board refresh, a read, a dispatch).
+    opSeq: 0,
+    opWait: {},
+    // Armed confirmations, by SLOT — a string naming the control that asked,
+    // e.g. "job|42|job.stop" or "dispatch". Several controls may legitimately
+    // hold their own question at once; the server's store is keyed by the
+    // token, which is derived from (op, args), so they cannot be confused.
+    // Each entry keeps the exact args it armed with, because the second click
+    // must re-send them byte for byte.
+    confirm: {},
+    // Which row the send box points at: {kind, id, label, job}. An EXACT
+    // identity, never a sentence — this is what replaced the composer prefill
+    // that docs/command-layer.md §1.1 exists to describe.
+    target: null,
+    projects: null,
+    reminders: null,
+    // Confirmations armed elsewhere and waiting for a click here (§3.5).
+    // `pendingShown` is the id list currently on screen, so the age tick can
+    // re-render without re-arming every card's safety delay.
+    pendingCards: [],
+    pendingShown: null,
   };
 
   /* ------------------------------------------------------------------ *
@@ -389,6 +450,10 @@
       S.framesSincePong = 0;
       setConn('live', 'Connected');
       sendJSON({ t: 'hello', mode: S.mode });
+      // The capability list, once per connection: it is what the controls
+      // below are built from, and the server generates it from the registry
+      // rather than this page keeping a copy (protocol §3.3, §3.4).
+      sendJSON({ t: 'ops' });
     };
 
     ws.onmessage = (ev) => {
@@ -416,6 +481,14 @@
     ws.onclose = (e) => {
       S.ws = null;
       S.session = null;
+      // Nothing will answer these now. Tell each control so, rather than
+      // leaving it waiting out its timeout for a socket that is already gone.
+      const waiting = S.opWait;
+      S.opWait = {};
+      Object.keys(waiting).forEach((rid) => {
+        waiting[rid].done(localFailure(waiting[rid].op, 'offline',
+                                       'the socket closed'));
+      });
       renderPills();
       // Playback state belongs to the session that just died; keep queued
       // audio out of the next one.
@@ -539,7 +612,9 @@
         break;
 
       case 'pending':
-        showPending(m);
+        // The whole SET, change-gated by the server (§3.5).
+        S.pendingCards = m.cards || [];
+        renderPending();
         break;
 
       case 'agents':
@@ -547,28 +622,35 @@
         renderAgents();
         break;
 
-      case 'agent-confirm':
-        // The server armed a one-shot token for a destructive row action and
-        // is asking the row to put the question. Nothing has been done yet.
-        S.agentConfirm = {
-          id: m.id,
-          op: m.op,
-          kind: m.kind,
-          target: m.target,
-          summary: m.summary || m.op,
-          label: m.target,
-        };
-        renderAgents();
-        // The token expires server-side; drop our copy on the same clock so
-        // a stale question does not sit on the board looking live.
-        if (S.agentConfirmTimer) clearTimeout(S.agentConfirmTimer);
-        S.agentConfirmTimer = setTimeout(() => {
-          if (S.agentConfirm && S.agentConfirm.id === m.id) {
-            S.agentConfirm = null;
-            renderAgents();
-          }
-        }, (m.ttl || 20) * 1000);
+      case 'ops':
+        // The generated capability list (§3.3). Every control on this page is
+        // built from it — which ones exist at all, the dispatch picker's
+        // choices, the reminder field's range. Nothing here restates a schema.
+        S.catalog = m.catalog || {};
+        sys('info', Object.keys(S.catalog).length
+                    + ' ops available to this page.');
+        applyCatalog();
+        refreshProjects();
+        refreshReminders();
         break;
+
+      case 'op-result': {
+        // EVERY refusal arrives this way, never as {"t":"error"} — a page
+        // that has to parse two shapes to learn what happened will end up
+        // parsing only one of them.
+        const w = S.opWait[m.rid];
+        delete S.opWait[m.rid];
+        if (!w) {
+          sys('warn', 'A result arrived for a request this page did not make'
+                      + ' (rid ' + JSON.stringify(m.rid) + '): '
+                      + (m.op || '?') + ' '
+                      + (m.ok ? 'ok' : 'refused (' + ((m.error || {}).code
+                                                      || '?') + ')'));
+          break;
+        }
+        w.done(m);
+        break;
+      }
 
       case 'log':
         sys(m.level || 'info', m.msg || '');
@@ -608,37 +690,63 @@
   }
 
   /* ------------------------------------------------------------------ *
-   * Pending confirmations (protocol §3 "pending", migration doc §5.8)
+   * Pending confirmations (protocol §3 "pending" and §3.5)
+   *
+   * Confirmations armed SOMEWHERE ELSE — by voice, or from a terminal. A
+   * control on this page asks its own question where it stands (§3.4); these
+   * have no control to ask from, because the thing that armed them was a
+   * sentence spoken at the room.
+   *
+   * The server sends the whole SET, so a card appears and disappears with the
+   * record rather than needing a second message meaning "that one is gone".
+   * Redeeming is re-sending the armed op with its token, exactly as a row
+   * does; the id, the op and its arguments all ride in the card, because the
+   * token is derived from them and nothing but a byte-identical re-send can
+   * redeem it.
    * ------------------------------------------------------------------ */
 
-  function showPending(m) {
-    if (!m.id) return;
-    if (document.getElementById('pending-' + m.id)) return;
+  const PENDING_HEAD = {
+    elevation: 'Confirm elevated permissions',
+    undo: 'Confirm undo',
+  };
+
+  function renderPending() {
+    const now = Date.now();
+    const cards = (S.pendingCards || []).filter(
+      (c) => c.id && (!c.expires || c.expires * 1000 > now));
+
+    // Nothing to redraw, and redrawing anyway would re-arm every card's
+    // safety delay on a 15 s timer.
+    const ids = cards.map((c) => c.id).join(',');
+    if (ids === S.pendingShown) return;
+    S.pendingShown = ids;
 
     // If a button currently has focus, a keystroke already on its way would
-    // land on whatever button occupies that spot next. Drop focus so the
+    // land on whatever button occupies that spot next. Drop focus so an
     // arriving card cannot inherit it.
     if (document.activeElement && document.activeElement.tagName === 'BUTTON') {
       document.activeElement.blur();
     }
 
+    el.pending.textContent = '';
+    cards.forEach((c) => el.pending.appendChild(pendingCard(c)));
+  }
+
+  function pendingCard(c) {
     const card = document.createElement('div');
-    card.className = 'pending-card ' + (m.kind || '');
-    card.id = 'pending-' + m.id;
+    card.className = 'pending-card ' + (c.kind || '');
 
     const head = document.createElement('div');
     head.className = 'pending-head';
-    head.textContent =
-      m.kind === 'elevation'
-        ? 'Confirm elevated permissions'
-        : m.kind === 'undo'
-          ? 'Confirm undo'
-          : 'Confirmation required';
+    head.textContent = PENDING_HEAD[c.kind] || 'Confirmation required';
     card.appendChild(head);
 
     const body = document.createElement('div');
     body.className = 'pending-body';
-    body.textContent = m.summary || '(no summary provided)';
+    // The same phrasing a row uses, over the same structured summary — one
+    // place where the op layer's facts become a sentence.
+    body.textContent = confirmQuestion({ op: c.op, summary: c.summary,
+                                         label: '' });
     card.appendChild(body);
 
     const row = document.createElement('div');
@@ -664,26 +772,328 @@
     note.textContent = 'Arming…';
     card.appendChild(note);
 
-    el.pending.appendChild(card);
-
     setTimeout(() => {
       yes.disabled = false;
-      note.textContent = 'Click Confirm — this is deliberately not keyboard-focused.';
+      note.textContent =
+        'Click Confirm — this is deliberately not keyboard-focused.';
     }, CONFIRM_ARM_MS);
 
     yes.addEventListener('click', () => {
-      sendJSON({ t: 'confirm', id: m.id });
-      appendLine('sys', 'confirmed', head.textContent + ' — ' + (m.summary || ''), null);
+      // RE-SEND THE ARMED OP WITH ITS TOKEN. Not `confirm.redeem`, which
+      // exists for a caller holding only an id: that route never reaches an
+      // op body with the record's captured state, so an elevation redeemed
+      // through it would quietly run with `edits` and an undo would delete
+      // nothing (docs/command-protocol.md §5.4, §2.11).
+      runOp('pending|' + c.id, c.op, c.args || {}, {
+        confirm: c.id,
+        done: (env) => {
+          if (env.ok) {
+            appendLine('sys', 'confirmed', head.textContent + ' — '
+                                           + body.textContent, null);
+          } else {
+            sys('warn', 'That confirmation did not go through ('
+                        + ((env.error || {}).code || '?') + ').');
+          }
+        },
+      });
       card.remove();
+      S.pendingShown = null; // let the next set rebuild from scratch
     });
 
     // The protocol has no "reject" message; dismissing just clears the card
-    // locally and lets the server's own pending window expire.
+    // locally and lets the record's own window expire.
     no.addEventListener('click', () => {
-      sys('info', 'Dismissed pending ' + m.id + ' (server-side timeout still applies).');
+      sys('info', 'Dismissed — the confirmation lapses on its own.');
       card.remove();
+      S.pendingShown = null;
+    });
+    return card;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * The command layer (protocol §3.3, §3.4)
+   *
+   * This is the point of the whole refactor. Clicking a job row used to
+   * compose the English sentence `tell Locke to ` and ship it back as
+   * {"t":"text"}, so the server could recover an integer the page already
+   * had — through two model calls and a fuzzy resolver that guesses when it
+   * is unsure. A click carries an exact identity; an op is how it stays one.
+   *
+   * Three rules below are load-bearing:
+   *
+   * 1. REDEEMING IS RE-SENDING THE OP WITH ITS TOKEN, never `confirm.redeem`.
+   *    Only the re-execute branch hands an op body the confirm record's
+   *    captured state, and that is the only thing that can grant
+   *    perm:"full" (docs/command-protocol.md §5.4). A "simplified" elevation
+   *    button on confirm.redeem silently downgrades every grant.
+   * 2. A CLICK HANDLER CLOSES OVER ITS OWN ROW'S DATA. The board redraws
+   *    every few seconds; an action that looked its target back up in the
+   *    current snapshot could be retargeted between the render and the click.
+   * 3. THE CONTROLS COME FROM THE CATALOGUE. `{"t":"ops"}` says which ops
+   *    exist, what their arguments are and which are gated; nothing here
+   *    restates a schema.
+   * ------------------------------------------------------------------ */
+
+  // A request with no answer is a control stuck saying "working…" for ever.
+  // Generous, because a mutating op queues behind `cmd_lock` and a command
+  // that is still with the model can hold it for seconds.
+  const OP_TIMEOUT_MS = 60000;
+
+  // The four refusals that mean "the confirmation gate stopped this", as
+  // opposed to "the op ran and said no" (ignis-web.py's GATE_CODES).
+  const GATE_CODES = ['needs_confirm', 'mismatch', 'expired', 'nothing_pending'];
+
+  function opSpec(name) {
+    return (S.catalog && S.catalog[name]) || null;
+  }
+
+  /* A control whose op is not in the catalogue is not drawn at all. That is
+   * the honest reading of a generated capability list: if the server will
+   * not let this page invoke it, there is nothing to press. */
+  function haveOp(name) {
+    return !!opSpec(name);
+  }
+
+  function catArg(name, key) {
+    const s = opSpec(name);
+    return (s && s.args && s.args[key]) || null;
+  }
+
+  function catConfirmWhen(name) {
+    const s = opSpec(name);
+    return (s && s.confirm_when) || '';
+  }
+
+  /* One argument, shaped by the catalogue's declaration of it. The clamp is
+   * the server's rule (reminder.create's `seconds` carries `clamp: true`),
+   * applied here too so the page never shows a number it did not send. */
+  function coerceArg(spec, raw) {
+    if (!spec) return raw;
+    if (spec.type === 'integer') {
+      let n = Math.round(Number(raw));
+      if (!isFinite(n)) return raw; // let the server answer bad_args
+      if (spec.clamp) {
+        if (typeof spec.minimum === 'number') n = Math.max(spec.minimum, n);
+        if (typeof spec.maximum === 'number') n = Math.min(spec.maximum, n);
+      }
+      return n;
+    }
+    if (spec.type === 'boolean') return !!raw;
+    if (spec.type === 'array') return Array.isArray(raw) ? raw : [raw];
+    return raw;
+  }
+
+  function buildArgs(name, values) {
+    const spec = opSpec(name);
+    const args = spec ? spec.args || {} : {};
+    const out = {};
+    Object.keys(values).forEach((k) => {
+      const v = values[k];
+      // An absent optional argument is absent, not empty: `project_dir: ""`
+      // is a path that does not exist, while omitting it is the distinct and
+      // recoverable `project_required` (docs/command-protocol.md §5.2).
+      if (v === undefined || v === null || v === '') return;
+      out[k] = coerceArg(args[k], v);
+    });
+    return out;
+  }
+
+  /* ---- the wire ----------------------------------------------------- */
+
+  /* An envelope this page made up because the request never reached the
+   * server. `local` is what tells the outcome renderer apart from a real
+   * refusal: the server's error codes are a closed vocabulary and neither of
+   * these is in it, and nothing broadcast a log line for something that was
+   * never sent. */
+  function localFailure(name, code, message) {
+    return { ok: false, local: true, op: name,
+             error: { code: code, message: message } };
+  }
+
+  function sendOp(name, args, confirm, done) {
+    S.opSeq += 1;
+    const rid = 'c' + S.opSeq;
+    const msg = { t: 'op', rid: rid, op: name, args: args || {} };
+    if (confirm) msg.confirm = confirm;
+    if (!sendJSON(msg)) {
+      done(localFailure(name, 'offline', 'not connected'));
+      return null;
+    }
+    S.opWait[rid] = { op: name, done: done, at: Date.now() };
+    return rid;
+  }
+
+  /* What the page says about a result nobody else will.
+   *
+   * The server already broadcasts a {"t":"log"} line for every MUTATING op
+   * that actually ran or was refused by its own body, to every open tab. Two
+   * lines for one click is noise, so this stays quiet for exactly those and
+   * speaks for the rest: read-only ops, and the confirmation gate — which
+   * broadcasts nothing, because nothing happened. `mutates` comes from the
+   * catalogue, so this cannot drift from what the server does. */
+  function reportOp(env) {
+    if (env.ok) return;
+    const err = env.error || {};
+    const code = err.code || '?';
+    if (env.local) {
+      sys('warn', env.op + ': ' + (err.message || code) + '.');
+      return;
+    }
+    const spec = opSpec(env.op);
+    if (spec && spec.mutates && GATE_CODES.indexOf(code) < 0) return;
+    sys('warn', env.op + ' refused (' + code + ').');
+  }
+
+  /* One control, one op.
+   *
+   * `slot` names where the question goes if the server gates this. `opts`
+   * carries `label` (display only — it never reaches an argument list),
+   * `done` (what to do with the envelope) and, on a redeem, `confirm`. */
+  function runOp(slot, name, args, opts) {
+    opts = opts || {};
+    sendOp(name, args, opts.confirm || null, (env) => {
+      if (!env.ok && env.error && env.error.code === 'needs_confirm'
+          && env.confirm) {
+        // Nothing has happened. The server armed a token bound to this op and
+        // these arguments, and the control asks its question in place.
+        armConfirm(slot, name, args, env.confirm, opts);
+        return;
+      }
+      clearConfirm(slot);
+      renderConfirms();
+      if (opts.done) opts.done(env);
+      else reportOp(env);
     });
   }
+
+  function armConfirm(slot, name, args, block, opts) {
+    clearConfirm(slot);
+    const ttl = Math.max(1, Number(block.ttl) || 20);
+    // `confirm` must not survive into the next arming: a re-armed question
+    // carrying the previous token would redeem nothing and report a mismatch.
+    const keep = {};
+    Object.keys(opts || {}).forEach((k) => {
+      if (k !== 'confirm') keep[k] = opts[k];
+    });
+    const c = {
+      id: block.id, op: name, args: args, summary: block.summary || {},
+      label: keep.label || '', opts: keep,
+    };
+    // The token expires server-side; drop our copy on the same clock so a
+    // dead question is not left on screen looking live.
+    c.timer = setTimeout(() => {
+      if (S.confirm[slot] === c) {
+        delete S.confirm[slot];
+        renderConfirms();
+      }
+    }, ttl * 1000);
+    S.confirm[slot] = c;
+    renderConfirms();
+  }
+
+  function clearConfirm(slot) {
+    const c = S.confirm[slot];
+    if (!c) return;
+    if (c.timer) clearTimeout(c.timer);
+    delete S.confirm[slot];
+  }
+
+  /* The question, composed here from the STRUCTURED summary the op layer
+   * armed with. The server sends facts (`{"job_id":3,"total":7,…}`) and this
+   * is the only place they become a sentence — which is why the same record
+   * can be phrased in English here and in Ignis's voice on the speech path. */
+  function confirmQuestion(c) {
+    const s = c.summary || {};
+    const who = c.label || s.name
+      || (s.job_id !== undefined ? 'task ' + s.job_id : c.op);
+    switch (c.op) {
+      case 'job.stop':
+        return 'Stop ' + who + '?';
+      case 'job.undo':
+        return 'Throw away ' + (s.total || 0) + ' file'
+          + ((s.total === 1) ? '' : 's') + ' from ' + who
+          + '? Nothing is committed, so this cannot be got back.';
+      case 'job.dispatch':
+        return 'Start ' + who + ' on ' + (s.project || 'that project')
+          + ' with FULL permissions — commands, not just edits?';
+      case 'job.send':
+        return 'Continue ' + who + ' with FULL permissions?';
+      case 'session.private':
+        return s.on ? 'Make ' + who + ' private?'
+          : 'Let Ignis read, quote and address ' + who + ' again?';
+      case 'session.dismiss':
+        return 'Take ' + who + ' off the board? (kept in retired/, not deleted)';
+      default:
+        return c.op + '?';
+    }
+  }
+
+  function confirmBar(slot, c) {
+    const bar = document.createElement('div');
+    bar.className = 'agent-confirm';
+
+    const q = document.createElement('span');
+    q.className = 'q';
+    q.textContent = confirmQuestion(c);
+    const when = catConfirmWhen(c.op);
+    if (when) q.title = c.op + ' — asks ' + when;
+    bar.appendChild(q);
+
+    const yes = document.createElement('button');
+    yes.type = 'button';
+    yes.className = 'rowact is-confirm';
+    yes.textContent = 'confirm';
+    yes.addEventListener('click', () => {
+      // RE-SEND THE OP with its token — the same op, the same arguments, plus
+      // `confirm`. Not confirm.redeem: that route never reaches an op body
+      // with the record's captured state, so an elevation redeemed through it
+      // would quietly run with `edits` (docs/command-protocol.md §5.4).
+      const opts = {};
+      Object.keys(c.opts).forEach((k) => { opts[k] = c.opts[k]; });
+      opts.confirm = c.id;
+      runOp(slot, c.op, c.args, opts);
+    });
+    bar.appendChild(yes);
+
+    const no = document.createElement('button');
+    no.type = 'button';
+    no.className = 'rowact';
+    no.textContent = 'cancel';
+    no.addEventListener('click', () => {
+      // Purely local: an unredeemed token expires on its own, and there is
+      // nothing to undo because nothing was done.
+      clearConfirm(slot);
+      renderConfirms();
+    });
+    bar.appendChild(no);
+    return bar;
+  }
+
+  /* Slots that live outside the agent board draw themselves here; the ones
+   * that belong to a row are drawn by renderAgents. */
+  function renderSlot(slot, box) {
+    if (!box) return;
+    box.textContent = '';
+    const c = S.confirm[slot];
+    if (c) box.appendChild(confirmBar(slot, c));
+  }
+
+  function renderConfirms() {
+    renderAgents();
+    renderSlot('dispatch', el.dispatchConfirm);
+    renderSlot('send', el.targetConfirm);
+  }
+
+  // A control must not sit waiting for an answer that is never coming.
+  setInterval(() => {
+    const now = Date.now();
+    Object.keys(S.opWait).forEach((rid) => {
+      const w = S.opWait[rid];
+      if (now - w.at < OP_TIMEOUT_MS) return;
+      delete S.opWait[rid];
+      w.done(localFailure(w.op, 'timeout', 'no answer from the server'));
+    });
+  }, 5000);
 
   /* ------------------------------------------------------------------ *
    * Agent overview (protocol §3 "agents")
@@ -720,16 +1130,91 @@
     return j.name || 'task ' + j.id;
   }
 
-  /* What clicking a row puts in the composer. These are the controller's own
-   * phrasings ("tell Locke to …", "tell the claude session in X to …"), so
-   * whatever the user types after it routes the way they expect — the row is
-   * a shortcut for addressing, never an action of its own. */
-  function jobAddress(j) {
-    return 'tell ' + jobTitle(j) + ' to ';
+  /* Selecting a row points the send box at it — by its EXACT identity, which
+   * is the whole difference from what this used to do. Until Phase 3b a row
+   * click pre-filled the composer with `tell Locke to `, and the server then
+   * spent two model calls and a fuzzy resolver recovering the integer 42 that
+   * the page had held all along. */
+  function selectTarget(t) {
+    S.target = t;
+    // A selection is about a different row now; a question armed for the old
+    // one has nothing to do with this box any more.
+    clearConfirm('send');
+    renderTarget();
+    renderAgents();
+    el.targetText.focus();
   }
 
-  function sessionAddress(s) {
-    return 'tell the ' + s.kind + ' session in ' + s.project + ' to ';
+  function clearTarget() {
+    S.target = null;
+    clearConfirm('send');
+    renderTarget();
+    renderAgents();
+  }
+
+  function targetKey() {
+    return S.target ? S.target.kind + '|' + S.target.id : '';
+  }
+
+  function renderTarget() {
+    const t = S.target;
+    el.targetForm.hidden = !t;
+    el.agentsHint.hidden = !!t;
+    if (t) {
+      el.targetName.textContent = t.label + (t.job ? '' : ' · ' + t.kind);
+      // `session.send` has no `elevated` argument, and the catalogue is what
+      // says so — not a rule written down twice.
+      el.targetElevRow.hidden = !(t.job && catArg('job.send', 'elevated'));
+    }
+    renderSlot('send', el.targetConfirm);
+  }
+
+  /* What a read puts in the transcript. `job.read` and `session.read` return
+   * the message as data; the page renders it and the voice path speaks it —
+   * neither is the op's business (docs/command-protocol.md §1.3). */
+  function showRead(label, env) {
+    if (env.ok) {
+      appendLine('said', label, env.data.message || '(nothing recorded)', null);
+      return;
+    }
+    const code = env.error && env.error.code;
+    if (code === 'nothing_to_do') {
+      sys('info', label + ' has not reported anything yet.');
+      return;
+    }
+    if (code === 'private_session') {
+      sys('info', label + ' is private — nothing was recorded to read.');
+      return;
+    }
+    reportOp(env);
+  }
+
+  function showDiff(label, env) {
+    if (!env.ok) {
+      reportOp(env);
+      return;
+    }
+    const d = env.data;
+    const changed = d.files || [];
+    const fresh = d['new'] || [];
+    const n = changed.length + fresh.length;
+    const bits = [n + ' file' + (n === 1 ? '' : 's'),
+                  '+' + (d.added || 0) + ' / -' + (d.removed || 0)];
+    if ((d.commits || []).length) {
+      bits.push((d.commits || []).length + ' commit'
+                + (d.commits.length === 1 ? '' : 's'));
+    }
+    const names = changed.concat(fresh.map((f) => f + '  (new)'));
+    appendLine('sys', 'diff',
+               label + ' — ' + bits.join(' · ')
+               + (names.length ? '\n' + names.join('\n') : ''), null);
+  }
+
+  /* One row-action descriptor, or null when the catalogue does not offer the
+   * op. `.filter(Boolean)` at the call site is what drops it. */
+  function rowact(opName, text, title, danger, slot, run) {
+    if (opName && !haveOp(opName)) return null;
+    return { text: text, title: title, danger: !!danger, slot: slot, run: run };
   }
 
   function agentRow(o) {
@@ -778,15 +1263,12 @@
     age.textContent = ago(o.since);
     b.appendChild(age);
 
-    // A row with no address is one Ignis has been told not to touch: it still
-    // reports itself on the board, but offering "tell it to …" would be an
-    // invitation to a command he is going to refuse.
-    if (o.address) {
-      b.addEventListener('click', () => {
-        el.text.value = o.address;
-        el.text.focus();
-        el.text.setSelectionRange(el.text.value.length, el.text.value.length);
-      });
+    // A row with no `onSelect` is one nothing may be addressed to: a folded
+    // summary, which stands for several sessions and can name none of them,
+    // or a private one, which Ignis has been told to leave alone.
+    if (o.onSelect) {
+      b.addEventListener('click', o.onSelect);
+      if (o.selected) b.classList.add('agent-selected');
     } else {
       b.classList.add('agent-inert');
       // Still a row, still readable, still carries its tooltip — but out of
@@ -797,81 +1279,84 @@
       b.tabIndex = -1;
     }
 
+    const acts = (o.actions || []).filter(Boolean);
+
     // No actions: the row is the whole thing, as it was before row actions
     // existed. Returning the bare button keeps that case byte-identical.
-    if (!o.actions || !o.actions.length) return b;
+    if (!acts.length) return b;
 
     const wrap = document.createElement('div');
     wrap.className = 'agent-wrap';
     wrap.appendChild(b);
 
-    const armed = S.agentConfirm;
-    const isArmed =
-      armed && armed.kind === o.opKind && armed.target === o.opId;
-
-    if (isArmed) {
-      // The row asks its own question, in place. Nothing has happened on the
-      // server yet — it has only armed a token bound to this op and target.
-      const bar = document.createElement('div');
-      bar.className = 'agent-confirm';
-      const q = document.createElement('span');
-      q.className = 'q';
-      q.textContent = capitalize(armed.summary) + '?';
-      bar.appendChild(q);
-      const yes = document.createElement('button');
-      yes.type = 'button';
-      yes.className = 'rowact is-confirm';
-      yes.textContent = 'confirm';
-      yes.addEventListener('click', () => {
-        sendAgentOp(armed.op, armed.kind, armed.target, armed.label, armed.id);
-        S.agentConfirm = null;
-        renderAgents();
-      });
-      const no = document.createElement('button');
-      no.type = 'button';
-      no.className = 'rowact';
-      no.textContent = 'cancel';
-      no.addEventListener('click', () => {
-        // Purely local: an unredeemed token expires on its own, and there is
-        // nothing to undo because nothing was done.
-        S.agentConfirm = null;
-        renderAgents();
-      });
-      bar.appendChild(yes);
-      bar.appendChild(no);
-      wrap.appendChild(bar);
+    // A question armed for one of this row's actions replaces the strip
+    // rather than sitting beside it: while the row is asking, the answer is
+    // the only thing it should be possible to give it.
+    let armed = null;
+    acts.forEach((a) => {
+      if (!armed && a.slot && S.confirm[a.slot]) armed = a.slot;
+    });
+    if (armed) {
+      wrap.appendChild(confirmBar(armed, S.confirm[armed]));
       return wrap;
     }
 
     const strip = document.createElement('div');
     strip.className = 'agent-actions';
-    o.actions.forEach((a) => {
+    acts.forEach((a) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rowact' + (a.danger ? ' is-danger' : '');
       btn.textContent = a.text;
       if (a.title) btn.title = a.title;
-      btn.addEventListener('click', () =>
-        sendAgentOp(a.op, o.opKind, o.opId, o.name)
-      );
+      btn.addEventListener('click', a.run);
       strip.appendChild(btn);
     });
     wrap.appendChild(strip);
     return wrap;
   }
 
-  function capitalize(s) {
-    return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
-  }
-
-  /* One message for every row action. `confirm` is absent on the first
-   * click: the server answers a gated op with {"t":"agent-confirm"} and the
-   * row asks the question. Sending it again WITH the id it issued is what
-   * executes. See protocol §3 "agent-op". */
-  function sendAgentOp(op, kind, id, label, confirm) {
-    const msg = { t: 'agent-op', op, kind, id, label };
-    if (confirm) msg.confirm = confirm;
-    if (!sendJSON(msg)) sys('warn', 'Not connected — cannot do that.');
+  /* What one job row can do. Every argument is closed over here, at render
+   * time, from this row's own record — a redraw four seconds later builds a
+   * fresh closure over a fresh record and cannot retarget an old one. */
+  function jobActions(j) {
+    const jid = j.id;
+    const label = jobTitle(j);
+    const key = 'job|' + jid;
+    const busy = j.status === 'running' || j.status === 'starting';
+    const go = (opName, opts) => {
+      const slot = key + '|' + opName;
+      runOp(slot, opName, buildArgs(opName, { job_id: jid }),
+            Object.assign({ label: label }, opts || {}));
+    };
+    const A = [];
+    if (!j.focus) {
+      A.push(rowact('job.focus', 'focus',
+                    '"tell him to …" will mean this task',
+                    false, key + '|job.focus', () => go('job.focus')));
+    }
+    if (busy) {
+      A.push(rowact('job.stop', 'stop', 'terminate this task’s process group',
+                    true, key + '|job.stop', () => go('job.stop')));
+    }
+    A.push(rowact('job.read', 'read', 'what this task last reported',
+                  false, key + '|job.read',
+                  () => go('job.read', { done: (e) => showRead(label, e) })));
+    A.push(rowact('job.diff', 'diff', 'what it has changed on disk',
+                  false, key + '|job.diff',
+                  () => go('job.diff', { done: (e) => showDiff(label, e) })));
+    if (!busy) {
+      // The op refuses a running task anyway (`job_running`); not drawing the
+      // button is an affordance, not the guard.
+      A.push(rowact('job.undo', 'undo',
+                    'throw away this task’s working-tree changes',
+                    true, key + '|job.undo', () => go('job.undo')));
+    }
+    A.push(rowact('job.send', 'send', 'give it a follow-up instruction',
+                  false, null,
+                  () => selectTarget({ kind: 'job', id: String(jid),
+                                       label: label, job: true })));
+    return A;
   }
 
   /* What a single session row can do. Marking one private is the action
@@ -879,29 +1364,47 @@
    * from inside the session itself (`ignis private`), which is exactly when
    * it does not occur to you — you think of it while looking at the board.
    *
-   * Note which direction is gated. Turning privacy ON only ever removes
-   * Ignis's reach, so it happens on the first click. Turning it OFF removes
-   * a protection the user deliberately placed, so the server makes the row
-   * ask first. */
-  function sessionActions(s) {
+   * Note which direction is gated, and keep it. Turning privacy ON only ever
+   * removes Ignis's reach, so it happens on the first click. Turning it OFF
+   * removes a protection the user deliberately placed, so the op makes the
+   * row ask first.
+   *
+   * A PRIVATE ROW OFFERS EXACTLY ONE CONTROL — its own privacy, off. Not
+   * read, not send: those are the two acts the mark exists to prevent,
+   * `session.read` and `session.send` refuse them, and a button whose only
+   * possible outcome is a refusal is a worse answer than no button. */
+  function sessionActions(s, label) {
     if (!s.id) return [];
-    const acts = [];
+    const key = s.kind + '|' + s.id;
+    const sess = { kind: s.kind, id: s.id };
+    const go = (opName, extra, opts) => {
+      const slot = key + '|' + opName;
+      runOp(slot, opName,
+            buildArgs(opName, Object.assign({ session: sess }, extra || {})),
+            Object.assign({ label: label }, opts || {}));
+    };
     if (s.private) {
-      acts.push({
-        op: 'private-off', text: 'un-private', danger: true,
-        title: 'let Ignis quote, speak about and relay into this session again',
-      });
-    } else {
-      acts.push({
-        op: 'private-on', text: 'private',
-        title: 'hands off: nothing stored, nothing spoken, no relaying in',
-      });
+      return [rowact('session.private', 'un-private',
+                     'let Ignis read, quote and relay into this session again',
+                     true, key + '|session.private',
+                     () => go('session.private', { on: false }))];
     }
-    acts.push({
-      op: 'dismiss', text: 'dismiss', danger: true,
-      title: 'set this record aside (kept in retired/, not deleted)',
-    });
-    return acts;
+    return [
+      rowact('session.private', 'private',
+             'hands off: nothing stored, nothing spoken, no relaying in',
+             false, key + '|session.private',
+             () => go('session.private', { on: true })),
+      rowact('session.read', 'read', 'what this session last said',
+             false, key + '|session.read',
+             () => go('session.read', null, { done: (e) => showRead(label, e) })),
+      rowact('session.send', 'send', 'relay an instruction into this session',
+             false, null,
+             () => selectTarget({ kind: s.kind, id: s.id, label: label,
+                                  job: false })),
+      rowact('session.dismiss', 'dismiss',
+             'set this record aside (kept in retired/, not deleted)',
+             true, key + '|session.dismiss', () => go('session.dismiss')),
+    ];
   }
 
   function groupLabel(text) {
@@ -957,26 +1460,14 @@
         // process group) and it can be made the default for vague references.
         // It is never "private" — that mark belongs to sessions the user
         // owns, not to work Ignis started himself.
-        const jobActions = [];
-        if (!j.focus) {
-          jobActions.push({
-            op: 'focus', text: 'focus',
-            title: '"tell him to …" will mean this task',
-          });
-        }
-        if (j.status === 'running' || j.status === 'starting') {
-          jobActions.push({
-            op: 'stop', text: 'stop', danger: true,
-            title: 'terminate this task’s process group',
-          });
-        }
         box.appendChild(
           agentRow({
             status: j.status,
             name: jobTitle(j),
-            opKind: 'job',
-            opId: String(j.id),
-            actions: jobActions,
+            actions: jobActions(j),
+            selected: targetKey() === 'job|' + j.id,
+            onSelect: () => selectTarget({ kind: 'job', id: String(j.id),
+                                           label: jobTitle(j), job: true }),
             flags,
             meta:
               (j.name ? 'task ' + j.id + ' · ' : '') +
@@ -992,7 +1483,6 @@
               j.status === 'running' || j.status === 'starting'
                 ? j.started || j.updated
                 : j.updated,
-            address: jobAddress(j),
             title: j.last_message || j.prompt || '',
           })
         );
@@ -1014,28 +1504,34 @@
         // A folded row is a summary, and a row action on a summary is a lie:
         // "make this private" would mark exactly one of the four sessions it
         // claims to stand for. So a group offers expansion instead, and the
-        // actions live on the individual rows underneath it.
+        // actions live on the individual rows underneath it. It cannot be a
+        // send target either, for exactly the same reason — there is no one
+        // identity for the box to carry.
+        const label = s.project || s.kind;
+        const folded = n > 1;
         box.appendChild(
           agentRow({
             status: s.status,
-            name: s.project + (n > 1 ? ' ×' + n : ''),
+            name: s.project + (folded ? ' ×' + n : ''),
             flags: s.private ? [{ text: '· private' }] : [],
             meta: s.kind + ' · ' + (STATUS_WORD[s.status] || s.status),
             sub: s.last_message,
             since: s.updated,
-            // Private sessions are shown but not addressable — see agentRow.
-            address: s.private ? '' : sessionAddress(s),
-            opKind: s.kind,
-            opId: s.id,
-            actions: n > 1 ? [] : sessionActions(s),
+            selected: !folded && targetKey() === s.kind + '|' + s.id,
+            // Private and folded rows are shown but never addressable.
+            onSelect: (folded || s.private || !s.id) ? null
+              : () => selectTarget({ kind: s.kind, id: s.id, label: label,
+                                     job: false }),
+            actions: folded ? [] : sessionActions(s, label),
             title:
               (s.dir || '') +
               (s.private ? '\nprivate — Ignis leaves this session alone' : '') +
-              (n > 1 ? '\n' + n + ' sessions — newest shown' : s.id ? '\n' + s.id : ''),
+              (folded ? '\n' + n + ' sessions — newest shown'
+                : s.id ? '\n' + s.id : ''),
           })
         );
 
-        if (n > 1 && members.length) {
+        if (folded && members.length) {
           const more = document.createElement('div');
           more.className = 'agents-more is-link';
           more.textContent = open
@@ -1049,6 +1545,10 @@
           box.appendChild(more);
           if (open) {
             members.forEach((m) => {
+              // Expanded out of a group, each of these is now one exact
+              // session — so it gets the actions and the selection the
+              // summary above it could not carry.
+              const one = { ...s, id: m.id };
               box.appendChild(
                 agentRow({
                   status: s.status,
@@ -1057,10 +1557,11 @@
                   meta: s.kind + ' · ' + s.project + ' · ' +
                         (STATUS_WORD[s.status] || s.status),
                   since: m.updated,
-                  address: '',
-                  opKind: s.kind,
-                  opId: m.id,
-                  actions: sessionActions({ ...s, id: m.id }),
+                  selected: targetKey() === s.kind + '|' + m.id,
+                  onSelect: (s.private || !m.id) ? null
+                    : () => selectTarget({ kind: s.kind, id: m.id,
+                                           label: label, job: false }),
+                  actions: sessionActions(one, label),
                   title: (s.dir || '') + (m.id ? '\n' + m.id : ''),
                 })
               );
@@ -1105,11 +1606,343 @@
   // dozen rows) and keeps one code path for how a row looks.
   setInterval(() => {
     if (S.agents) renderAgents();
+    // A card whose window has closed goes with the same tick; the server
+    // drops it from the set too, but not before its own poll comes round.
+    renderPending();
   }, AGE_TICK_MS);
 
   el.agentsRefresh.addEventListener('click', () => {
     if (!sendJSON({ t: 'agents' })) sys('warn', 'Not connected — cannot refresh.');
   });
+
+  /* ------------------------------------------------------------------ *
+   * The send box (protocol §3.4)
+   *
+   * `job.send` or `session.send`, decided by which kind of row is selected,
+   * with the row's exact id and the typed instruction. The instruction is
+   * prose because it is *for the agent*; the target is not, and that is the
+   * whole distinction the command layer draws.
+   * ------------------------------------------------------------------ */
+
+  el.targetClear.addEventListener('click', clearTarget);
+
+  el.targetForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const t = S.target;
+    if (!t) return;
+    const body = el.targetText.value.trim();
+    if (!body) return;
+    const name = t.job ? 'job.send' : 'session.send';
+    if (!haveOp(name)) {
+      sys('warn', name + ' is not available to this page.');
+      return;
+    }
+    const values = t.job
+      ? { job_id: t.id, instruction: body, elevated: el.targetElev.checked }
+      : { session: { kind: t.kind, id: t.id }, instruction: body };
+    runOp('send', name, buildArgs(name, values), {
+      label: t.label,
+      done: (env) => {
+        if (env.ok) {
+          el.targetText.value = '';
+          el.targetElev.checked = false;
+          if (env.data && env.data.perm === 'full') {
+            sys('warn', t.label + ' continues with FULL permissions.');
+          }
+        }
+        reportOp(env);
+      },
+    });
+  });
+
+  /* ------------------------------------------------------------------ *
+   * Dispatch (protocol §3.4)
+   *
+   * The form the composer made impossible. An elevated dispatch is gated by
+   * the op, so the first press arms and asks; the second re-sends the same
+   * arguments with the token, which is the only route that can reach
+   * perm:"full".
+   * ------------------------------------------------------------------ */
+
+  function fillSelect(sel, options, placeholder) {
+    const want = sel.value;
+    sel.textContent = '';
+    if (placeholder) {
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = placeholder;
+      sel.appendChild(o);
+    }
+    options.forEach((opt) => {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.text;
+      if (opt.title) o.title = opt.title;
+      sel.appendChild(o);
+    });
+    // Keep what the user had picked across a refresh of the list.
+    if (want) sel.value = want;
+  }
+
+  function renderDispatch() {
+    const ok = haveOp('job.dispatch');
+    el.dispatchCard.hidden = !ok;
+    if (!ok) return;
+    // The agent choices are the catalogue's enum, not a list written here.
+    const agents = (catArg('job.dispatch', 'agent') || {}).enum || ['claude'];
+    fillSelect(el.dAgent, agents.map((a) => ({ value: a, text: a })), null);
+    const when = catConfirmWhen('job.dispatch');
+    el.dispatchNote.textContent = when ? 'confirms ' + when : '';
+    renderProjectSelect();
+  }
+
+  function renderProjectSelect() {
+    const list = S.projects || [];
+    // Never a free-text project. `job.dispatch` takes a directory, and this
+    // is the only place the page learns which ones exist.
+    fillSelect(el.dProject,
+               list.map((p) => ({ value: p.dir, text: p.name, title: p.dir })),
+               list.length ? 'project…' : 'no projects known');
+  }
+
+  el.dispatchForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const instruction = el.dInstruction.value.trim();
+    if (!instruction) return;
+    const values = {
+      agent: el.dAgent.value,
+      project_dir: el.dProject.value,
+      instruction: instruction,
+      elevated: el.dElevated.checked,
+    };
+    // No `label`: the confirmation's structured summary carries the codename
+    // the task was reserved under, and naming it is the whole point of
+    // arming before the click ("Start Rydia on tts-amd with FULL…").
+    runOp('dispatch', 'job.dispatch', buildArgs('job.dispatch', values), {
+      done: (env) => {
+        if (env.ok) {
+          const d = env.data;
+          el.dInstruction.value = '';
+          el.dElevated.checked = false;
+          appendLine('sys', 'dispatch',
+                     'task ' + d.job_id + ' — ' + d.name + ' · ' + d.agent
+                     + ' · ' + d.project + ' · ' + d.perm + ' permissions',
+                     null);
+          return;
+        }
+        if (env.error && env.error.code === 'project_required') {
+          // Never silently defaulted: 2026-07-20, three dispatches about
+          // other repos landed in this one and one agent invented a feature
+          // rather than admit the mismatch.
+          sys('warn', 'Pick a project — a dispatch never guesses one.');
+          return;
+        }
+        reportOp(env);
+      },
+    });
+  });
+
+  /* ------------------------------------------------------------------ *
+   * Reminders (protocol §3.4)
+   * ------------------------------------------------------------------ */
+
+  function inWords(seconds) {
+    const s = Math.max(0, Math.round(seconds));
+    if (s < 60) return 'in ' + s + 's';
+    if (s < 3600) return 'in ' + Math.round(s / 60) + 'm';
+    return 'in ' + (s / 3600).toFixed(1) + 'h';
+  }
+
+  function refreshReminders() {
+    if (!haveOp('reminder.list')) return;
+    runOp('reminders', 'reminder.list', {}, {
+      done: (env) => {
+        if (!env.ok) {
+          reportOp(env);
+          return;
+        }
+        S.reminders = env.data.reminders || [];
+        renderReminders();
+      },
+    });
+  }
+
+  function renderReminders() {
+    const box = el.reminders;
+    box.textContent = '';
+    const list = S.reminders;
+    el.remindersCard.hidden = !haveOp('reminder.create');
+    if (!list) {
+      el.remindersSummary.textContent = '';
+      return;
+    }
+    el.remindersSummary.textContent =
+      list.length ? list.length + ' pending' : 'none pending';
+    const now = Date.now() / 1000;
+    list.forEach((r) => {
+      const unit = r.unit;
+      const row = document.createElement('div');
+      row.className = 'item';
+
+      const main = document.createElement('span');
+      main.className = 'item-main';
+      main.textContent = r.text || '(a bare timer)';
+      main.title = unit;
+      row.appendChild(main);
+
+      const when = document.createElement('span');
+      when.className = 'item-when';
+      when.textContent = inWords((r.due || 0) - now);
+      row.appendChild(when);
+
+      if (haveOp('reminder.cancel')) {
+        const x = document.createElement('button');
+        x.type = 'button';
+        x.className = 'rowact is-danger';
+        x.textContent = 'cancel';
+        x.title = 'stop ' + unit;
+        // `units` is a list of EXACT unit names; "cancel the stretch one" is
+        // bind()'s job on the voice path and never crosses this boundary.
+        x.addEventListener('click', () => {
+          runOp('reminder|' + unit, 'reminder.cancel',
+                buildArgs('reminder.cancel', { units: [unit] }), {
+                  done: (env) => {
+                    reportOp(env);
+                    refreshReminders();
+                  },
+                });
+        });
+        row.appendChild(x);
+      }
+      box.appendChild(row);
+    });
+    if (!list.length) {
+      const p = document.createElement('div');
+      p.className = 'agents-empty';
+      p.textContent = 'Nothing pending.';
+      box.appendChild(p);
+    }
+  }
+
+  el.remindersRefresh.addEventListener('click', refreshReminders);
+
+  el.remindForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const mins = Number(el.rMins.value);
+    if (!isFinite(mins) || mins <= 0) return;
+    const values = { seconds: Math.round(mins * 60),
+                     text: el.rText.value.trim() };
+    const args = buildArgs('reminder.create', values);
+    runOp('remind', 'reminder.create', args, {
+      done: (env) => {
+        if (env.ok) {
+          el.rText.value = '';
+          sys('info', 'Reminder set ' + inWords(env.data.seconds) + '.');
+          refreshReminders();
+          return;
+        }
+        reportOp(env);
+      },
+    });
+  });
+
+  /* ------------------------------------------------------------------ *
+   * Machine: agent speech, and the project list (protocol §3.4)
+   *
+   * NOTE which "cancel" this panel does NOT offer. `speech.cancel` is in the
+   * catalogue and it runs hush.sh — the LOCAL speech path. It does not touch
+   * this server's speech queue or its SNAC connection, which are cancelled
+   * in-process by {"t":"cancel"} (§7). "Be quiet" on this page is and stays
+   * that message; wiring a catalogue-driven button to the op would look
+   * identical and do nothing audible here.
+   * ------------------------------------------------------------------ */
+
+  function setVoicemode(on) {
+    runOp('voicemode', 'voicemode.set', buildArgs('voicemode.set', { on: on }), {
+      done: (env) => {
+        if (!env.ok) {
+          reportOp(env);
+          return;
+        }
+        // The flag this op writes is the SAME file the server uses as its
+        // presence flag, so turning speech off with a tab open silences every
+        // producer on the machine until something re-creates it. Say so:
+        // "the machine went quiet" has already cost an evening.
+        sys(on ? 'info' : 'warn',
+            on ? 'Agent speech is on.'
+               : 'Agent speech is OFF — nothing on this machine will speak '
+                 + 'until it is turned back on, or a tab reconnects.');
+      },
+    });
+  }
+
+  el.vmOn.addEventListener('click', () => setVoicemode(true));
+  el.vmOff.addEventListener('click', () => setVoicemode(false));
+
+  function refreshProjects() {
+    if (!haveOp('projects.list')) return;
+    runOp('projects', 'projects.list', {}, {
+      done: (env) => {
+        if (!env.ok) {
+          reportOp(env);
+          return;
+        }
+        S.projects = env.data.projects || [];
+        renderProjects();
+        renderProjectSelect();
+      },
+    });
+  }
+
+  function renderProjects() {
+    const box = el.projects;
+    box.textContent = '';
+    (S.projects || []).forEach((p) => {
+      const row = document.createElement('div');
+      row.className = 'item';
+      const main = document.createElement('span');
+      main.className = 'item-main';
+      main.textContent = p.name;
+      main.title = p.dir;
+      row.appendChild(main);
+      const dir = document.createElement('span');
+      dir.className = 'item-dir';
+      dir.textContent = p.dir;
+      row.appendChild(dir);
+      box.appendChild(row);
+    });
+    if (!(S.projects || []).length) {
+      const q = document.createElement('div');
+      q.className = 'agents-empty';
+      q.textContent = S.projects ? 'None on record.' : 'Not loaded.';
+      box.appendChild(q);
+    }
+  }
+
+  el.projectsRefresh.addEventListener('click', refreshProjects);
+
+  /* Everything the catalogue decides: which panels exist at all, the agent
+   * picker's choices, and the range the reminder field accepts. */
+  function applyCatalog() {
+    renderDispatch();
+    const secs = catArg('reminder.create', 'seconds');
+    if (secs) {
+      if (typeof secs.minimum === 'number') {
+        el.rMins.min = String(Math.max(1, Math.ceil(secs.minimum / 60)));
+      }
+      if (typeof secs.maximum === 'number') {
+        el.rMins.max = String(Math.floor(secs.maximum / 60));
+      }
+    }
+    el.remindersCard.hidden = !haveOp('reminder.create');
+    el.voicemodeRow.hidden = !haveOp('voicemode.set');
+    el.projectsRow.hidden = !haveOp('projects.list');
+    el.machineCard.hidden = !(haveOp('voicemode.set') || haveOp('projects.list'));
+    renderReminders();
+    renderProjects();
+    renderTarget();
+    renderAgents();
+  }
 
   /* ------------------------------------------------------------------ *
    * Audio graph
@@ -1567,6 +2400,11 @@
   renderPills();
   renderMode();
   renderAgents();
+  // The op-driven panels stay hidden until {"t":"ops"} says which of them
+  // this page may actually invoke.
+  renderTarget();
+  renderReminders();
+  renderProjects();
   el.disconnect.disabled = true;
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {

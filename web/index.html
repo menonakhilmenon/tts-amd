@@ -279,6 +279,55 @@ main {
 }
 .agent-confirm .q { flex: 1 1 auto; min-width: 0; }
 
+/* ---------- controls (protocol section 3.4) ---------- */
+/* Every one of these sends {"t":"op"} with arguments the click already had.
+   They look deliberately like the rest of the board rather than like a form
+   application: this is a console, and a control that shouts is a control you
+   press by accident. */
+.field-row { display: flex; gap: 6px; align-items: center; }
+.field-row + .field-row, form > * + * { margin-top: 6px; }
+.field-row > select { flex: 1 1 0; min-width: 0; }
+.field-row > input[type="number"] { flex: 0 0 62px; }
+.field-row > input[type="text"] { flex: 1 1 auto; min-width: 0; }
+input[type="text"], input[type="number"] {
+  font: inherit; font-size: 13px; padding: 6px 8px; width: 100%;
+  background: var(--bg-3); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 8px;
+}
+input[type="text"]:focus, input[type="number"]:focus, select:focus {
+  outline: none; border-color: var(--accent);
+}
+input::placeholder { color: var(--fg-faint); }
+.ctl-row { display: flex; gap: 8px; align-items: center; justify-content: flex-end; }
+.ctl-row .switch { margin-right: auto; padding: 0; }
+/* Where a gated control puts its question. Empty until the server arms a
+   token, so it costs nothing on the ordinary path. */
+.slot-confirm:empty { display: none; }
+.slot-confirm { margin-top: 6px; }
+.slot-confirm .agent-confirm { padding: 0; }
+/* The send box, docked under the board so a redraw of the rows above cannot
+   take the caret out of it mid-sentence. */
+.target { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 8px; }
+.target[hidden] { display: none; }
+.target-head { display: flex; align-items: baseline; gap: 6px; margin-bottom: 6px; }
+.target-name {
+  flex: 1 1 auto; min-width: 0; font-weight: 650; font-size: 13px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* The selected row. Quiet — it is a statement about where the box below
+   points, not a warning. */
+.agent-selected { background: var(--bg-3); box-shadow: inset 2px 0 0 var(--accent); }
+.itemlist { font-size: 12px; }
+.item {
+  display: flex; align-items: baseline; gap: 8px;
+  padding: 3px 0; color: var(--fg-dim);
+}
+.item + .item { border-top: 1px solid rgba(128,128,128,.08); }
+.item-main { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item-when { font-family: var(--mono); font-size: 11px; color: var(--fg-faint); white-space: nowrap; }
+.item-dir { font-family: var(--mono); font-size: 10px; color: var(--fg-faint); }
+.btnpair { display: flex; gap: 4px; }
+
 /* ---------- state pills ---------- */
 .pills { display: flex; gap: 8px; }
 .pill {
@@ -489,7 +538,82 @@ kbd {
                 title="Refresh now" aria-label="Refresh the agent overview">&#x21bb;</button>
       </h2>
       <div id="agents" aria-label="Agents running on this machine"></div>
-      <div class="hint">Click a row to address it in the composer.</div>
+
+      <!-- The send box lives OUTSIDE #agents on purpose: renderAgents()
+           rebuilds that div every four seconds and again on every age tick,
+           and an input inside it would lose its caret mid-sentence. The row
+           click selects a target by its exact identity; this box carries the
+           instruction. Protocol section 3.4. -->
+      <form id="target-form" class="target" autocomplete="off" hidden>
+        <div class="target-head">
+          <span class="k">send to</span>
+          <span id="target-name" class="target-name">—</span>
+          <button id="target-clear" class="iconbtn" type="button"
+                  title="Clear the selection" aria-label="Clear the selected target">&#x2715;</button>
+        </div>
+        <input id="target-text" type="text" placeholder="what should it do next?" enterkeyhint="send">
+        <div class="ctl-row">
+          <label class="switch" id="target-elev-row" hidden><input id="target-elev" type="checkbox"> full permissions</label>
+          <button class="btn" type="submit">Send</button>
+        </div>
+        <div id="target-confirm" class="slot-confirm"></div>
+      </form>
+      <div class="hint" id="agents-hint">Click a row to select it, then say what it should do.</div>
+    </div>
+
+    <div class="card" id="dispatch-card" hidden>
+      <h2 class="head">
+        <span>Dispatch</span>
+        <span id="dispatch-note" class="agents-summary"></span>
+      </h2>
+      <form id="dispatch-form" autocomplete="off">
+        <div class="field-row">
+          <select id="d-agent" aria-label="Which agent"></select>
+          <select id="d-project" aria-label="Which project"></select>
+        </div>
+        <input id="d-instruction" type="text" placeholder="what should it build?">
+        <div class="ctl-row">
+          <label class="switch"><input id="d-elevated" type="checkbox"> full permissions</label>
+          <button class="btn" type="submit">Dispatch</button>
+        </div>
+      </form>
+      <div id="dispatch-confirm" class="slot-confirm"></div>
+    </div>
+
+    <div class="card" id="reminders-card" hidden>
+      <h2 class="head">
+        <span>Reminders</span>
+        <span id="reminders-summary" class="agents-summary"></span>
+        <button id="reminders-refresh" class="iconbtn" type="button"
+                title="Refresh now" aria-label="Refresh the reminder list">&#x21bb;</button>
+      </h2>
+      <div id="reminders" class="itemlist" aria-label="Pending reminders"></div>
+      <form id="remind-form" autocomplete="off">
+        <div class="field-row">
+          <input id="r-mins" type="number" value="10" aria-label="Minutes from now">
+          <input id="r-text" type="text" placeholder="remind me to…">
+          <button class="btn" type="submit">Set</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card" id="machine-card" hidden>
+      <h2>Machine</h2>
+      <div class="row" id="voicemode-row">
+        <span class="k">agent speech</span>
+        <span class="btnpair">
+          <button id="vm-on" class="rowact" type="button">on</button>
+          <button id="vm-off" class="rowact is-danger" type="button">off</button>
+        </span>
+      </div>
+      <div class="hint" id="voicemode-note">Same flag an open tab sets. Off silences
+        every hook, job and reminder on this machine until it is turned back on.</div>
+      <div class="row" id="projects-row" style="margin-top: 10px">
+        <span class="k">projects</span>
+        <button id="projects-refresh" class="iconbtn" type="button"
+                title="Refresh now" aria-label="Refresh the project list">&#x21bb;</button>
+      </div>
+      <div id="projects" class="itemlist" aria-label="Projects Ignis can dispatch to"></div>
     </div>
 
     <div class="card">

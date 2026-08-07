@@ -61,12 +61,11 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | `{"t":"hello","mode":"ptt"\|"openmic"}` | First message after connect |
 | `{"t":"mode","mode":"ptt"\|"openmic"}` | Switch input mode |
 | `{"t":"ptt","on":true\|false}` | Push-to-talk edge. Audio frames outside an `on` window are **ignored** in ptt mode. |
-| `{"t":"text","body":"…"}` | Typed command — skips STT, goes straight to the controller |
-| `{"t":"confirm","id":"…"}` | Button confirmation of a pending elevation/undo |
+| `{"t":"text","body":"…"}` | Typed command — skips STT, goes straight to the controller. **The one message on this page that is deliberately prose** |
 | `{"t":"agents"}` | Refresh the agent overview now (§3.1). Answered from the last snapshot immediately; a changed one follows if the re-read finds anything |
-| `{"t":"agent-op","op":"…","kind":"…","id":"…","label":"…","confirm":"…"}` | Act on one row of the agent overview (§3.2). **An alias over `op` since 2026-08-07**, kept for one release |
-| `{"t":"op","rid":"…","op":"…","args":{…},"confirm":"…"}` | Execute one op of the command layer (§3.3). `rid` is required; `confirm` is omitted on the first click |
-| `{"t":"ops"}` | Ask for the capability list — every op this page may invoke, generated from the registry (§3.3) |
+| `{"t":"agent-op","op":"…","kind":"…","id":"…","label":"…","confirm":"…"}` | Act on one row of the agent overview (§3.2). **An alias over `op` since 2026-08-07, and no longer sent by this page since Phase 3b** (§3.4); the server keeps it for one release |
+| `{"t":"op","rid":"…","op":"…","args":{…},"confirm":"…"}` | Execute one op of the command layer (§3.3). `rid` is required; `confirm` is omitted on the first click. **This is how every control on the page acts** (§3.4) |
+| `{"t":"ops"}` | Ask for the capability list — every op this page may invoke, generated from the registry (§3.3). Sent once per connect; §3.4's controls are built from the answer |
 | `{"t":"cancel"}` | Barge-in / "be quiet" — stop speaking now |
 | `{"t":"ping"}` | Heartbeat |
 
@@ -80,7 +79,7 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | `{"t":"reply","text":"…","final":bool}` | Controller reply text (for the log). The server currently only ever sends `final:true` with the complete reply — the controller returns its text in one piece. If partial replies are ever added, `text` is **cumulative**, not a delta. |
 | `{"t":"flush"}` | **Drop the playback buffer immediately** (barge-in) |
 | `{"t":"audio_end"}` | Current utterance finished streaming |
-| `{"t":"pending","id":"…","kind":"elevation"\|"undo","summary":"…"}` | Show a confirm button |
+| `{"t":"pending","cards":[{"id","op","args","kind","summary","ttl","expires"}]}` | The confirmations armed **elsewhere** that are waiting for a click here (§3.5). The whole set, change-gated |
 | `{"t":"agents",…}` | The agent overview — what is running on this machine (§3.1) |
 | `{"t":"agent-confirm","id":"…","op":"…","kind":"…","target":"…","summary":"…","ttl":20}` | A row action needs confirming before it will run (§3.2) |
 | `{"t":"op-result","rid":"…","ok":bool,"op":"…","data"\|"error":{…},"confirm":{…}}` | The result of one `op` (§3.3). **Every** refusal arrives this way, never as `error` |
@@ -168,6 +167,14 @@ pre-fill the composer with `tell the claude session in X to `, and marking a
 session private was possible **only from inside that session** (`ignis
 private`) — which is exactly when it does not occur to you. You think of it
 while looking at the board.
+
+> **Phase 3b (2026-08-07) stopped the page sending this message.** The board's
+> controls are `{"t":"op"}` now and are listed in §3.4, which is the section to
+> read for what a row does today; everything below is the alias's own contract,
+> kept because the message is still accepted for one release. The composer
+> prefill this section opens by describing — `tell the claude session in X to `
+> — is gone with it, and that prefill was the whole reason
+> `docs/command-layer.md` exists.
 
 `{"t":"agent-op"}` acts on one row. Five ops:
 
@@ -340,6 +347,139 @@ It does not cancel this server's speech queue or its SNAC connection, which
 are cancelled in-process by `{"t":"cancel"}` (§7). For barge-in the page must
 send `{"t":"cancel"}`; `docs/command-protocol.md` §2.16 is the long version of
 why these are not the same thing and must not be unified without re-reading §7.
+
+### 3.4 The page's controls
+
+**Built in Phase 3b, 2026-08-07 — the phase this whole refactor was for.**
+Every control below sends `{"t":"op"}` with arguments the page already held.
+Nothing on this page composes an English sentence for the server to re-parse
+except the composer itself, which is *supposed* to be prose: `{"t":"text"}` is
+the front door to the stochastic path and stays exactly what it was.
+
+| Control | Op | Arguments the click already knows |
+| --- | --- | --- |
+| job row · `focus` | `job.focus` | `{job_id}` |
+| job row · `stop` | `job.stop` | `{job_id}` — gated by the server (§3.3) |
+| job row · `read` | `job.read` | `{job_id}` → rendered into the transcript |
+| job row · `diff` | `job.diff` | `{job_id}` → rendered into the transcript |
+| job row · `undo` | `job.undo` | `{job_id}` — gated by the op |
+| job row · `send` | `job.send` | `{job_id, instruction, elevated}` |
+| session row · `private` / `un-private` | `session.private` | `{session:{kind,id}, on}` |
+| session row · `read` | `session.read` | `{session:{kind,id}}` |
+| session row · `send` | `session.send` | `{session:{kind,id}, instruction}` |
+| session row · `dismiss` | `session.dismiss` | `{session:{kind,id}}` |
+| Dispatch form | `job.dispatch` | `{agent, project_dir, instruction, elevated}` |
+| Reminders panel | `reminder.list` / `reminder.create` / `reminder.cancel` | `{}` · `{seconds, text}` · `{units:[…]}` |
+| Machine panel | `voicemode.set` · `projects.list` | `{on}` · `{}` |
+
+Four rules the page enforces, because the server cannot.
+
+- **A folded row (`count` > 1) offers no actions and cannot be selected**
+  (§3.1, and the reasoning at line 212). It stands for several sessions and
+  can name none of them, so there is no exact identity for a click to carry.
+  Expand it and act on the individual rows.
+- **A private session's row is inert and out of the tab order, and its only
+  control is its own `private` off.** It offers neither `read` nor `send`:
+  those are the two acts the mark exists to prevent, `session.read` and
+  `session.send` refuse them anyway (`docs/command-protocol.md` §5.1), and a
+  button that exists only to be refused is a worse answer than no button.
+  `last_message` is always empty for these rows.
+- **The click handler closes over the row's own data.** The board redraws
+  every `IGNIS_WEB_AGENTS_POLL` seconds and again on every age tick; an
+  action that read its target back out of the current snapshot could be
+  retargeted between the render and the click. There is deliberately no
+  per-row staleness token — line 232 is why.
+- **`speech.cancel` is in the catalogue and is not wired to anything.** It
+  runs `hush.sh`, the local path; "be quiet" on this page is `{"t":"cancel"}`
+  and must stay so (§3.3's last note, §7).
+
+**Where a control puts its question.** A gated op answers `op-result` with
+`ok:false`, `needs_confirm` and a `confirm` block, and the control renders the
+question *in place* — a row asks inside the row, the dispatch form under the
+form, a follow-up under the send box. The second click **re-sends the same op
+with `confirm: "<id>"`** and the same arguments, byte for byte, because the
+token is derived from them. The page never calls `confirm.redeem`: only the
+re-execute branch hands an op body the record's captured state, and that is the
+only thing that can grant `perm:"full"` (`docs/command-protocol.md` §5.4).
+Several controls may hold their own armed question at once; each keeps it in a
+slot keyed by (row identity, op), and the server's store is keyed by the token,
+so they cannot be confused for one another.
+
+**The controls are built from the catalogue, not from a copy of the schema.**
+`{"t":"ops"}` on connect is what tells the page which controls to render at
+all, what the agent picker's choices are (`job.dispatch`'s `agent` enum), what
+range the reminder field accepts (`reminder.create`'s `seconds`, including its
+`clamp`), and what to title a gated button with (`confirm_when`). A control
+whose op is absent from the catalogue is not drawn. Twenty argument schemas
+hard-coded in `app.js` is the maintained-not-generated failure the registry
+exists to delete, and it would drift the same week.
+
+**The project list is never free text.** `job.dispatch` takes `project_dir`, a
+path, and the picker is populated from `projects.list`. A dispatch that names
+no project is `project_required` and the page says so — it never guesses one,
+for the reason written out at `docs/command-protocol.md` §5.2.
+
+### 3.5 Confirmations armed elsewhere
+
+**Phase 3b, 2026-08-07 — and this is where the legacy elevation path went.**
+
+A control on this page asks its own question where it stands (§3.4). A
+confirmation armed by **voice** cannot: the thing that armed it was a sentence
+spoken at the room, and the only surface that can answer it is a button. Same
+for one armed from a terminal. So the server lists them:
+
+```jsonc
+{"t": "pending", "cards": [
+  {"id": "job.dispatch:1f0c…", "op": "job.dispatch",
+   "args": {"agent": "claude", "project_dir": "/…", "instruction": "…",
+            "elevated": true},
+   "kind": "elevation", "summary": {"job_id": 4, "name": "Locke",
+                                    "agent": "claude", "project": "tts-amd"},
+   "ttl": 120, "expires": 1786106429}]}
+```
+
+- **The whole set, change-gated**, exactly like the agent overview. The page
+  renders what it is given, so a redeemed or lapsed confirmation *disappears*
+  without the protocol needing a second message meaning "that one is gone".
+  The singleton this replaced had no such message, so a superseded Confirm
+  button sat on screen looking live.
+- **Cards armed by the ui are absent.** They are already being asked about by
+  the control that armed them; a card as well would give one single-use token
+  two buttons, and the second one would always lose.
+- **Redeeming is `{"t":"op"}` with the card's own `op`, `args` and
+  `confirm: id`** — the same re-send a row does, for the same reason: it is
+  the only route that hands an op body the record's captured state, and
+  therefore the only one that can grant `perm:"full"` or delete the exact
+  untracked files an undo captured. `args` rides in the card because the token
+  is derived from them and only a byte-identical re-send redeems it.
+- The set is refreshed on the agent-overview tick as well as after every
+  command and every redeem, so a lapse and a `ignis-ctl.py op … ` from a
+  terminal both show up without a message to prompt them.
+
+**What this replaced, and why all of it had to go together.** Until Phase 3b
+there were two confirmation stores. The op layer's, under `<agents-dir>/confirm/`,
+and a legacy `pending.json` singleton written by `set_pending()`, keyed on a
+token `ignis-ctl.py:pending_token()` derived by hand and `ignis-web.py:read_pending()`
+derived by hand *again* — a duplication `validate-ignis.sh`'s `pending-id-agrees`
+existed purely to catch (`docs/command-protocol.md` §6, drift #24). The page's
+Confirm button redeemed the singleton through `{"t":"confirm"}` →
+`ignis-ctl.py confirm-id` → `do_confirm_id` → `_confirm_undo`, so
+`do_dispatch`, `do_send` and `do_undo` each wrote **both** records and had to
+keep them consistent. The singleton was also the one that carried the untracked
+list an undo deletes from, which is why a partial removal was never an option:
+delete the store and keep the redeem route and an armed undo deletes nothing;
+delete the route and keep the store and an armed elevation becomes unredeemable
+from anywhere. They are gone together, and `set_pending`, `pending_token`,
+`do_confirm_id`, `_confirm_undo`, `read_pending`, the `confirm-id` and
+`pending-id` verbs and the `{"t":"confirm"}` message went with them.
+
+**Two things did not change and must not.** `do_confirm()` — the spoken
+refusal — stays exactly as it is: a confirm-shaped utterance reaches a dead
+end that *says so out loud* and leaves the record untouched, so the utterance
+cannot consume the window the button still needs. And nothing may reintroduce
+a confidence gate on confirm-shaped speech; `ignis-ctl.py:101-116` and
+`docs/command-protocol.md` §3.4 are why, and the deleted `CONFIRMISH` /
+`IGNIS_CONFIRM_CONF` are not coming back.
 
 Windows and caps live in `ignis_agents.py`: ended jobs stay listed for an hour,
 sessions for 4 h (`needs_input`) / 8 h (`running`) / 2 h (`idle`), 12 rows each,

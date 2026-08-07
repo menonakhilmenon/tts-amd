@@ -419,7 +419,7 @@ reach both Unix sockets directly. `python3` alone will not work; it depends on `
 | `IGNIS_WEB_LEAD` | `0.25` | Seconds of playback lead the server paces TTS sends to, keeping the client's ring buffer near the 150 ms barge-in target |
 | `IGNIS_WEB_DUCK` | `1` | Set `0` to stop ducking other PC audio while the browser speaks |
 | `IGNIS_WEB_IDLE_DEAD` | `75` | Seconds of client silence (no ping, no audio) before the reaper closes a session |
-| `IGNIS_AGENTS_DIR` | `<repo>/.voice/agents` | Where it reads `pending.json` for the confirm-button flow |
+| `IGNIS_AGENTS_DIR` | `<repo>/.voice/agents` | Job/registry root; `confirm/` under it is the armed-confirmation store the page renders and redeems |
 | `STT_ENGINE` | `whisper` | Reported to the page in the `hello` message so it can label confidence correctly |
 
 What it owns, in brief (full contract in `docs/web-protocol.md`): a session registry

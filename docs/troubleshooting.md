@@ -358,8 +358,9 @@ low confidence is demoted when chatter has been frequent recently.
 **Confirmations are not gated by any of this — they are out of reach entirely.**
 Confirm-shaped phrases ("go ahead", "do it") cannot clear a pending permission
 elevation or an undo at *any* confidence: since 2026-08-07 the only executing route
-is the page's Confirm button (`ignis-ctl.py confirm-id <token>`), keyed on a
-content-derived token STT cannot produce. The old `IGNIS_CONFIRM_CONF` floor is gone
+is a click, which re-runs the armed op with its token
+(`{"t":"op", …, "confirm": …}`), keyed on a content-derived hash STT cannot
+produce. The old `IGNIS_CONFIRM_CONF` floor is gone
 — a threshold narrows the window for a misheard "yes" but cannot close it, because
 the exposure was confirming by voice at all. So if the TV is winning, no confirmation
 is at risk; only the gates above are in play.

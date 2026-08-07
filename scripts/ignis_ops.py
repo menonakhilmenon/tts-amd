@@ -821,20 +821,33 @@ def arm(name, args, ctx, captured=None, summary=None, ttl=None):
     """Write one confirm record and return the {id, summary, ttl, expires}
     block that rides alongside Err("needs_confirm").
 
-    MANY, not one. `set_pending()` overwrites, so arming a second elevation
-    silently discards the first; the board can legitimately have several rows
-    armed at once. Keyed by id, each with its own expiry. On disk rather than
-    in memory so the CLI and the server agree, and so a web-server restart
-    does not silently disarm a confirmation the user is holding."""
+    MANY, not one. The legacy `pending.json` singleton this replaced
+    overwrote, so arming a second elevation silently discarded the first; the
+    board can legitimately have several rows armed at once. Keyed by id, each
+    with its own expiry. On disk rather than in memory so the CLI and the
+    server agree, and so a web-server restart does not silently disarm a
+    confirmation the user is holding.
+
+    THE SUMMARY IS STORED, and Phase 3b is why. Arming and clicking need not
+    happen in the same process at all: a spoken "undo task three" arms from
+    `ignis-ctl.py` and the button that redeems it is in a browser talking to
+    `ignis-web.py`, which has to render the question from the record alone.
+    Re-deriving it there would mean a second copy of every op's idea of what
+    it is about to do. It is outside the token derivation (§3.3) on purpose —
+    it is what the record SAYS, not what it DOES, and binding a click to a
+    sentence rather than to (op, args, captured) would refuse a redemption
+    over a reworded label."""
     _sweep_confirms()
     ttl = int(ttl or REGISTRY[name].ttl or 120)
     expires = int(time.time()) + ttl
     cid = confirm_id(name, args, captured, expires)
+    block = {"id": cid, "summary": summary if summary is not None else args,
+             "ttl": ttl, "expires": expires}
     rec = {"id": cid, "op": name, "args": args, "captured": captured or {},
+           "summary": block["summary"], "ttl": ttl,
            "expires": expires, "armed_by": ctx.caller, "ts": int(time.time())}
     atomic_write_json(_confirm_path(cid), rec, ctx.log)
-    return {"id": cid, "summary": summary if summary is not None else args,
-            "ttl": ttl, "expires": expires}
+    return block
 
 
 def read_confirm(cid):
@@ -894,14 +907,43 @@ def take(cid, name=None, args=None):
     return rec, None
 
 
-def pending_any():
-    """True while any unexpired confirmation awaits its click."""
+def pending_records():
+    """Every unexpired confirm record, newest first.
+
+    The one way to ask "what is armed" without holding a token. `ignis-web.py`
+    renders a card per record so a confirmation armed by VOICE — which arms in
+    the controller subprocess and can only ever be redeemed by a click — can
+    be redeemed from the page that is looking at it. Without this the two
+    processes could each arm and neither could show the other's.
+
+    Read-only: it never consumes and never expires anything a caller was about
+    to ask for; the sweep only drops records already past their window."""
     _sweep_confirms()
+    out = []
     try:
         names = [n for n in os.listdir(CONFIRM_DIR) if n.endswith(".json")]
     except OSError:
-        return False
-    return bool(names)
+        return out
+    now = time.time()
+    for name in names:
+        try:
+            with open(os.path.join(CONFIRM_DIR, name)) as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue                     # mid-write, or corrupt; not ours to fix
+        if isinstance(rec, dict) and rec.get("expires", 0) > now:
+            out.append(rec)
+    out.sort(key=lambda r: r.get("ts", 0), reverse=True)
+    return out
+
+
+def pending_any():
+    """True while any unexpired confirmation awaits its click.
+
+    What `do_confirm()` asks to tell "that one needs your hand, not your
+    voice" from "there is nothing awaiting confirmation" — the two things a
+    confirm-shaped utterance can truthfully be told (§3.4)."""
+    return bool(pending_records())
 
 
 # ---------------------------------------------------------------- dispatcher

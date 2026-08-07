@@ -410,6 +410,15 @@ R="$(python3 "$CTL" resolve 2>/dev/null)"
     && ok "focus-resolution" || bad "focus-resolution" "$R (expected focused 9997 over newer 9998)"
 rm -f "${JOBS_DIR}/job-9997.json" "${JOBS_DIR}/job-9998.json" "${IGNIS_AGENTS_DIR}/focus.json"
 
+# The armed-confirmation store is `<agents-dir>/confirm/<id>.json`, one file
+# per record, and since Phase 3b it is the ONLY one — `pending.json`,
+# `set_pending`, `pending_token`, `do_confirm_id` and `_confirm_undo` went
+# together with the page's `{"t":"confirm"}` button that read them.
+armed_path() { ls -t "${IGNIS_AGENTS_DIR}/confirm/"*.json 2>/dev/null | head -1; }
+armed_id()   { jq -r .id "$(armed_path)" 2>/dev/null; }
+armed_op()   { jq -r .op "$(armed_path)" 2>/dev/null; }
+armed_n()    { ls "${IGNIS_AGENTS_DIR}/confirm/"*.json 2>/dev/null | wc -l; }
+
 say "Elevated dispatch requires confirmation"
 OUT="$(python3 "$CTL" handle "have claude delete stale branches in tts amd with full permissions" 2>/dev/null)"
 PJ="$(ls -t "$JOBS_DIR"/job-*.json 2>/dev/null | head -1)"
@@ -417,16 +426,35 @@ if grep -qi "full permissions" <<<"$OUT" && [ -n "$PJ" ] \
     && [ "$(jq -r .status "$PJ")" = "pending" ] && [ "$(jq -r .perm "$PJ")" = "edits" ]; then
     ok "elevated-pending"
 else bad "elevated-pending" "$OUT"; fi
-# Expire the pending request and check the id-keyed path refuses it (never
-# actually runs). Even holding the correct id, a lapsed window is dead.
-jq '.expires = 1' "${IGNIS_AGENTS_DIR}/pending.json" > "${IGNIS_AGENTS_DIR}/pending.json.tmp" \
-    && mv "${IGNIS_AGENTS_DIR}/pending.json.tmp" "${IGNIS_AGENTS_DIR}/pending.json"
-PID_TOK="$(python3 "$CTL" pending-id 2>/dev/null)"
-OUT="$(python3 "$CTL" confirm-id "$PID_TOK" 2>/dev/null)"
-if grep -qiE "lapsed|expired|window closed" <<<"$OUT" && [ "$(jq -r .status "$PJ")" = "pending" ]; then
+rm -f "$PJ" "${PJ%.json}.log"
+rm -rf "${IGNIS_AGENTS_DIR}/confirm"
+
+# Expire the armed record and check the token-keyed path refuses it (it never
+# runs). Even holding the correct token, a lapsed window is dead — and
+# `expired` is deliberately NOT `nothing_pending`: it tells the person holding
+# the button to say it again, which "nothing was armed" does not (§3.5). The
+# id is left alone; take() compares the record's own id field and does not
+# re-derive it, so only the window moves.
+#
+# Armed through the op rather than through `handle`, so the arguments a redeem
+# must re-send byte for byte are known here rather than reconstructed from a
+# routed sentence — a mismatch would answer `mismatch` and the assertion would
+# pass for the wrong reason.
+LDIR="$(mktemp -d /tmp/ignis-validate-lapse-XXXXXX)"
+LAPSE_ARGS="$(jq -nc --arg d "$LDIR" '{agent:"claude", project_dir:$d,
+              instruction:"noop, never runs", elevated:true}')"
+python3 "$CTL" op job.dispatch --json "$LAPSE_ARGS" >/dev/null 2>&1
+LJ="$(ls -t "$JOBS_DIR"/job-*.json 2>/dev/null | head -1)"
+PID_TOK="$(armed_id)"
+PID_REC="$(armed_path)"
+jq '.expires = 1' "$PID_REC" > "${PID_REC}.tmp" && mv "${PID_REC}.tmp" "$PID_REC"
+OUT="$(python3 "$CTL" op job.dispatch --json "$LAPSE_ARGS" --confirm "$PID_TOK" 2>/dev/null)"
+if [ "$(jq -r .error.code <<<"$OUT")" = "expired" ] \
+    && [ "$(jq -r .status "$LJ")" = "pending" ] && [ "$(jq -r .perm "$LJ")" = "edits" ]; then
     ok "confirm-lapse"
 else bad "confirm-lapse" "$OUT (id=$PID_TOK)"; fi
-rm -f "$PJ" "${PJ%.json}.log" "${IGNIS_AGENTS_DIR}/pending.json"
+rm -rf "$LDIR" "${IGNIS_AGENTS_DIR}/confirm"
+rm -f "${JOBS_DIR}"/job-*.json "${JOBS_DIR}"/job-*.log
 
 # ---------------------------------------------------------------------------
 # Confirmation is BUTTON ONLY (2026-08-07). These tests are the inversion of
@@ -434,87 +462,137 @@ rm -f "$PJ" "${PJ%.json}.log" "${IGNIS_AGENTS_DIR}/pending.json"
 # confirmation (a TV "go ahead" below -0.6 was ignored, above it was honoured
 # — 2026-07-21, after a media line inside the 120s window could elevate a job
 # to bypassPermissions). The threshold only narrowed the hole. These assert
-# the hole is closed: no utterance, at ANY confidence, clears a pending
-# action, while the id-keyed click still does.
+# the hole is closed: no utterance, at ANY confidence, clears an armed
+# action, while re-running the op WITH its token still does.
+#
+# Since Phase 3b there is one store and one redeem route. A click is
+# `{"t":"op", …, "confirm": <token>}` from the page and `op <name> --confirm
+# <id>` here, and both land on the same `execute()` branch — the only one
+# that hands an op body the record's `captured` blob, which is the only thing
+# that can write perm:"full" (§5.4).
 #
 # The elevation half is deliberately never allowed to SUCCEED here — a real
-# confirm spawns a coding agent with full permissions. The executing path is
+# redeem spawns a coding agent with full permissions. The executing path is
 # proved on the undo flow below, which touches only a throwaway git repo.
-say "Confirmation is button-only (voice cannot clear a pending action)"
-NOW=$(date +%s)
-cat > "${JOBS_DIR}/job-9996.json" <<EOF
-{"id": 9996, "agent": "claude", "dir": "/tmp", "prompt": "noop", "status": "pending", "perm": "edits", "updated": ${NOW}}
-EOF
-arm_9996() {
-    printf '{"job_id":9996,"continue":null,"expires":%s}' "$((NOW + 300))" \
-        > "${IGNIS_AGENTS_DIR}/pending.json"
-    python3 - "${JOBS_DIR}/job-9996.json" <<'PYEOF'
-import json, sys
-j = json.load(open(sys.argv[1])); j["status"] = "pending"
-json.dump(j, open(sys.argv[1] + ".tmp", "w")); import os
-os.replace(sys.argv[1] + ".tmp", sys.argv[1])
-PYEOF
+say "Confirmation is button-only (voice cannot clear an armed action)"
+rm -rf "${IGNIS_AGENTS_DIR}/confirm"
+EDIR="$(mktemp -d /tmp/ignis-validate-elev-XXXXXX)"
+ELEV_ARGS="$(jq -nc --arg d "$EDIR" '{agent:"claude", project_dir:$d,
+             instruction:"noop, never runs", elevated:true}')"
+arm_elev() {
+    rm -rf "${IGNIS_AGENTS_DIR}/confirm"
+    rm -f "${JOBS_DIR}"/job-*.json
+    python3 "$CTL" op job.dispatch --json "$ELEV_ARGS" >/dev/null 2>&1
+    EJ="$(ls -t "$JOBS_DIR"/job-*.json 2>/dev/null | head -1)"
 }
-# Nothing may have survived from the elevation still armed; the job must stay
-# pending and the record must still be on disk for the button.
-survived_9996() {
-    [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] \
-        && [ "$(jq -r .status "${JOBS_DIR}/job-9996.json")" = "pending" ]
+# Nothing may have survived from the elevation still armed: the record must
+# still be on disk for the button, and the reserved task must still be
+# `pending` with `edits` — never `starting`, never `full`.
+survived_elev() {
+    [ "$(armed_n)" -eq 1 ] && [ "$(armed_op)" = "job.dispatch" ] \
+        && [ "$(jq -r .status "$EJ")" = "pending" ] \
+        && [ "$(jq -r .perm "$EJ")" = "edits" ]
 }
 
 # 1. The bare word, at clean confidence — the case the old gate let through.
-arm_9996
+arm_elev
 OUT="$(IGNIS_STT_CONF=-0.20 python3 "$CTL" handle "confirm" 2>/dev/null)"
-if survived_9996 && grep -qi "button" <<<"$OUT" \
+if survived_elev && grep -qi "button" <<<"$OUT" \
     && ! grep -qiE "proceeds with full permissions|^Confirmed" <<<"$OUT"; then
     ok "confirm-voice-refused"
-else bad "confirm-voice-refused" "out=${OUT:-<empty>} pending=$( [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] && echo yes || echo GONE) job=$(jq -r .status "${JOBS_DIR}/job-9996.json")"; fi
+else bad "confirm-voice-refused" "out=${OUT:-<empty>} armed=$(armed_n) job=$(jq -r .status "$EJ")/$(jq -r .perm "$EJ")"; fi
 
 # 2. The overheard-media shape at low confidence: still refused, and the
-#    pending request must survive it untouched (a stray utterance must not
+#    armed request must survive it untouched (a stray utterance must not
 #    consume the window the button still needs).
-arm_9996
+arm_elev
 OUT="$(IGNIS_STT_CONF=-0.85 python3 "$CTL" handle "go ahead" 2>/dev/null)"
-if survived_9996 && ! grep -qiE "proceeds with full permissions|^Confirmed" <<<"$OUT"; then
+if survived_elev && ! grep -qiE "proceeds with full permissions|^Confirmed" <<<"$OUT"; then
     ok "confirm-voice-refused-lowconf"
-else bad "confirm-voice-refused-lowconf" "out=${OUT:-<empty>} pending=$( [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] && echo yes || echo GONE) job=$(jq -r .status "${JOBS_DIR}/job-9996.json")"; fi
+else bad "confirm-voice-refused-lowconf" "out=${OUT:-<empty>} armed=$(armed_n) job=$(jq -r .status "$EJ")/$(jq -r .perm "$EJ")"; fi
 
-# 3. The button path validates its id: a stale token (right job, wrong
-#    window) is refused and leaves the armed request alone for its own click.
-arm_9996
-OUT="$(python3 "$CTL" confirm-id "elevation:9996:1" 2>/dev/null)"
-if survived_9996 && grep -qiE "out of date|stale|does not match" <<<"$OUT"; then
-    ok "confirm-id-rejects-stale"
-else bad "confirm-id-rejects-stale" "out=${OUT:-<empty>} pending=$( [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] && echo yes || echo GONE)"; fi
+# 3. The click path validates its token: one that names nothing on disk is
+#    refused and leaves the armed request alone for its own click. Refused
+#    WITHOUT consuming is the property — a stale click must not disarm a
+#    confirmation the user is still holding (§3.5).
+arm_elev
+OUT="$(python3 "$CTL" op job.dispatch --json "$ELEV_ARGS" \
+        --confirm "job.dispatch:0000000000000000" 2>/dev/null)"
+if survived_elev && [ "$(jq -r .error.code <<<"$OUT")" = "nothing_pending" ]; then
+    ok "confirm-token-rejects-stale"
+else bad "confirm-token-rejects-stale" "out=${OUT:-<empty>} armed=$(armed_n)"; fi
 
-# 4. An empty / missing id is refused too — `confirm-id` with no argument
-#    must not be a way to confirm "whatever is pending".
-arm_9996
-OUT="$(python3 "$CTL" confirm-id 2>/dev/null)"
-if survived_9996 && grep -qiE "out of date|stale|does not match" <<<"$OUT"; then
-    ok "confirm-id-rejects-empty"
-else bad "confirm-id-rejects-empty" "out=${OUT:-<empty>}"; fi
+# 4. A token that IS armed but names a different request is a `mismatch`, not
+#    a redemption — and also does not consume. This is what closes the door
+#    the legacy singleton left open: it was keyed on job id and expiry alone,
+#    so it could not tell two requests about the same task apart.
+OUT="$(python3 "$CTL" op job.undo --json '{"job_id":424242}' \
+        --confirm "$(armed_id)" 2>/dev/null)"
+if survived_elev && [ "$(jq -r .error.code <<<"$OUT")" = "mismatch" ]; then
+    ok "confirm-token-bound-to-its-op"
+else bad "confirm-token-bound-to-its-op" "out=${OUT:-<empty>} armed=$(armed_n)"; fi
 
-# 5. The id the controller demands and the id the web server puts on the
-#    button must be the same string. They are derived independently
-#    (ignis-ctl.py:pending_token vs ignis-web.py:read_pending); if they ever
-#    drift, every click is refused as stale and the ONLY confirm route dies.
-arm_9996
-CTL_ID="$(python3 "$CTL" pending-id 2>/dev/null)"
-WEB_ID="$("${REPO_DIR}/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
+# 5. There is no route that redeems "whatever is pending". `confirm.redeem`
+#    is the only verb that takes an id alone, and an empty one is a schema
+#    violation before anything is read.
+OUT="$(python3 "$CTL" op confirm.redeem --json '{"id":""}' 2>/dev/null)"
+if survived_elev && [ "$(jq -r .error.code <<<"$OUT")" = "bad_args" ]; then
+    ok "confirm-refuses-an-empty-id"
+else bad "confirm-refuses-an-empty-id" "out=${OUT:-<empty>} armed=$(armed_n)"; fi
+
+# 6. The controller arms it and the SERVER renders the button, in a different
+#    process on a different python. They must agree about which record is
+#    armed and what it says. Until Phase 3b they each derived the token by
+#    hand from a shared file and `pending-id-agrees` existed to catch the two
+#    drifting (§6, drift #24); now there is one derivation and the server
+#    reads the record, so what is worth asserting is that it can SEE it —
+#    with the id, the op and the args a redeem has to send back verbatim.
+arm_elev
+CARD="$("${REPO_DIR}/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location(
+    "ignis_web", os.path.join(sys.argv[1], "scripts", "ignis-web.py"))
+web = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(web)
+cards = web.pending_cards()
+print(json.dumps(cards[0] if cards else {}))
+PYEOF
+)"
+if [ "$(jq -r .id <<<"$CARD")" = "$(armed_id)" ] \
+    && [ "$(jq -r .op <<<"$CARD")" = "job.dispatch" ] \
+    && [ "$(jq -r .kind <<<"$CARD")" = "elevation" ] \
+    && [ "$(jq -r '.args.elevated' <<<"$CARD")" = "true" ] \
+    && [ "$(jq -r '.summary.job_id' <<<"$CARD")" != "null" ]; then
+    ok "pending-card-matches-the-record"
+else bad "pending-card-matches-the-record" "card=${CARD} armed=$(armed_id)"; fi
+
+# 7. ...and a confirmation the UI armed for itself is NOT a card: the control
+#    that armed it asks in place, and a second button for one single-use
+#    token is a button that always loses (docs/web-protocol.md §3.5).
+rm -rf "${IGNIS_AGENTS_DIR}/confirm"
+python3 "$CTL" op job.dispatch --json "$ELEV_ARGS" --caller ui >/dev/null 2>&1
+N_CARDS="$("${REPO_DIR}/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location(
     "ignis_web", os.path.join(sys.argv[1], "scripts", "ignis-web.py"))
 web = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(web)
-p = web.read_pending()
-print(p["id"] if p else "")
+print(len(web.pending_cards()))
 PYEOF
 )"
-if [ -n "$CTL_ID" ] && [ "$CTL_ID" = "$WEB_ID" ]; then
-    ok "pending-id-agrees"
-else bad "pending-id-agrees" "controller='${CTL_ID}' server='${WEB_ID}'"; fi
-rm -f "${JOBS_DIR}/job-9996.json" "${IGNIS_AGENTS_DIR}/pending.json"
+if [ "$(armed_n)" -eq 1 ] && [ "$N_CARDS" = "0" ]; then
+    ok "ui-armed-confirmation-is-not-a-card"
+else bad "ui-armed-confirmation-is-not-a-card" "armed=$(armed_n) cards=${N_CARDS}"; fi
+
+# 8. The store the page redeems through is the ONLY one. A `pending.json`
+#    reappearing means somebody re-added the singleton, and the two would
+#    start drifting again the same week.
+if [ ! -e "${IGNIS_AGENTS_DIR}/pending.json" ]; then
+    ok "no-legacy-pending-singleton"
+else bad "no-legacy-pending-singleton" "$(cat "${IGNIS_AGENTS_DIR}/pending.json")"; fi
+
+rm -rf "$EDIR" "${IGNIS_AGENTS_DIR}/confirm"
+rm -f "${JOBS_DIR}"/job-*.json "${JOBS_DIR}"/job-*.log "${IGNIS_AGENTS_DIR}/focus.json"
 
 # A dispatch that names no project must ASK, not silently run in the main
 # repo (2026-07-20: three other-repo tasks failed in tts-amd and one agent
@@ -541,11 +619,16 @@ echo fresh > "$UDIR/newfile.txt"
 cat > "${JOBS_DIR}/job-9994.json" <<EOF
 {"id": 9994, "agent": "claude", "dir": "${UDIR}", "prompt": "x", "status": "done", "name": "Testchar", "started": ${NOW}, "updated": ${NOW}}
 EOF
+rm -rf "${IGNIS_AGENTS_DIR}/confirm"
 OUT="$(python3 "$CTL" undo "task 9994" 2>/dev/null)"
+# The record carries the untracked list it will delete, CAPTURED at arm time —
+# a redeem that re-scanned the tree would eat a file created while deciding,
+# which is the one mistake an undo cannot apologise for (§2.11).
 if grep -q "2 files" <<<"$OUT" && grep -qi "confirm" <<<"$OUT" \
-    && [ "$(jq -r .action "${IGNIS_AGENTS_DIR}/pending.json" 2>/dev/null)" = "undo" ]; then
+    && [ "$(armed_op)" = "job.undo" ] \
+    && [ "$(jq -r '.captured.untracked[0]' "$(armed_path)")" = "newfile.txt" ]; then
     ok "undo-pending"
-else bad "undo-pending" "$OUT"; fi
+else bad "undo-pending" "$OUT armed=$(armed_op)"; fi
 # Voice arms an undo but cannot fire it either — same rule as elevation, and
 # the destructive half is the one that matters most here. Nothing may be
 # restored and the pending record must survive for the button.
@@ -553,18 +636,26 @@ OUT="$(python3 "$CTL" handle "confirm" 2>/dev/null)"
 if grep -qi "button" <<<"$OUT" \
     && [ "$(cat "$UDIR/greeting.txt")" = "vandalized" ] \
     && [ -f "$UDIR/newfile.txt" ] \
-    && [ "$(jq -r .action "${IGNIS_AGENTS_DIR}/pending.json" 2>/dev/null)" = "undo" ]; then
+    && [ "$(armed_op)" = "job.undo" ]; then
     ok "undo-voice-refused"
 else bad "undo-voice-refused" "$OUT greeting=$(cat "$UDIR/greeting.txt" 2>/dev/null)"; fi
-# The button. This is the one place the executing path is exercised end to
-# end, and it touches nothing but the throwaway repo above.
-UNDO_ID="$(python3 "$CTL" pending-id 2>/dev/null)"
-OUT="$(python3 "$CTL" confirm-id "$UNDO_ID" 2>/dev/null)"
-if grep -qi "discarded" <<<"$OUT" && [ "$(cat "$UDIR/greeting.txt")" = "hello" ] \
+# A file created DURING the window survives: the redeem deletes exactly the
+# list captured when the question was put, never a blind `git clean`.
+echo mine > "$UDIR/while-deciding.txt"
+# The click. Re-running the armed op WITH its token is the only executing
+# route, and it is the same one `{"t":"op", …, "confirm": …}` takes from the
+# page. This is the one place that path is exercised end to end, and it
+# touches nothing but the throwaway repo above.
+UNDO_ID="$(armed_id)"
+OUT="$(python3 "$CTL" op job.undo --json '{"job_id":9994}' --confirm "$UNDO_ID" 2>/dev/null)"
+if [ "$(jq -r .ok <<<"$OUT")" = "true" ] \
+    && [ "$(jq -r .data.now <<<"$OUT")" = "undone" ] \
+    && [ "$(cat "$UDIR/greeting.txt")" = "hello" ] \
     && [ ! -f "$UDIR/newfile.txt" ] \
+    && [ -f "$UDIR/while-deciding.txt" ] \
     && [ "$(jq -r .status "${JOBS_DIR}/job-9994.json")" = "undone" ]; then
     ok "undo-executes-by-id"
-else bad "undo-executes-by-id" "$OUT (id=$UNDO_ID) greeting=$(cat "$UDIR/greeting.txt" 2>/dev/null)"; fi
+else bad "undo-executes-by-id" "$OUT (id=$UNDO_ID) greeting=$(cat "$UDIR/greeting.txt" 2>/dev/null) kept=$( [ -f "$UDIR/while-deciding.txt" ] && echo yes || echo LOST)"; fi
 # Committed work is refused — voice never reverts commits.
 echo again > "$UDIR/greeting.txt"
 git -C "$UDIR" add -A && git -C "$UDIR" -c user.email=t@t -c user.name=t commit -qm more
@@ -572,7 +663,8 @@ OUT="$(python3 "$CTL" undo "task 9994" 2>/dev/null)"
 if grep -qi "commit" <<<"$OUT" && grep -qi "hands" <<<"$OUT"; then
     ok "undo-refuses-commits"
 else bad "undo-refuses-commits" "$OUT"; fi
-rm -rf "$UDIR" "${JOBS_DIR}/job-9994.json" "${IGNIS_AGENTS_DIR}/focus.json" "${IGNIS_AGENTS_DIR}/pending.json"
+rm -rf "$UDIR" "${JOBS_DIR}/job-9994.json" "${IGNIS_AGENTS_DIR}/focus.json" \
+       "${IGNIS_AGENTS_DIR}/confirm"
 
 say "Reminder time parsing"
 R=ok
@@ -644,11 +736,10 @@ rm -rf "$DDIR" "${JOBS_DIR}/job-9995.json" "${IGNIS_AGENTS_DIR}/focus.json"
 # real agent or touches a real project.
 say "Command layer (op / ops / plan)"
 # Start from a clean confirm store and no job records. `do_undo` and the
-# elevated `do_dispatch` above arm an op-layer confirm record as well as the
-# legacy pending.json (§2.20, two stores until Phase 3), and the legacy
-# redeem does not consume the op one — so leftovers with a live 120 s TTL
-# would be sitting here, and the "exactly one record is armed" assertions
-# below would be counting them.
+# elevated `do_dispatch` above arm records with a live 120 s TTL, and a
+# refused redeem deliberately does not consume one — so leftovers would be
+# sitting here and the "exactly one record is armed" assertions below would
+# be counting them.
 CONF_DIR="${IGNIS_AGENTS_DIR}/confirm"
 rm -rf "$CONF_DIR"
 rm -f "${JOBS_DIR}"/job-*.json "${JOBS_DIR}"/job-*.log \
@@ -913,8 +1004,8 @@ spec.loader.exec_module(ctl)
 import ignis_ops
 
 ALIASES = {"handle", "route", "dispatch", "stop-job", "stop-job-id",
-           "focus-job", "send", "read", "diff", "undo", "confirm-id",
-           "pending-id", "reminders", "parse-when", "jobs", "status",
+           "focus-job", "send", "read", "diff", "undo",
+           "reminders", "parse-when", "jobs", "status",
            "status-facts", "clarify", "clarify-prompt", "resolve", "ack",
            "murmur"}
 gone = sorted(ALIASES - set(ctl.VERBS))

@@ -114,9 +114,7 @@ ENABLED_FLAG = os.path.join(CONFIG_DIR, "enabled")
 # tmpfs, shared host <-> container. See headline note 2.
 SHM_DIR = "/dev/shm/ignis-web"
 CTL = os.path.join(REPO, "scripts", "ignis-ctl.py")
-# Where ignis-ctl keeps the two-step confirmation token (elevation / undo).
 AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
-PENDING_FILE = os.path.join(AGENTS_DIR, "pending.json")
 
 HOST = os.environ.get("IGNIS_WEB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("IGNIS_WEB_PORT", "8787"))
@@ -693,7 +691,8 @@ class Hub:
         self.snac = None             # SnacCall while speaking
         self.speak_task = None       # inner task for the current utterance
         self.cmd_lock = None         # one command through the controller at a time
-        self.pending_id = None       # token id last announced to the page
+        self.pending_digest = None   # hash of the last pending set broadcast
+        self.pending_last = []       # ...and the set itself, for a new tab
         self.agents_last = None      # last {"t":"agents"} payload broadcast
         self.agents_digest = None    # its content hash, minus the timestamp
         self.agents_wake = None      # asyncio.Event, created in lifespan
@@ -946,34 +945,6 @@ def _ctl_handle(text, conf=None, sig=None):
         return ""
 
 
-def _ctl_confirm(pending_id):
-    """Runs in CTL_POOL. The button, and the only executing confirm route.
-
-    This deliberately does NOT go through `handle "confirm"`. That used to be
-    how the button worked, and it made the click and a spoken "go ahead"
-    literally the same call — so the strongest thing the front-end had to
-    offer (a control the room cannot operate) was worth nothing. `confirm-id`
-    is not an intent, `route()` cannot emit it, and its argument is a
-    content-derived token no utterance can produce.
-
-    Same threading rule as _ctl_handle: this child speaks its outcome
-    through agentspeak -> POST /speak on this server, so it must never be
-    awaited on the event loop."""
-    env = os.environ.copy()
-    env["IGNIS_WEB"] = "1"
-    try:
-        p = subprocess.run(["python3", CTL, "confirm-id", pending_id],
-                           env=env, timeout=600,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        err = (p.stderr or b"").decode(errors="replace").strip()
-        if err:
-            log("ignis-ctl stderr: %s" % err[:400])
-        return (p.stdout or b"").decode(errors="replace").strip()
-    except subprocess.TimeoutExpired:
-        log("ignis-ctl confirm-id timed out for %r" % pending_id)
-        return ""
-
-
 def _duck(state):
     if not DUCK:
         return
@@ -1178,42 +1149,69 @@ def enqueue_speech(text, ttl=None, source="web"):
 
 # --------------------------------------------------------------- command path
 
-def read_pending():
-    """ignis-ctl arms a two-step confirmation by writing pending.json. Give
-    it a stable id derived from its content so a click on a *stale* button
-    can never confirm a newer, different elevation.
+def pending_cards():
+    """The armed confirmations a PAGE must click, newest first.
 
-    This id is now the ONLY thing that can clear a pending action: since
-    2026-08-07 the controller refuses spoken confirmation outright, and the
-    button's `{"t":"confirm","id":…}` becomes `ignis-ctl.py confirm-id <id>`
-    — a verb no transcript can reach, keyed on a value no one can utter.
-    That is §5.8 of the migration doc, taken to its end.
+    Runs OFF the event loop: it lists a directory of small JSON files on an
+    ntfs3 disk.
 
-    The derivation MUST match `ignis-ctl.py:pending_token()`, which is the
-    authority that re-validates the id before executing. `validate-ignis.sh`
-    (pending-id-agrees) fails if the two drift apart."""
-    try:
-        with open(PENDING_FILE) as f:
-            p = json.load(f)
-    except Exception:
-        return None
-    if time.time() > p.get("expires", 0):
-        return None
-    kind = "undo" if p.get("action") == "undo" else "elevation"
-    pid = "%s:%s:%s" % (kind, p.get("job_id", "?"), p.get("expires", 0))
-    return {"id": pid, "kind": kind, "job_id": p.get("job_id")}
+    Records armed by the ui are deliberately absent. A control that armed its
+    own confirmation asks in place and redeems from there
+    (docs/web-protocol.md §3.4); putting a card up for it as well would give
+    one single-use token two buttons, and the second one would always lose.
+    What is left is exactly what this surface is for: a confirmation armed by
+    VOICE or by the CLI, in another process, that only a click can execute.
+
+    Until Phase 3b this read a `pending.json` singleton and re-derived its
+    token by hand, in a derivation that had to be kept in step with
+    `ignis-ctl.py:pending_token()` by a test written for the purpose
+    (docs/command-protocol.md §6, drift #24). There is one store now and the
+    record carries its own id."""
+    cards = []
+    for rec in ignis_ops.pending_records():
+        if rec.get("armed_by") == "ui":
+            continue
+        cards.append({"id": rec.get("id"), "op": rec.get("op"),
+                      # Echoed back verbatim by the redeem, because the token
+                      # is derived from them: the page re-sends the op with
+                      # these args and this id, which is the only route that
+                      # reaches a body with `captured` (§3.3).
+                      "args": rec.get("args") or {},
+                      "kind": "undo" if rec.get("op") == "job.undo"
+                              else "elevation",
+                      "summary": rec.get("summary") or {},
+                      "ttl": int(rec.get("ttl") or 120),
+                      "expires": int(rec.get("expires") or 0)})
+    return cards
 
 
-def announce_pending(summary=""):
-    p = read_pending()
-    if not p:
-        hub.pending_id = None
+def announce_pending(cards):
+    """Broadcast the pending SET when it changes. Event-loop thread only.
+
+    A set rather than one card at a time, and change-gated exactly like the
+    agent overview. The page renders what it is given, so a redeemed or lapsed
+    confirmation disappears without the protocol needing a second message type
+    meaning "that one is gone" — which is what the old singleton lacked, and
+    why a stale Confirm button could sit on screen looking live."""
+    digest = json.dumps(cards, sort_keys=True)
+    if digest == hub.pending_digest:
         return
-    if p["id"] == hub.pending_id:
-        return
-    hub.pending_id = p["id"]
-    hub.broadcast({"t": "pending", "id": p["id"], "kind": p["kind"],
-                   "summary": summary})
+    hub.pending_digest = digest
+    hub.pending_last = cards
+    hub.broadcast({"t": "pending", "cards": cards})
+
+
+async def refresh_pending():
+    """Re-read the store off the loop and broadcast any change."""
+    cards = await hub.loop.run_in_executor(OPS_POOL, pending_cards)
+    announce_pending(cards)
+
+
+def send_pending(sess):
+    """Give one page the current set — on connect. Whatever the watcher last
+    saw, so a tab opening onto an armed elevation sees it at once rather than
+    up to a poll tick later."""
+    sess.send({"t": "pending", "cards": hub.pending_last})
 
 
 # --------------------------------------------------------- agent overview
@@ -1253,6 +1251,16 @@ async def agents_watcher():
         hub.agents_wake.clear()
         if not hub.sessions:
             continue
+        # The pending set rides the same tick. A confirmation lapses on a
+        # clock nobody sends a message about, and one armed from a terminal
+        # has nothing to wake the server; both would otherwise leave a card on
+        # screen — or off it — until the next command.
+        try:
+            cards = await hub.loop.run_in_executor(OPS_POOL, pending_cards)
+        except Exception as e:
+            log("pending sweep failed: %r" % e)
+        else:
+            announce_pending(cards)
         try:
             snap = await hub.loop.run_in_executor(AUX_POOL,
                                                   ignis_agents.snapshot)
@@ -1410,8 +1418,8 @@ async def run_op(sess, rid, name, args, confirm, announce=_op_log_line):
     spec = ignis_ops.REGISTRY.get(name)
     mutates = bool(spec is not None and spec.mutates)
     if mutates:
-        # Shared with run_command/run_confirm: a stop must not execute while a
-        # dispatch is still being routed. Read-only ops stay outside it.
+        # Shared with run_command: a stop must not execute while a dispatch
+        # is still being routed. Read-only ops stay outside it.
         async with hub.cmd_lock:
             env = await hub.loop.run_in_executor(OPS_POOL, _op_blocking,
                                                  name, args, confirm)
@@ -1429,6 +1437,12 @@ async def run_op(sess, rid, name, args, confirm, announce=_op_log_line):
         # The board is stale by definition now — this is the one moment we
         # KNOW it changed, so do not make the user wait out the poll tick.
         wake_agents()
+    if confirm or env.get("confirm"):
+        # A token was redeemed, or refused, or a fresh one was armed: the
+        # pending set has moved and the OTHER tabs need telling, because the
+        # one that clicked already knows from its own op-result. Cheap, and
+        # only on the confirmation path.
+        await refresh_pending()
     return env
 
 
@@ -1651,36 +1665,14 @@ async def run_command(text, conf=None, sig=None, source="stt"):
             hub.broadcast({"t": "log", "level": "info",
                            "msg": "no reply (filtered as noise or handled "
                                   "silently)"})
-        announce_pending(reply[:200] if reply else "")
+        # A spoken or typed command is the one thing that arms a
+        # confirmation only a CLICK can execute, so this is the moment the
+        # pending set most often changes.
+        await refresh_pending()
         # A command is the most likely reason the board changed (dispatch,
         # stop, relay), and waiting out the poll tick to show it would make
         # the panel look slower than the reply that just arrived.
         wake_agents()
-        return reply
-
-
-async def run_confirm(pending_id):
-    """The clicked Confirm button, end to end.
-
-    Shares `cmd_lock` with run_command so a confirmation cannot execute
-    interleaved with a command that is still being routed, and reports the
-    outcome into the page's log exactly as a reply would."""
-    async with hub.cmd_lock:
-        hub.thinking = True
-        hub.state()
-        try:
-            reply = await hub.loop.run_in_executor(
-                CTL_POOL, _ctl_confirm, pending_id)
-        finally:
-            hub.thinking = False
-            hub.state()
-        if reply:
-            hub.broadcast({"t": "reply", "text": reply, "final": True})
-        # The record is gone (or was refused) — re-read so a superseded
-        # button is not left on screen looking live.
-        hub.pending_id = None
-        announce_pending()
-        wake_agents()      # a confirmed elevation/undo changes a job's state
         return reply
 
 
@@ -1978,6 +1970,8 @@ async def ws_endpoint(ws: WebSocket):
         # an unchanged board would otherwise render an empty panel until the
         # next actual change, which could be hours.
         send_agents(sess)
+        # ...and anything armed elsewhere that is still waiting for a click.
+        send_pending(sess)
         await make_segmenter(sess)
         while True:
             msg = await ws.receive()
@@ -2109,29 +2103,6 @@ async def on_text(sess, raw: str):
         # No STT signals in the env: a typed command has no confidence to
         # gate on, and ignis-ctl's noise gates treat "no signal" as clean.
         asyncio.create_task(run_command(body, source="typed"))
-        return
-
-    if kind == "confirm":
-        pid = str(msg.get("id") or "")
-        p = read_pending()
-        if not p:
-            sess.send({"t": "error", "msg": "nothing is awaiting confirmation"})
-            return
-        if pid != p["id"]:
-            # The button the user clicked belonged to a different (expired,
-            # or superseded) request. Refuse rather than confirm the wrong
-            # thing — this path can elevate a job to bypassPermissions.
-            log("confirm rejected: stale id %r (current %r)" % (pid, p["id"]))
-            sess.send({"t": "error", "msg": "that confirmation has expired"})
-            hub.pending_id = None
-            return
-        log("confirm clicked for %s" % p["id"])
-        hub.pending_id = None
-        # `confirm-id`, NOT `handle "confirm"`. Routing the click through the
-        # controller's natural-language entry point is what made the button
-        # and a spoken "go ahead" the same call; the controller now refuses
-        # the phrase and honours only this id.
-        asyncio.create_task(run_confirm(p["id"]))
         return
 
     if kind == "agents":

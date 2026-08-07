@@ -11,7 +11,7 @@ with no arguments, or `ignis-ctl.py help`, and `usage()` renders every verb in
 hand-maintained list that used to sit here drifted from the code in ten
 separate places: it advertised `stop-job <id>` for a verb that takes a FUZZY
 target and would stop the wrong task, and it omitted `stop-job-id`,
-`focus-job`, `diff`, `undo`, `pending-id`, `reminders`, `parse-when`,
+`focus-job`, `diff`, `undo`, `reminders`, `parse-when`,
 `clarify`, `clarify-prompt`, `resolve`, `ack` and `murmur` entirely
 (docs/command-protocol.md §6, drift #1-#10). A list that cannot drift is the
 whole argument for having a registry at all, so this one is derived from the
@@ -31,10 +31,14 @@ The command layer's own three verbs (docs/command-protocol.md §4.1):
 
 Confirmation is click-only (2026-08-07). Arming an elevated dispatch or an
 undo by voice is unchanged, but NOTHING spoken or typed can clear it: the
-`confirm` intent now returns a refusal that points at the button. The only
-route that executes a pending action is `confirm-id <id>`, where <id> is the
-content-derived token from `pending_token()` — a value the user never utters
-and STT can therefore never produce. This closes the top finding of the
+`confirm` intent returns a refusal that points at the button. The only route
+that executes a pending action is re-running the armed op WITH its token —
+`op <name> --confirm <id>` here, `{"t":"op", …, "confirm": …}` from the page
+— where the token is `ignis_ops.confirm_id()`'s content-derived hash, a value
+the user never utters and STT can therefore never produce. Since Phase 3b
+that is also the ONLY store: `pending.json`, `set_pending`, `pending_token`,
+`confirm-id` and `pending-id` are gone, and with them the hand-rolled token
+derivation that existed in two files. This closes the top finding of the
 2026-07 audit (docs/web-migration.md §5.8): confirm-shaped phrases were
 FAST_PATH-exempt from the confidence gate, so a TV line inside the 120 s
 pending window could elevate a job to bypassPermissions.
@@ -120,7 +124,7 @@ FAST_PATH = re.compile(
 # Confirmation is now click-only (see the module docstring and do_confirm):
 # no utterance, at any confidence, on any code path, can clear a pending
 # action. There is therefore nothing left for a confidence gate to protect,
-# and re-adding one would be a second, weaker route into do_confirm_id.
+# and re-adding one would be a second, weaker route into a redeem.
 # `scripts/validate-ignis.sh` asserts the refusal, at both high and low
 # confidence, so the removal cannot silently regress.
 
@@ -223,7 +227,6 @@ INTENT_OPS = {
 # file is how a path drifts, and this one is append-only for ntfs3 reasons
 # that only hold if everybody agrees which file it is.
 REMINDERS_FILE = ignis_ops.REMINDERS_FILE
-PENDING = os.path.join(AGENTS_DIR, "pending.json")
 
 ROUTER_SCHEMA = {
     "type": "object",
@@ -1177,40 +1180,18 @@ def send_to_session(sess, instruction, caller="voice"):
             "next time it works a turn." % (label, r["data"]["status"] or "idle"))
 
 
-def set_pending(job_id, continue_text):
-    atomic_write_json(PENDING,
-                      {"job_id": job_id, "continue": continue_text,
-                       "expires": int(time.time()) + 120})
-
-
 def pending_elevation():
-    """True while an unexpired elevation or undo awaits its confirming
-    click."""
-    try:
-        p = json.load(open(PENDING))
-        return time.time() <= p.get("expires", 0)
-    except Exception:
-        return False
+    """True while an unexpired elevation or undo awaits its confirming click.
 
-
-def pending_token(p):
-    """The id that `confirm-id` is keyed on, derived from the pending
-    record's own content.
-
-    Two properties do the security work, and both come from the content
-    derivation rather than from any secret:
-
-    * It is not a phrase. STT cannot produce "elevation:41:1754563200", so
-      the room cannot confirm anything however clean the audio is.
-    * It changes whenever the pending record does, so a click on a *stale*
-      button (an expired request, or one superseded by a newer elevation)
-      cannot confirm the request that replaced it — the mismatch is refused.
-
-    `scripts/ignis-web.py:read_pending` derives the same string for the
-    button it renders. Keep the two in step; `validate-ignis.sh`
-    (pending-id-agrees) fails if they drift."""
-    kind = "undo" if p.get("action") == "undo" else "elevation"
-    return "%s:%s:%s" % (kind, p.get("job_id", "?"), p.get("expires", 0))
+    One store, and it is the op layer's. Until Phase 3b there were two — this
+    read a `pending.json` singleton that `set_pending()` overwrote (so arming
+    a second elevation silently discarded the first), keyed on a token
+    `pending_token()` derived here and `ignis-web.py:read_pending()` derived
+    again by hand, which is the drift `validate-ignis.sh`'s `pending-id-agrees`
+    existed solely to catch. All of it is gone: the page now redeems by
+    re-sending the op with its token, so the record `ignis_ops.arm()` already
+    wrote is the only one anybody needs."""
+    return ignis_ops.pending_any()
 
 
 # The one sentence every "you cannot say this" path ends with. Voice arms a
@@ -1247,90 +1228,6 @@ def do_confirm():
                   "I have nothing pending for you to confirm.")
 
 
-def do_confirm_id(given_id):
-    """Execute the pending elevation or undo — the ONLY route that does.
-
-    Reached from exactly one place: `ignis-ctl.py confirm-id <id>`, which
-    `scripts/ignis-web.py` runs when the page's Confirm button is clicked
-    (`{"t":"confirm","id":…}`). It is deliberately not an intent, so
-    `route()` cannot produce it and no transcript can reach it.
-
-    The id must match `pending_token()` for the record on disk right now.
-    That is what makes a stale button harmless: the elevation the user is
-    looking at is not necessarily the one that is armed."""
-    try:
-        p = json.load(open(PENDING))
-    except Exception:
-        return canned("There is nothing awaiting confirmation.",
-                      "Nothing is awaiting your confirmation at present.",
-                      "I have nothing pending for you to confirm.")
-    want = pending_token(p)
-    if not given_id or given_id != want:
-        # Refuse WITHOUT consuming the pending record: the user clicked a
-        # button belonging to a different request, and the armed one is
-        # still legitimately waiting for its own click.
-        log("confirm-id rejected: got %r, current %r" % (given_id, want))
-        return canned("That confirmation is out of date — it belongs to a "
-                      "different request.",
-                      "That button is stale, I'm afraid. It does not match "
-                      "what is actually pending.")
-    try:
-        os.remove(PENDING)
-    except OSError:
-        pass
-    if time.time() > p.get("expires", 0):
-        return canned("That request has lapsed — do issue it again.",
-                      "Too slow, I'm afraid — the window closed. Say the "
-                      "command once more.",
-                      "That confirmation expired before you got to it. Do "
-                      "give the order again.")
-    try:
-        job = json.load(open(job_path(p["job_id"])))
-    except Exception:
-        return canned("The pending task seems to have vanished. Do issue "
-                      "it again.",
-                      "Odd — that pending task is gone from my records. "
-                      "Issue it afresh, if you would.")
-    if p.get("action") == "undo":
-        return _confirm_undo(p, job)
-    job["perm"] = "full"
-    job["status"] = "starting"
-    job["updated"] = int(time.time())
-    set_focus(job["id"])
-    spawn_job(job, continue_text=p.get("continue"))
-    log("confirmed elevated job %d" % job["id"])
-    return "Confirmed. %s proceeds with full permissions." % job_label(job)
-
-
-def _confirm_undo(p, job):
-    """Execute a confirmed undo: restore the tracked files and delete
-    exactly the untracked ones RECORDED at pending time — never a blind
-    `git clean` (which would eat unrelated user files)."""
-    d = job.get("dir") or ""
-    label = job_label(job)
-    if not os.path.isdir(d):
-        return "%s's project directory is missing — nothing to undo." % label
-    try:
-        subprocess.run(["git", "-C", d, "checkout", "--", "."],
-                       capture_output=True, timeout=30, check=True)
-        for rel in p.get("untracked", []):
-            path = os.path.realpath(os.path.join(d, rel))
-            if path.startswith(os.path.realpath(d) + os.sep) \
-                    and os.path.isfile(path):
-                os.unlink(path)
-    except Exception as e:
-        log("undo failed for job %d: %s" % (job["id"], e))
-        return ("The undo hit a snag — %s. The tree may be part-restored; "
-                "best look with your own eyes." % e)
-    job["status"] = "undone"
-    job["updated"] = int(time.time())
-    save_job(job)
-    log("undo executed for job %d (%d untracked removed)"
-        % (job["id"], len(p.get("untracked", []))))
-    return "Done. %s's changes are discarded — the tree is back the way "\
-           "it was." % label
-
-
 def do_undo(intent, caller="voice"):
     """phrase() over `job.undo`, with `resolve_job_target` as its bind().
 
@@ -1352,18 +1249,12 @@ def do_undo(intent, caller="voice"):
     if not r["ok"]:
         e = r["error"]
         if e["code"] == "needs_confirm":
+            # The op armed its own token and captured the untracked list it
+            # will delete. There is nothing else to write: since Phase 3b the
+            # page reads that record through the server and redeems it by
+            # re-sending job.undo with the token, so the singleton this used
+            # to mirror into is gone along with the second copy of the list.
             s = r["confirm"]["summary"]
-            # The op has armed its own token, but the BUTTON still redeems
-            # through the legacy singleton: do_confirm_id reads pending.json
-            # and ignis-web.py renders its Confirm from the same file. The
-            # untracked list is written here too, unchanged, because
-            # _confirm_undo is what deletes from it until Phase 3 moves the
-            # page onto ignis_ops' store — at which point this write, PENDING
-            # and _confirm_undo all go together.
-            atomic_write_json(PENDING, {
-                "job_id": s["job_id"], "action": "undo",
-                "untracked": s["untracked"],
-                "expires": int(time.time()) + 120})
             total, nmod = s["total"], len(s["modified"])
             return ("%s touched %d file%s — %d edited, %d new. Press Confirm "
                     "on the page within two minutes and I will discard the lot."
@@ -1402,7 +1293,7 @@ def do_undo(intent, caller="voice"):
 
 # Write the record and hand it to ignis-job.sh, detached. A mutation, so it
 # moved to ignis_ops with the first op that spawns one (job.send);
-# do_dispatch and do_confirm_id keep calling it under the same name.
+# do_dispatch keeps calling it under the same name.
 spawn_job = ignis_ops.spawn_job
 
 
@@ -1461,15 +1352,13 @@ def do_dispatch(intent, caller="voice"):
     if not r["ok"]:
         e = r["error"]
         if e["code"] == "needs_confirm":
-            # The op has armed a token and reserved the task (status
-            # "pending", on disk and on the board). The BUTTON, however,
-            # still redeems through the legacy singleton: do_confirm_id reads
-            # pending.json and ignis-web.py renders its Confirm from the same
-            # file. So the pending record is written here, unchanged, until
-            # Phase 3 moves the page onto ignis_ops' store and deletes both
-            # this line and set_pending.
+            # The op armed a token and reserved the task (status "pending",
+            # on disk and on the board). That record IS the confirmation now:
+            # the page lists it through the server and redeems it by
+            # re-sending job.dispatch with the token, which is the only route
+            # that reaches the body with `captured` and therefore the only one
+            # that can write perm:"full" (docs/command-protocol.md §5.4).
             s = r["confirm"]["summary"]
-            set_pending(s["job_id"], None)
             return ("%s — task %d, %s on %s — would run with FULL permissions: "
                     "edits and commands, unattended. The task: %s. Press Confirm "
                     "on the page within two minutes to proceed."
@@ -1538,14 +1427,10 @@ def do_send(intent, caller="voice"):
     if not r["ok"]:
         e = r["error"]
         if e["code"] == "needs_confirm":
-            # The op has armed a token and reserved the job record (status
-            # "pending", on disk and on the board). The BUTTON, however,
-            # still redeems through the legacy singleton: do_confirm_id reads
-            # pending.json and ignis-web.py renders its Confirm from the same
-            # file. So the pending record is written here, unchanged, until
-            # Phase 1c moves confirm.redeem onto ignis_ops' store and deletes
-            # both this line and set_pending.
-            set_pending(job["id"], instruction)
+            # The op armed a token and reserved the job record (status
+            # "pending", on disk and on the board). Same as an elevated
+            # dispatch: that record is the confirmation, and only re-sending
+            # job.send with its token can grant full permissions.
             return ("That follow-up for %s would run with FULL permissions. "
                     "Press Confirm on the page within two minutes to proceed."
                     % job_label(job))
@@ -2277,7 +2162,9 @@ def handle(text, do_speak=True):
         reply = do_voicemode(intent)
     elif kind == "confirm":
         # Refuses and says why; never executes. The ONLY executing route is
-        # the `confirm-id` verb in main(), keyed on pending_token().
+        # re-running the armed op with its token — `op … --confirm <id>` here,
+        # `{"t":"op", …, "confirm": …}` from the page — and that token is a
+        # content-derived hash no utterance can produce.
         reply = do_confirm()
     elif kind == "silence":
         hush()
@@ -2616,27 +2503,6 @@ def _v_diff(args):
 def _v_undo(args):
     print(do_undo({"intent": "undo", "target": args[0] if args else None},
                   caller="cli"))
-
-
-@verb("confirm-id", "<pending-id>",
-      "clear the pending elevation/undo — BUTTON ONLY, id is content-derived")
-def _v_confirm_id(args):
-    # The button. Not an intent, so route() can never produce it and no
-    # transcript can reach it; the id is content-derived, so nothing the
-    # user could say would match it even if a route existed. Speaks the
-    # outcome like `status` does — a click deserves an audible answer.
-    reply = do_confirm_id(args[0] if args else "")
-    speak(reply)
-    print(reply)
-
-
-@verb("pending-id", "", "what confirm-id currently expects, or nothing",
-      group="debug")
-def _v_pending_id(args):
-    try:
-        print(pending_token(json.load(open(PENDING))))
-    except Exception:
-        return 1
 
 
 @verb("parse-when", "<phrase>", "resolve a spoken delay to seconds, or -1",

@@ -1,12 +1,12 @@
 # The command layer — making the deterministic path the real one
 
-Status: **Phases 0–2 built, 2026-08-07.** Rationale, target architecture and
+Status: **Phases 0–3 built, 2026-08-07.** Rationale, target architecture and
 execution plan for extracting one deterministic command surface that the
 browser UI drives directly and Ignis-the-LLM drives as a tool. All twenty ops
-live in `scripts/ignis_ops.py` and have a CLI transport (`op`, `ops`, `plan`);
-what remains is the page (Phase 3), the voice path (Phase 4) and the cleanup
-(Phase 5), so **the UI is still stochastic as §1 describes it** — that is what
-Phase 3 changes. The contract is `docs/command-protocol.md`, and it wins over
+live in `scripts/ignis_ops.py` with a CLI transport (`op`, `ops`, `plan`) and a
+WebSocket one, and **the page drives them directly** — so §1.1 below is history
+rather than a description of the code. What remains is the voice path (Phase 4)
+and the cleanup (Phase 5). The contract is `docs/command-protocol.md`, and it wins over
 this document wherever the two disagree. Companion to `docs/web-migration.md`
 (why the browser) and `docs/web-protocol.md` (the wire contract, which this
 changes).
@@ -22,7 +22,8 @@ when the caller already knew the answer exactly.
 
 ### 1.1 The board writes English to itself
 
-`web/app.js:727` is the clearest case. Clicking a job row does this:
+**Fixed in Phase 3b; this section describes the code as it was.** Clicking a job
+row used to do this:
 
 ```js
 function jobAddress(j) { return 'tell ' + jobTitle(j) + ' to '; }
@@ -334,18 +335,32 @@ records, so a server restart no longer disarms one the user is holding.
 The legacy `pending.json` singleton stays, because the elevation button that
 redeems through it is UI and therefore 3b's.
 
-**Phase 3b — not built.** The page's own controls, which are what this layer
-was built to make possible: per-row **send / read /
-diff / stop / undo**, a dispatch form (agent · project · instruction ·
-elevated), a reminders panel, a voicemode toggle, a projects list. The
-composer stays — for chat and for anything not worth a button — but the
-row-prefill hack (`jobAddress`) goes: a row now carries an id into an op.
+**Phase 3b — built 2026-08-07.** The page's own controls, which are what this
+layer was built to make possible: per-row **focus / stop / read / diff / undo /
+send** on a job and **private / read / send / dismiss** on a session, a dispatch
+form (agent · project · instruction · elevated), a reminders panel, a voicemode
+toggle, a projects list. The composer stays — for chat and for anything not worth
+a button — but the row-prefill hack of §1.1 is **gone**: `jobAddress` and
+`sessionAddress` are deleted, and a row carries an id into an op.
 
-Confirmations render from the op result (`summary`, `ttl`) instead of from two
-bespoke message types, and the elevation button moves off `pending.json` —
-by re-sending its op with the token, never through `confirm.redeem`, which
-would silently downgrade the grant it exists to make
-(`docs/command-protocol.md` §5.4).
+The controls are built from `{"t":"ops"}`, so the page holds no copy of any
+argument schema: the agent picker is `job.dispatch`'s enum, the reminder field's
+range is `reminder.create`'s `seconds` (`clamp` included), and a control whose op
+is absent from the catalogue is not drawn at all.
+
+Confirmations render from the op result's structured `summary` instead of from two
+bespoke message types, and **the legacy `pending.json` singleton is gone**. That
+was the risky half and it had to move as one piece: the store held the untracked
+list an undo deletes from, so deleting the store while `do_confirm_id` still read
+it would have left an armed undo deleting nothing, and deleting the redeem route
+while the store remained would have left an armed elevation unredeemable. So
+`set_pending`, `pending_token`, `do_confirm_id`, `_confirm_undo`, `read_pending`,
+the `confirm-id`/`pending-id` verbs and `{"t":"confirm"}` went together. What
+replaced them is `docs/web-protocol.md` §3.5: the server lists the armed records
+and the page redeems one by **re-sending its op with the token** — never through
+`confirm.redeem`, which would silently downgrade the grant it exists to make
+(`docs/command-protocol.md` §5.4). `do_confirm()`, the spoken refusal, is
+untouched and stays for ever.
 
 ### Phase 4 — the voice path onto ops
 

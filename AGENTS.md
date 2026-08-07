@@ -126,9 +126,10 @@ tasks failed here and one agent invented a whole feature in the repo
 root). `IGNIS_DISPATCH_DEFAULT=<project>` restores the old default.
 **Confirming a pending elevation or undo is button-only** (2026-08-07).
 Voice cannot do it at any confidence: `do_confirm()` refuses spoken
-confirmation and leaves the pending record intact, and the page's Confirm
-button goes through `ignis-ctl.py confirm-id <token>`, keyed on a
-`kind:job:expires` token STT cannot produce. This replaced the old
+confirmation and leaves the armed record intact, and a click redeems by
+re-running the armed op WITH its token — `{"t":"op", …, "confirm": …}` from
+the page, `op <name> --confirm <id>` from a shell — keyed on a content-derived
+hash STT cannot produce. This replaced the old
 `IGNIS_CONFIRM_CONF` (-0.6) confidence bar, which was only ever a
 narrower filter on a category of key — a misheard word — that should
 never have opened that door. Note the button was worthless until this
@@ -168,10 +169,14 @@ Infrastructure:
   (`needs_input` never folded). Readers live once in `scripts/ignis_agents.py`
   (`ignis-ctl.py` delegates to it); the server polls only while a tab is open
   (`IGNIS_WEB_AGENTS_POLL`, 4 s) and broadcasts only on change, so an idle machine
-  costs no traffic. Clicking a row addresses it in the composer ("tell Locke to …"),
-  and since 2026-08-07 each row also carries actions (focus/stop on a job,
-  private/dismiss on a session) — the destructive direction confirmed and bound to
-  the op AND the target. Contract: `docs/web-protocol.md` §3.1-3.2. Three
+  costs no traffic. **The board is a control surface** (2026-08-07): a row carries
+  focus/stop/read/diff/undo/send on a job and private/read/send/dismiss on a session,
+  and the page also has a dispatch form, a reminders panel, a projects list and a
+  voicemode toggle. Every one of them is a command-layer op with exact arguments —
+  no sentence is composed for the server to re-parse — and the destructive direction
+  is confirmed, bound to the op AND its arguments. A folded row offers nothing (it can
+  name none of the sessions it stands for) and a private row offers only its own
+  privacy. Contract: `docs/web-protocol.md` §3.1-3.5. Three
   documented gaps: a demoted (observer) tab in a multi-tab session has no UI state for it;
   a reminder/announcement with no tab open is dropped, not queued; VRAM is not freed on
   last-tab-close. Full contract: `docs/web-protocol.md`. Rationale and design decisions:

@@ -405,10 +405,10 @@ raises about the noise heuristic applies here too. What's genuinely different fr
 hands-free: no acoustic wake word — the page has a push-to-talk button and an open-mic
 toggle instead, so the wake/noise/media-gate heuristics are bypassed in PTT mode; no
 PipeWire echo-cancel module — the browser's `getUserMedia` constraints on the raw mic do
-that job now, validated acoustically 2026-08-07; and confirming a pending elevation or undo is a
-button click bound to the pending token (`{"t":"confirm","id":…}`) rather than a spoken
-phrase, closing the mishearable-confirmation gap that motivated `IGNIS_CONFIRM_CONF` in
-the first place.
+that job now, validated acoustically 2026-08-07; and confirming an armed elevation or undo is a
+button click that re-runs the armed op with its content-derived token
+(`{"t":"op", …, "confirm": …}`) rather than a spoken phrase, closing the
+mishearable-confirmation gap that motivated `IGNIS_CONFIRM_CONF` in the first place.
 
 The full interface — WebSocket message shapes, HTTP endpoints, the security model (bind
 `127.0.0.1` only, reject any `Host`/`Origin` that isn't this server, a token in
