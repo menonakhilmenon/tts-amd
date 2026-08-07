@@ -376,7 +376,7 @@ Two things Phase 1 must carry across without "improving" them:
 | | |
 | --- | --- |
 | **args** | `job_id: integer` (required) · `instruction: string` (required, non-empty) · `elevated: boolean` (default `false`) |
-| **data** | `{"job_id", "name", "status": "starting", "continued": true}` |
+| **data** | `{"job_id", "name", "status": "starting", "continued": true, "perm": "edits"\|"full"}` |
 | **confirm** | `none`; **`token`, ttl 120 s** when `elevated` |
 | **callers** | cli, ui, voice |
 | **guards** | `bad_args` on empty instruction (`:1470`) · `no_such_job` · **`job_running`** — a running task is not interruptible; stop it first (`:1499-1501`) |

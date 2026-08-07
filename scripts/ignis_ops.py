@@ -1602,14 +1602,20 @@ def _send_prepare(ctx, job_id, instruction, elevated):
     confirmation, so an unconfirmed elevation leaves a real job-N.json on
     disk and a row on the board — the board shows what is waiting on you
     (docs/command-protocol.md §2.7, §3.1). That reservation is why it lives
-    in prepare(): the body does not run on the arming pass."""
+    in prepare(): the body does not run on the arming pass.
+
+    `captured` carries the elevation itself, and that is not decoration: it
+    is the ONLY thing that tells the body a token was really redeemed.
+    execute() passes `captured` from the redeemed record and from nowhere
+    else, so `perm: "full"` cannot be reached by an `elevated: true` argument
+    alone, nor by the `ctx.confirmed` escape hatch (§5.4)."""
     job, err = _send_target(ctx, job_id)
     if err is not None:
         return err
     job["updated"] = int(time.time())
     job["status"] = "pending"
     save_job(job)
-    return {"captured": {},
+    return {"captured": {"elevation": True},
             "summary": {"job_id": job["id"], "name": job.get("name"),
                         "elevated": True}}
 
@@ -1624,7 +1630,7 @@ def _send_prepare(ctx, job_id, instruction, elevated):
     prepare=_send_prepare,
     speech="Give a finished task a follow-up instruction.",
     cli=True, ui=True, voice=True)
-def job_send(ctx, job_id, instruction, elevated):
+def job_send(ctx, job_id, instruction, elevated, captured=None):
     """Re-run a task with a follow-up, continuing its own session.
 
     `do_send`'s first half is NOT here and must not come here: the
@@ -1637,21 +1643,29 @@ def job_send(ctx, job_id, instruction, elevated):
     and quietly stacking a second instruction onto one is how two prompts end
     up interleaved in one transcript. Stop it first.
 
-    PERMISSIONS — READ BEFORE WIRING confirm.redeem. This body never sets
-    `perm`, so a redeemed elevation currently spawns with whatever the job
-    already had, i.e. "edits". Today the elevation is granted by
-    `do_confirm_id` (`job["perm"] = "full"`), which is Phase 1c's to move,
-    and §5.4 is explicit that only the redeem route may write it. The failure
-    mode meanwhile is a silent DOWNGRADE, which is the right direction to
-    fail — but it is a real gap and Phase 1c owns closing it."""
+    PERMISSIONS. `perm: "full"` is written here and only on the branch below,
+    which `captured` is what unlocks — and execute() supplies `captured` only
+    from a confirm record it has just redeemed. Phase 1b-ii left this body
+    setting no `perm` at all, on the reading that §5.4 put the grant in
+    `confirm.redeem`; the effect was that an elevated follow-up redeemed
+    through the op layer spawned with "edits". It failed SAFE, and it was
+    still broken. The grant belongs with the record it is written on, because
+    `{"t":"op", ..., "confirm": <token>}` redeems by re-executing THIS op
+    (§4.2) and never passes through `confirm.redeem` at all.
+
+    An elevated call that reaches the body WITHOUT a redeemed record — the
+    ctx.confirmed escape hatch — still spawns with "edits". Failing safe is
+    the direction to fail in."""
     job, err = _send_target(ctx, job_id)
     if err is not None:
         return err
     job["updated"] = int(time.time())
     job["status"] = "starting"
+    if captured and captured.get("elevation"):
+        job["perm"] = "full"
     spawn_job(job, continue_text=instruction)
     return Ok(job_id=job["id"], name=job.get("name"), status="starting",
-              continued=True)
+              continued=True, perm=job.get("perm"))
 
 
 @op("session.send",
