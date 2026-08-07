@@ -449,6 +449,12 @@ def op(name, args=None, mutates=False, confirm="none", ttl=None,
         raise ValueError("confirm must be none|token, not %r" % confirm)
     if confirm == "token" and not ttl:
         raise ValueError("confirm=token needs a ttl (%s)" % name)
+    # The guard acts on a SESSION and there is nothing else it could ask
+    # about: is_private() fails closed on anything it cannot name, so an op
+    # that declared the flag without a `session` argument would refuse every
+    # call. Caught here, at import, rather than at the first invocation.
+    if private_guard and "session" not in (args or {}):
+        raise ValueError("private_guard needs a `session` argument (%s)" % name)
 
     def deco(fn):
         REGISTRY[name] = _Op(name=name, fn=fn, args=args or {},
@@ -747,6 +753,17 @@ def execute(name, args=None, ctx=None, confirm=None):
                    canonical_json(_loggable(bound)),
                    " confirm=%s" % confirm if confirm else ""))
 
+        # Declared per op, applied here. It runs BEFORE the confirm rule so
+        # a refused session never arms a token the user would then be shown
+        # a button for. It is not a blanket check and must never become one:
+        # job records carry no `kind`, is_private() fails closed, so a
+        # blanket guard would refuse every `job.*` op — the trap that already
+        # emptied the project list once (§5.1).
+        if spec.private_guard:
+            refusal = guard_private(bound["session"], ctx)
+            if refusal is not None:
+                return _envelope(name, refusal)
+
         record = None
         if spec.confirm_class(bound) == "token" and not ctx.confirmed:
             if confirm:
@@ -794,10 +811,13 @@ def execute(name, args=None, ctx=None, confirm=None):
 def guard_private(session, ctx=None):
     """Err("private_session") if the session carries the hands-off mark.
 
-    Declared per op via `private_guard=True`, NEVER blanket in execute():
-    is_private() fails closed on a record it cannot name, and job records
-    carry no `kind`, so a blanket check would refuse every `job.*` op — the
-    trap that already emptied the project list once (ignis-ctl.py:993-996).
+    Declared per op via `private_guard=True` and APPLIED BY execute() from
+    that declaration — one line at the registration, one enforcement point,
+    so it can be neither forgotten in a body nor read back out of one. What
+    it must never become is a blanket check for everyone: is_private() fails
+    closed on a record it cannot name, and job records carry no `kind`, so a
+    check on every op would refuse every `job.*` op — the trap that already
+    emptied the project list once (ignis-ctl.py:993-996).
 
     `session.private` and `session.dismiss` deliberately do NOT carry this
     guard: un-marking a private session is the one act that must still work
@@ -1155,6 +1175,39 @@ def job_read(ctx, job_id):
     set_focus(job["id"], ctx.log)
     return Ok(job_id=job["id"], name=job.get("name"), message=msg,
               updated=job.get("updated") or 0)
+
+
+@op("session.read",
+    args={"session": {"type": "session", "required": True}},
+    mutates=False, confirm="none", private_guard=True,
+    speech="Read back what an agent session last said.",
+    cli=True, ui=True, voice=True)
+def session_read(ctx, session):
+    """What one session last said, by its EXACT identity.
+
+    `private_guard=True`, and this is the op the mark exists for: "keep your
+    hands off" means, first of all, do not quote it back. The guard is
+    applied by execute() from the registry declaration, so it cannot be
+    forgotten in a body and cannot be read out of one either.
+
+    `last_reply` first, `last_message` second, and the order matters: the
+    Stop hook writes the agent's full reply to `last_reply`, while
+    `last_message` is whatever a notification last clobbered it with. Reading
+    them the other way round reads back a notification instead of an answer.
+
+    The "no target → newest session that said anything" fallback is bind(),
+    not this. An op given no session is bad_args; an op given a session that
+    is not on record is no_such_session, never the nearest one."""
+    rec = find_session(session["kind"], session["id"])
+    if rec is None:
+        return Err("no_such_session", "no %s session %s on record"
+                   % (session["kind"], session["id"]), session=session)
+    return Ok(session=session,
+              project=ignis_agents.project_of(rec),
+              dir=rec.get("dir") or "",
+              status=rec.get("status") or "",
+              message=rec.get("last_reply") or rec.get("last_message") or "",
+              updated=rec.get("updated") or 0)
 
 
 @op("agents.snapshot",

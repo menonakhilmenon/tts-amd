@@ -307,9 +307,18 @@ belongs in the phase that makes `ctx.caller` true.
 
 **The `speak()` at `:1549` does not move into the op.** It is the single
 clearest violation of §1.3 in the codebase and the reason `handle()` needs a
-bespoke branch for `read` (`:2242-2248`). After Phase 1, the voice caller does
+bespoke branch for `read` (`:2242-2248`). The voice caller does
 `speak("%s reports the following. %s" % (label, msg), summarize=True)` in
-`phrase()`, the page renders the string, and `handle()`'s early return goes.
+`phrase()`, the page renders the string, and the CLI prints it.
+
+**`handle()`'s early return does NOT go in Phase 1**, which this section
+originally claimed. The `speak()` moved out of the *op* and into `do_read`,
+which is where it belongs — but `do_read` is still what speaks, so the branch
+that stops `handle()` speaking the reply a second time is still doing
+necessary work. Deleting it would either double-speak every read or, once
+`do_read` stops speaking, silence it. The branch goes when the speaking moves
+to a real phrase layer with its own caller-aware speech decision, which is
+Phase 4.
 
 ### 2.6 `session.read`
 
@@ -810,9 +819,19 @@ places; after Phase 1 each is enforced in exactly one.
 an act *on* that session: quote it, read it aloud, put its project name in a
 cloud prompt, relay an instruction into it.
 
-The guard is **opt-in per op** (`private_guard=True` in the registry), not a
-blanket check in `execute()`, and Phase 1a found that "every `session.*` op
-checks it" — what this section said first — is wrong in both directions:
+The guard is **opt-in per op** (`private_guard=True` in the registry) rather
+than a blanket check, but it is **applied by `execute()`**, not by the body:
+declared in one line at the registration, enforced in one place, and
+therefore impossible to forget in a body or to read back out of one. It runs
+after the schema validation (so the `session` argument is already the exact
+`{kind, id}` pair) and **before the confirm rule**, so a refused session never
+arms a token the user would then be offered a button for. Registering
+`private_guard=True` on an op with no `session` argument raises at import:
+`is_private()` fails closed on anything it cannot name, so such an op would
+refuse every call it ever received.
+
+Phase 1a found that "every `session.*` op checks it" — what this section said
+first — is wrong in both directions:
 
 | Op | Guard | Why |
 | --- | --- | --- |

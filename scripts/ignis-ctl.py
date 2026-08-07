@@ -1503,8 +1503,18 @@ def do_read(intent, caller="voice"):
             sessions.sort(key=lambda x: x.get("updated", 0), reverse=True)
             s = sessions[0] if sessions else None
         if s is not None:
-            msg = s.get("last_reply") or s.get("last_message")
-            label = session_label(s)
+            # bind() has settled on one record; the op re-reads it by exact
+            # identity and applies the privacy guard. Every resolver above
+            # already filters marked sessions out, so this is the fourth
+            # lock on that door — and the first one that is declared rather
+            # than remembered.
+            rs = ignis_ops.execute(
+                "session.read",
+                {"session": {"kind": s.get("kind"),
+                             "id": s.get("session_id")}}, _ctx(caller))
+            if rs["ok"]:
+                msg = rs["data"]["message"]
+                label = session_label(s)
     if not msg:
         return "There is nothing on record to read back yet."
     # Reported speech: "Locke reports: ..." — the condenser then speaks it
