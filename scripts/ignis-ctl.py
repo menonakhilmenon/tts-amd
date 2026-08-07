@@ -1971,10 +1971,13 @@ def do_voicemode(intent):
 
 
 def do_silence():
-    # Full hush: kill the current utterance AND flush the queue/in-flight
-    # speech via the barge-in epoch — "be quiet" means all of it.
-    subprocess.run(["bash", os.path.join(REPO, "scripts", "hush.sh")],
-                   capture_output=True)
+    """phrase() over `speech.cancel` — a full hush: kill the current
+    utterance AND flush the queue/in-flight speech via the barge-in epoch,
+    because "be quiet" means all of it.
+
+    The sentence is a marker, not speech: `handle()` prints it and returns
+    without speaking, which is the whole point of the intent."""
+    ignis_ops.execute("speech.cancel", {}, _ctx("voice"))
     return "(silenced)"
 
 

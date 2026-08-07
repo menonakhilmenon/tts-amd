@@ -64,6 +64,8 @@ CONFIRM_DIR = os.path.join(AGENTS_DIR, "confirm")
 LOG = os.path.join(VOICE, "ignis.log")
 REGISTRY_SH = os.path.join(REPO, "scripts", "agent-registry.sh")
 VOICEMODE_SH = os.path.join(REPO, "voicemode")
+HUSH_SH = os.path.join(REPO, "scripts", "hush.sh")
+EPOCH_FILE = os.path.join(VOICE, "speak-epoch")
 # agent-registry.sh remains the SOLE WRITER of the registry. Nothing in this
 # module writes a registry record; the session ops shell out to it exactly as
 # ignis-web.py's _run_agent_op did.
@@ -1275,6 +1277,42 @@ def voicemode_set(ctx, on):
         return Err("subprocess_failed", "voicemode exited %d" % p.returncode,
                    exit_code=p.returncode)
     return Ok(on=bool(on))
+
+
+@op("speech.cancel",
+    args={},
+    mutates=True, confirm="none",
+    speech="Stop speaking at once and discard whatever was queued.",
+    cli=True, ui=True, voice=True)
+def speech_cancel(ctx):
+    """Barge-in: silence Ignis now and flush what he was going to say.
+
+    `hush.sh` bumps .voice/speak-epoch — speakers queued on the speech lock
+    compare their enqueue-time epoch and discard themselves — and kills the
+    active utterance (`speak.py --text` and `paplay`, never the SNAC
+    daemon). The new epoch is the fact this op returns; nothing else about
+    the speech path crosses the boundary.
+
+    THIS IS THE LOCAL PATH ONLY, and that is not a defect it can fix.
+    `ignis-web.py`'s speech lives in its own asyncio.Queue and SNAC
+    connection, cancelled in-process by `cancel_speech()` (ignis-web.py:1109)
+    which bumps the epoch itself. `{"t":"cancel"}` therefore keeps calling
+    that directly and MUST NOT be re-routed through here; when a voice "be
+    quiet" reaches the controller as a subprocess of the server, the epoch
+    bump is what the server's queued producers observe — the same
+    indirection that exists today. Do not "unify" the two without re-reading
+    docs/web-protocol.md §7 (docs/command-protocol.md §2.16, §7.4)."""
+    try:
+        subprocess.run(["bash", HUSH_SH], capture_output=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        ctx.log("hush.sh timed out")
+        return Err("timeout", "hush.sh exceeded 15s")
+    try:
+        with open(EPOCH_FILE) as fh:
+            epoch = fh.read().strip()
+    except OSError:
+        epoch = "0"
+    return Ok(epoch=epoch)
 
 
 if __name__ == "__main__":
