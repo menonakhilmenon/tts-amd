@@ -698,7 +698,12 @@ class Hub:
         self.agents_digest = None    # its content hash, minus the timestamp
         self.agents_wake = None      # asyncio.Event, created in lifespan
         self.presence_task = None    # pending presence_clear during the linger
-        self.agent_confirms = {}     # one-shot row-action confirmations
+        # No confirm store here any more. Row confirmations used to live in
+        # `self.agent_confirms`, in memory, which lost every armed one on a
+        # restart and forced `Ctx.confirmed` to exist so the op layer would
+        # not gate a second time. Phase 3 moved them to ignis_ops' on-disk
+        # store: one derivation, one expiry check, one place a token is
+        # consumed, and the CLI and the server now agree about what is armed.
         self.loop = None
 
     # -- membership -------------------------------------------------------
@@ -1362,6 +1367,16 @@ def _op_blocking(name, args, confirm, caller="ui"):
     return ignis_ops.execute(name, args, ctx, confirm=confirm)
 
 
+# The four refusals that mean "the confirmation gate stopped this", as
+# opposed to "the op ran and said no". Nothing happened on any of them: no
+# state changed, so no other tab needs telling and the board has not moved.
+GATE_CODES = ("needs_confirm", "mismatch", "expired", "nothing_pending")
+
+
+def op_gated(env):
+    return (not env["ok"]) and env["error"]["code"] in GATE_CODES
+
+
 def _op_log_line(env):
     """The line other tabs see in their log when the board moved under them.
 
@@ -1370,10 +1385,7 @@ def _op_log_line(env):
     `error.code`, never from `error.message` (docs/command-protocol.md §1.2)."""
     if env["ok"]:
         return "%s done." % env["op"]
-    code = env["error"]["code"]
-    if code == "needs_confirm":
-        return None                  # nothing happened; the row is asking
-    return "%s refused (%s)." % (env["op"], code)
+    return "%s refused (%s)." % (env["op"], env["error"]["code"])
 
 
 async def run_op(sess, rid, name, args, confirm, announce=_op_log_line):
@@ -1398,14 +1410,13 @@ async def run_op(sess, rid, name, args, confirm, announce=_op_log_line):
         out = {"t": "op-result", "rid": rid}
         out.update(env)
         sess.send(out)
-    if mutates:
+    if mutates and not op_gated(env):
         line = announce(env) if announce else None
         if line:
             hub.broadcast({"t": "log", "level": "info", "msg": line})
-        if env["ok"]:
-            # The board is stale by definition now — this is the one moment we
-            # KNOW it changed, so do not make the user wait out the poll tick.
-            wake_agents()
+        # The board is stale by definition now — this is the one moment we
+        # KNOW it changed, so do not make the user wait out the poll tick.
+        wake_agents()
     return env
 
 
@@ -1439,33 +1450,80 @@ async def run_op(sess, rid, name, args, confirm, announce=_op_log_line):
 # (private, focus) or self-healing (dismiss: the session's next hook writes
 # the record straight back).
 
-# op -> (needs confirm, what the confirmation says)
+# One row action -> one op. `label` is display-only and never reaches an
+# argument list; `kind`/`id` carry the identity.
+#
+# WHICH TARGET TYPE EACH OP TAKES IS DECLARED HERE, and that closes drift #23.
+# Until Phase 3 `on_text` validated the op name and the SHAPE of `kind`/`id`
+# and never that the op suited the target TYPE, so
+# `{"op":"private-on","kind":"job","id":"42"}` cheerfully wrote a privacy mark
+# named `job-42` — marking nothing, and unmarkable afterwards. Neither session
+# op looks its target up (both are deliberately idempotent, and both must work
+# on records the registry has already retired), so nothing downstream would
+# ever have caught it. Refused twice now: here, by target type, and in
+# ignis_ops' `session` coercion, which rejects `kind == "job"` for every
+# transport (docs/command-protocol.md §5.3).
+#
+# WHICH DIRECTION IS GATED IS NOT DECLARED HERE, and that is the point of the
+# migration: the op layer answers `needs_confirm` and hands back a token, and
+# this table no longer has an opinion. `private-off` and `dismiss` are gated
+# because their ops are (§2.13, §2.14); `stop` is gated because the BOARD
+# gates it (UI_CONFIRM_OPS, §2.9) — a spoken "stop task three" still needs no
+# click. There is one store now, on disk, and it survives a server restart.
+#
+# op -> (op name, target type, what the confirmation says)
 AGENT_OPS = {
-    "private-on":  (False, "make %s private"),
-    "private-off": (True,  "let Ignis see %s again"),
-    "focus":       (False, "focus on %s"),
-    "stop":        (True,  "stop %s"),
-    "dismiss":     (True,  "dismiss %s from the board"),
+    "private-on":  ("session.private", "session", "make %s private"),
+    "private-off": ("session.private", "session", "let Ignis see %s again"),
+    "focus":       ("job.focus",       "job",     "focus on %s"),
+    "stop":        ("job.stop",        "job",     "stop %s"),
+    "dismiss":     ("session.dismiss", "session", "dismiss %s from the board"),
 }
-AGENT_CONFIRM_TTL = 20.0
 # Session ids are UUIDs and kinds are `claude`/`opencode`. Nothing reaches a
 # subprocess argument list unvalidated even though there is no shell in the
 # path — a session id with a slash in it would escape the registry's naming
 # convention, which is a correctness problem before it is a security one.
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+# A job row's id is the task number and nothing else (web/app.js:978 sends
+# String(j.id)). Bounded, because it becomes an int.
+JOB_ID_RE = re.compile(r"^[0-9]{1,9}$")
 
 
 def _agent_target_ok(kind, ident):
     return bool(AGENT_ID_RE.match(kind or "") and AGENT_ID_RE.match(ident or ""))
 
 
+def _agent_op_args(op, kind, ident):
+    """(op name, args) for one row action, or (None, why it cannot be one).
+
+    The whole of the legacy message's translation, and the only place a
+    `(kind, id)` pair becomes a typed identity."""
+    spec = AGENT_OPS.get(op)
+    if spec is None:
+        return None, "unknown action %r" % op
+    name, target, _summary = spec
+    if target == "job":
+        # `kind` is literally the string "job" in the snapshot the page
+        # renders from (web/app.js:977), so a job op that arrives naming a
+        # session kind is a bug in the caller, not a job to go looking for.
+        if kind != "job" or not JOB_ID_RE.match(ident or ""):
+            return None, "that row has no usable id"
+        return name, {"job_id": int(ident)}
+    if kind == "job" or not _agent_target_ok(kind, ident):
+        return None, "that row has no usable id"
+    args = {"session": {"kind": kind, "id": ident}}
+    if name == "session.private":
+        args["on"] = (op == "private-on")
+    return name, args
+
+
 def _phrase_session_op(op, ident, r):
     """One ignis_ops envelope, as the line the page has always shown.
 
     The registry ops print nothing on stdout (agent-registry.sh:363-415,
-    :240-254), so the `out or done` passthrough below never fired for them —
-    which is why they can come through the command layer, which returns facts
-    rather than a helper's stdout, with no change to a single character."""
+    :240-254), so the `out or done` passthrough never fired for them — which
+    is why they can come through the command layer, which returns facts rather
+    than a helper's stdout, with no change to a single character."""
     if r["ok"]:
         if op == "dismiss":
             return "Dismissed. The record is in retired/, not deleted."
@@ -1477,107 +1535,82 @@ def _phrase_session_op(op, ident, r):
         op, r["error"].get("exit_code", 1))
 
 
-def _run_agent_op(op, kind, ident):
-    """Runs in AUX_POOL. Returns the line to show the user.
+def _phrase_job_op(op, asked, r):
+    """The same, for the two job rows — and word for word what the controller
+    printed when the board reached these by spawning it: `phrase_stop`
+    (ignis-ctl.py:1837) and `do_focus_id` (:1871).
 
-    The three session ops go through ignis_ops in this process; `stop` and
-    `focus` still spawn the controller, which reaches the same job records
-    from the other side. Phase 3 moves the whole row onto {"t":"op"} and this
-    function goes with it."""
-    session = {"kind": kind, "id": ident}
-    # ctx.confirmed: on_text has already redeemed this row's confirmation
-    # against hub.agent_confirms before we are ever called (:1924-1935), so
-    # the op must not arm a second one. Phase 3 deletes both the flag and the
-    # in-memory store when the page starts carrying an ignis_ops token.
-    ctx = ignis_ops.Ctx(caller="ui", logger=log, confirmed=True)
-    if op in ("private-on", "private-off"):
-        return _phrase_session_op(op, ident, ignis_ops.execute(
-            "session.private",
-            {"session": session, "on": op == "private-on"}, ctx))
-    if op == "dismiss":
-        return _phrase_session_op(op, ident, ignis_ops.execute(
-            "session.dismiss", {"session": session}, ctx))
-    # The job ops keep spawning the controller, which phrases them itself —
-    # hence no `done` fallback here any more, only its stdout.
-    if op == "stop":
-        argv = ["python3", CTL, "stop-job-id", ident]
-    elif op == "focus":
-        argv = ["python3", CTL, "focus-job", ident]
-    else:
-        return "I do not know how to %s." % op
-    try:
-        p = subprocess.run(argv, timeout=60,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        err = (p.stderr or b"").decode(errors="replace").strip()
-        if err:
-            log("agent-op %s stderr: %s" % (op, err[:300]))
-        out = (p.stdout or b"").decode(errors="replace").strip()
-        if p.returncode != 0 and not out:
-            return "That did not work (%s exited %d)." % (op, p.returncode)
-        return out or "Done."
-    except subprocess.TimeoutExpired:
-        log("agent-op %s timed out" % op)
-        return "That timed out."
+    Copied rather than imported, and deliberately. `ignis-ctl.py` is the
+    system python's and this is the venv's; the boundary between them is a
+    subprocess and stays one until that is revisited on purpose
+    (docs/command-protocol.md §0). Phase 4's phrase layer is what deletes the
+    second copy — it is the half of `do_*` that has not moved yet."""
+    if op == "focus":
+        if not r["ok"]:
+            return "There is no task %s on record." % asked
+        d = r["data"]
+        return "Focus is on %s." % ignis_ops.job_label(
+            {"id": d["job_id"], "name": d.get("name")})
+    if r["ok"]:
+        d = r["data"]
+        return "Done. %s has been stopped." % ignis_ops.job_label(
+            {"id": d["job_id"], "name": d.get("name")})
+    e = r["error"]
+    if e["code"] == "not_running":
+        return "%s is not running — nothing to stop." % ignis_ops.job_label(
+            {"id": e["job_id"], "name": e.get("name")})
+    if e["code"] in ("no_such_job", "bad_args"):
+        return "There is no task %s on record." % asked
+    # `detail` and never `message`: a spoken or rendered reply is composed
+    # from the code and the structured fields (docs/command-protocol.md §1.2).
+    return "I could not stop task %s: %s" % (e.get("job_id", asked),
+                                             e.get("detail") or e["message"])
 
 
-async def run_agent_op(sess, op, kind, ident, label):
-    """Execute one row action and tell every page what happened."""
-    msg = await hub.loop.run_in_executor(AUX_POOL, _run_agent_op,
-                                         op, kind, ident)
-    log("agent-op %s on %s-%s: %s" % (op, kind, ident[:12], msg[:120]))
-    hub.broadcast({"t": "log", "level": "info", "msg": msg})
-    # The board is now stale by definition — this is the one moment we KNOW
-    # it changed, so do not make the user wait out the poll tick to see it.
-    wake_agents()
-    return msg
+def phrase_agent_op(op, ident, env):
+    return (_phrase_job_op(op, ident, env) if AGENT_OPS[op][1] == "job"
+            else _phrase_session_op(op, ident, env))
 
 
-def agent_confirm_new(op, kind, ident, label):
-    """Arm a one-shot confirmation and return what to send the page.
+async def run_agent_op(sess, op, kind, ident, label, confirm=None):
+    """`{"t":"agent-op"}` — the legacy row-action message, now an ALIAS over
+    `{"t":"op"}`'s machinery. It stays for one release, because the page still
+    sends it until Phase 3b (docs/web-protocol.md §3.2).
 
-    Bound to (op, kind, ident) and single-use, so a click on a superseded
-    button cannot execute a different action than the one it was labelled
-    with — the same property read_pending() gives the elevation button, kept
-    local because pending.json means an Ignis-PROPOSED elevation or undo and
-    conflating the two would blur what a confirmation is for."""
-    now = time.time()
-    # Opportunistic sweep; there are never more than a handful.
-    for cid, rec in list(hub.agent_confirms.items()):
-        if rec["expires"] <= now:
-            hub.agent_confirms.pop(cid, None)
-    cid = uuid.uuid4().hex[:12]
-    hub.agent_confirms[cid] = {"op": op, "kind": kind, "id": ident,
-                               "expires": now + AGENT_CONFIRM_TTL}
-    return {"t": "agent-confirm", "id": cid, "op": op, "kind": kind,
-            "target": ident,
-            "summary": AGENT_OPS[op][1] % label,
-            "ttl": int(AGENT_CONFIRM_TTL)}
-
-
-def agent_confirm_take(cid, op, kind, ident):
-    """Redeem a confirmation. Consumed on success or expiry, never on a
-    mismatch.
-
-    The mismatch case deliberately leaves the token armed. Popping it first
-    and validating afterwards is the obvious shape and it is wrong: a single
-    malformed message would silently disarm a confirmation the user is
-    holding, and the next click — the correct one — would come back "that
-    confirmation has expired" with nothing having happened and no way to tell
-    why. Refusing without consuming means the wrong request is rejected and
-    the right one still works; the TTL bounds it either way."""
-    rec = hub.agent_confirms.get(cid or "")
-    if rec is None:
-        return False, "that confirmation has expired"
-    if rec["expires"] <= time.time():
-        hub.agent_confirms.pop(cid, None)
-        return False, "that confirmation has expired"
-    if (rec["op"], rec["kind"], rec["id"]) != (op, kind, ident):
-        # The button said one thing and the message asked for another.
-        log("agent-op confirm mismatch: armed %r, asked %r"
-            % ((rec["op"], rec["kind"], rec["id"]), (op, kind, ident)))
-        return False, "that confirmation was for something else"
-    hub.agent_confirms.pop(cid, None)
-    return True, None
+    Everything below the translation is `run_op`: the same thread pool, the
+    same `cmd_lock`, the same one confirm store. What survives here is only
+    what the page can still see — the `{"t":"agent-confirm"}` message, the
+    `{"t":"error"}` refusals, and the sentences in the log."""
+    name, args = _agent_op_args(op, kind, ident)
+    if name is None:
+        sess.send({"t": "error", "msg": args})
+        return None
+    env = await run_op(sess, _NO_RID, name, args, confirm,
+                       announce=lambda e: phrase_agent_op(op, ident, e))
+    if op_gated(env):
+        code = env["error"]["code"]
+        if code == "needs_confirm":
+            # Nothing has happened: the op layer armed a token bound to this
+            # op and these args, and the row asks the question in place.
+            block = env["confirm"]
+            sess.send({"t": "agent-confirm", "id": block["id"], "op": op,
+                       "kind": kind, "target": ident,
+                       "summary": AGENT_OPS[op][2] % label,
+                       "ttl": int(block["ttl"])})
+            return env
+        # The two sentences the page has always shown. `mismatch` is refused
+        # WITHOUT consuming the record (ignis_ops.take), so a stale click
+        # cannot disarm a confirmation the user is still holding; an unknown
+        # id reads as "expired" because from the button's point of view that
+        # is what it is.
+        sess.send({"t": "error",
+                   "msg": "that confirmation was for something else"
+                          if code == "mismatch"
+                          else "that confirmation has expired"})
+        return env
+    log("agent-op %s on %s-%s: %s"
+        % (op, kind, ident[:12], phrase_agent_op(op, ident, env)[:120]))
+    return env
 
 
 async def run_command(text, conf=None, sig=None, source="stt"):
@@ -2145,28 +2178,18 @@ async def on_text(sess, raw: str):
         return
 
     if kind == "agent-op":
+        # An alias over `{"t":"op"}` since Phase 3, kept for one release
+        # because the page still sends it (docs/web-protocol.md §3.2). The
+        # arming, the binding and the single-use rule are the op layer's now;
+        # nothing here decides which direction is gated.
         op = str(msg.get("op") or "")
         target_kind = str(msg.get("kind") or "")
         ident = str(msg.get("id") or "")
         label = str(msg.get("label") or ident)[:80]
-        if op not in AGENT_OPS:
-            sess.send({"t": "error", "msg": "unknown action %r" % op})
-            return
-        if not _agent_target_ok(target_kind, ident):
-            sess.send({"t": "error", "msg": "that row has no usable id"})
-            return
-        needs_confirm = AGENT_OPS[op][0]
         given = msg.get("confirm")
-        if needs_confirm and not given:
-            # First click: arm, and let the row ask. Nothing has happened yet.
-            sess.send(agent_confirm_new(op, target_kind, ident, label))
-            return
-        if needs_confirm:
-            ok, why = agent_confirm_take(str(given), op, target_kind, ident)
-            if not ok:
-                sess.send({"t": "error", "msg": why})
-                return
-        asyncio.create_task(run_agent_op(sess, op, target_kind, ident, label))
+        given = str(given) if isinstance(given, str) and given else None
+        asyncio.create_task(run_agent_op(sess, op, target_kind, ident, label,
+                                         given))
         return
 
     if kind == "cancel":
