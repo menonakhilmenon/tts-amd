@@ -445,6 +445,20 @@ See §3.2: the record's `captured` blob is what makes this expressible, and
 The realpath containment check at `:1323-1325` (a path must resolve inside the
 job's own directory) moves with the code and is not optional.
 
+Phase 1c put every guard in the table above into `prepare()`, and the `Err`
+return is the half worth stating: they all run **before a token is armed**, so
+the user is never offered a button for something that cannot happen.
+`summary` carries the two file lists as well as the counts, because the
+legacy `pending.json` the page still redeems through needs the untracked list
+verbatim — see §2.20.
+
+**The legacy execution path is still live and is not this op.**
+`_confirm_undo` (`ignis-ctl.py:1276`) still reads `pending.json`, because the
+page's Confirm button still redeems through `do_confirm_id`. `do_undo`
+therefore writes *both* records — the op's confirm record and the legacy
+singleton — and the two must stay consistent until Phase 3 deletes the
+singleton, `set_pending`, `pending_token` and `_confirm_undo` together.
+
 ### 2.12 `session.send`
 
 | | |

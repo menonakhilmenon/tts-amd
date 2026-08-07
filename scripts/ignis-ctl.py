@@ -1289,62 +1289,73 @@ def _confirm_undo(p, job):
            "it was." % label
 
 
-def do_undo(intent):
-    """Two-step, like elevation: report what would be thrown away, arm
-    pending, and only a CLICKED Confirm executes (do_confirm_id — voice
-    can arm this but never fire it). Working-tree changes only — committed
-    work is refused (that needs his hands)."""
+def do_undo(intent, caller="voice"):
+    """phrase() over `job.undo`, with `resolve_job_target` as its bind().
+
+    Two-step, like elevation: the op reports what would be thrown away and
+    arms a token; only a CLICKED Confirm executes it. Voice can arm this and
+    can never fire it — see do_confirm, which is where a spoken "confirm"
+    ends up.
+
+    The op captures the untracked list AT ARM TIME and the redeem deletes
+    exactly that list, so a file the user creates while deciding survives
+    (docs/command-protocol.md §2.11). This function's job is only to say
+    what was captured."""
     job = resolve_job_target(intent.get("target"))
     if job is None:
         return canned("I have no task on record to undo.",
                       "There is no task on my books to revert, I'm afraid.")
-    d = job.get("dir") or ""
     label = job_label(job)
-    if not os.path.isdir(d):
-        return "%s's project directory is missing." % label
-    if job.get("status") == "running":
-        return ("%s is still at work — stop it first, then ask me to undo."
-                % label)
-    set_focus(job["id"])
-
-    def git(*a):
-        try:
-            r = subprocess.run(["git", "-C", d] + list(a),
-                               capture_output=True, text=True, timeout=15)
-            return r.stdout.strip() if r.returncode == 0 else None
-        except Exception:
-            return None
-
-    if git("rev-parse", "--git-dir") is None:
-        return "%s worked outside git — I cannot undo that safely." % label
-    if job.get("started"):
-        commits = [ln for ln in (git("log", "--format=%h",
-                                     "--since", time.strftime(
-                                         "%F %T",
-                                         time.localtime(job["started"])))
-                                 or "").splitlines() if ln]
-        if commits:
+    r = ignis_ops.execute("job.undo", {"job_id": job["id"]}, _ctx(caller))
+    if not r["ok"]:
+        e = r["error"]
+        if e["code"] == "needs_confirm":
+            s = r["confirm"]["summary"]
+            # The op has armed its own token, but the BUTTON still redeems
+            # through the legacy singleton: do_confirm_id reads pending.json
+            # and ignis-web.py renders its Confirm from the same file. The
+            # untracked list is written here too, unchanged, because
+            # _confirm_undo is what deletes from it until Phase 3 moves the
+            # page onto ignis_ops' store — at which point this write, PENDING
+            # and _confirm_undo all go together.
+            atomic_write_json(PENDING, {
+                "job_id": s["job_id"], "action": "undo",
+                "untracked": s["untracked"],
+                "expires": int(time.time()) + 120})
+            total, nmod = s["total"], len(s["modified"])
+            return ("%s touched %d file%s — %d edited, %d new. Press Confirm "
+                    "on the page within two minutes and I will discard the lot."
+                    % (label, total, "s" if total != 1 else "",
+                       nmod, len(s["untracked"])))
+        if e["code"] == "no_such_job":
+            # The record went away between bind() and the op.
+            return canned("I have no task on record to undo.",
+                          "There is no task on my books to revert, I'm afraid.")
+        if e["code"] == "missing_dir":
+            return "%s's project directory is missing." % label
+        if e["code"] == "job_running":
+            return ("%s is still at work — stop it first, then ask me to undo."
+                    % label)
+        if e["code"] == "not_git":
+            return "%s worked outside git — I cannot undo that safely." % label
+        if e["code"] == "has_commits":
+            n = e.get("commits", 1)
             return ("%s's work includes %d commit%s — reverting commits "
-                    "needs your hands, not my voice." %
-                    (label, len(commits), "s" if len(commits) != 1 else ""))
-    modified = [ln.split("\t")[2] for ln in
-                (git("diff", "--numstat", "HEAD") or "").splitlines()
-                if len(ln.split("\t")) == 3]
-    untracked = [ln for ln in (git("ls-files", "--others",
-                                   "--exclude-standard") or "").splitlines()]
-    total = len(modified) + len(untracked)
-    if total == 0:
-        return "%s has changed nothing — there is nothing to undo." % label
-    if total > 50:
-        return ("That would discard %d files — too sweeping for a voice "
-                "command. Do it by hand." % total)
-    atomic_write_json(PENDING, {
-        "job_id": job["id"], "action": "undo", "untracked": untracked,
-        "expires": int(time.time()) + 120})
-    return ("%s touched %d file%s — %d edited, %d new. Press Confirm on the "
-            "page within two minutes and I will discard the lot."
-            % (label, total, "s" if total != 1 else "",
-               len(modified), len(untracked)))
+                    "needs your hands, not my voice."
+                    % (label, n, "s" if n != 1 else ""))
+        if e["code"] == "nothing_to_do":
+            return "%s has changed nothing — there is nothing to undo." % label
+        if e["code"] == "too_broad":
+            return ("That would discard %d files — too sweeping for a voice "
+                    "command. Do it by hand." % e.get("total", 0))
+        return "I could not work out what to undo for %s: %s" % (
+            label, e.get("detail") or e["message"])
+    # The op only reaches its body on a redeemed token, which no caller of
+    # this function holds — it arms, it does not fire. Kept honest rather
+    # than assumed: an Ok here would mean the two-step had been bypassed.
+    d = r["data"]
+    return ("Done. %s's changes are discarded — the tree is back the way "
+            "it was." % job_label({"id": d["job_id"], "name": d.get("name")}))
 
 
 # Write the record and hand it to ignis-job.sh, detached. A mutation, so it
@@ -1355,7 +1366,20 @@ spawn_job = ignis_ops.spawn_job
 
 # ------------------------------------------------------------------ intents
 
-def do_dispatch(intent):
+def do_dispatch(intent, caller="voice"):
+    """phrase() over `job.dispatch`, with bind() in front of it.
+
+    Everything above execute() guesses on purpose and therefore stays here:
+    `resolve_project` is fuzzy, `IGNIS_DISPATCH_DEFAULT` is a resolution
+    policy rather than a fact, and the clarifying question is a question. The
+    op takes a PATH and refuses — `project_required` — to invent one
+    (docs/command-protocol.md §5.2).
+
+    Permission policy (akhil, 2026-07-15): tasks may edit files autonomously
+    (acceptEdits); full permissions require the two-step confirmation, which
+    since 2026-08-07 is a CLICK — never granted off one routed utterance, and
+    never off a second utterance either. The op is what enforces that; this
+    function only says what happened."""
     instruction = (intent.get("instruction") or "").strip()
     if not instruction:
         return "I need to know what the task is. Do say it again with the instruction."
@@ -2280,7 +2304,8 @@ def main(argv):
         print(do_diff({"intent": "diff", "target": args[0] if args else None},
                       caller="cli"))
     elif cmd == "undo":
-        print(do_undo({"intent": "undo", "target": args[0] if args else None}))
+        print(do_undo({"intent": "undo", "target": args[0] if args else None},
+                      caller="cli"))
     elif cmd == "confirm-id":
         # The button. Not an intent, so route() can never produce it and no
         # transcript can reach it; the id is content-derived, so nothing the

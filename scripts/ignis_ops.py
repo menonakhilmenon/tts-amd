@@ -1857,6 +1857,151 @@ def job_dispatch(ctx, agent, project_dir, instruction, elevated,
               dir=project_dir, perm="edits", status="starting")
 
 
+def _undo_prepare(ctx, job_id):
+    """Arm-time half of an undo: every guard, and the CAPTURE.
+
+    THIS IS WHY prepare() EXISTS. The redeem deletes exactly the untracked
+    paths listed here — the ones the tree held when the user was told what
+    they were agreeing to. A redeem that re-scanned the tree would delete the
+    file they created while deciding, which is the one mistake an undo cannot
+    apologise for. So the record carries captured state, not just (op, args),
+    and the token covers it (§2.11, §3.2).
+
+    The guards run in the order `do_undo` ran them and the order is load
+    bearing: focus moves after the directory and running checks but BEFORE
+    the git ones, because "it is not a repo" is an answer about the task the
+    user just named.
+
+    An Err here refuses BEFORE a token is armed, so no button is ever offered
+    for something that cannot happen."""
+    job = load_job_exact(job_id)
+    if job is None:
+        return Err("no_such_job", "no job %s on record" % job_id,
+                   job_id=job_id)
+    d = job.get("dir") or ""
+    name = job.get("name")
+    if not os.path.isdir(d):
+        return Err("missing_dir", "task %s worked in a directory that is gone"
+                   % job["id"], job_id=job["id"], name=name, dir=d)
+    if job.get("status") == "running":
+        return Err("job_running", "task %s is still at work" % job["id"],
+                   job_id=job["id"], name=name)
+    set_focus(job["id"], ctx.log)
+
+    def git(*a):
+        try:
+            r = subprocess.run(["git", "-C", d] + list(a),
+                               capture_output=True, text=True, timeout=15)
+            return r.stdout.strip() if r.returncode == 0 else None
+        except Exception:                                        # noqa: BLE001
+            return None
+
+    if git("rev-parse", "--git-dir") is None:
+        return Err("not_git", "%s is not under git" % d,
+                   job_id=job["id"], name=name, dir=d)
+    # COMMITTED WORK IS REFUSED OUTRIGHT. `git checkout -- .` cannot undo a
+    # commit, and anything that could — reset, revert — rewrites history on a
+    # tree the user may have built on since. That needs hands and eyes, not a
+    # voice command with a two-minute window.
+    if job.get("started"):
+        commits = [ln for ln in (git("log", "--format=%h", "--since",
+                                     time.strftime("%F %T",
+                                                   time.localtime(
+                                                       job["started"])))
+                                 or "").splitlines() if ln]
+        if commits:
+            return Err("has_commits",
+                       "task %s committed %d time(s)"
+                       % (job["id"], len(commits)),
+                       job_id=job["id"], name=name, commits=len(commits))
+    modified = [ln.split("\t")[2] for ln in
+                (git("diff", "--numstat", "HEAD") or "").splitlines()
+                if len(ln.split("\t")) == 3]
+    untracked = [ln for ln in (git("ls-files", "--others",
+                                   "--exclude-standard") or "").splitlines()]
+    total = len(modified) + len(untracked)
+    if total == 0:
+        return Err("nothing_to_do", "task %s has changed nothing" % job["id"],
+                   job_id=job["id"], name=name)
+    # Fifty files is not a spoken command's business. The cap is on the
+    # BLAST RADIUS, not on the confidence of the transcript: a clean
+    # "undo task three" that would discard sixty files is still the wrong
+    # thing to do by voice.
+    if total > 50:
+        return Err("too_broad", "that would discard %d files" % total,
+                   job_id=job["id"], name=name, total=total)
+    return {"captured": {"modified": modified, "untracked": untracked},
+            "summary": {"job_id": job["id"], "name": name,
+                        "modified": modified, "untracked": untracked,
+                        "total": total}}
+
+
+@op("job.undo",
+    args={"job_id": {"type": "integer", "required": True}},
+    mutates=True, confirm="token", ttl=120,
+    prepare=_undo_prepare,
+    speech="Throw away the working-tree changes a task made.",
+    cli=True, ui=True, voice=True)          # voice may ARM; only a click fires
+def job_undo(ctx, job_id, captured=None):
+    """Discard a task's working-tree changes. The redeem half — the guards
+    and the capture are in `_undo_prepare`, above.
+
+    IT DELETES EXACTLY WHAT IT CAPTURED, never a blind `git clean`. The
+    untracked list comes from the confirm record, so a file the user created
+    during the two minutes they spent deciding is not in it and survives.
+    That is the entire reason `captured` exists.
+
+    Every path is re-resolved against the job's OWN directory and dropped
+    unless it lands inside it — `os.path.realpath` first, so neither a
+    symlink nor a `..` in a name git handed us can walk out. The list is
+    ours and the containment check is still not optional (§2.11).
+
+    `git checkout -- .` restores the tracked half. It is deliberately
+    scoped to the job's directory (`git -C d`) and deliberately not
+    `--force`: this op is confined to one worktree and one kind of damage.
+
+    Voice may ARM this (it is the whole point of the two-step) and may never
+    fire it: `confirm="token"` with no `confirm_if`, so the body is
+    unreachable without a redeemed record. Called without one — the
+    ctx.confirmed escape hatch, which no caller sets for this op — `captured`
+    is None and nothing is deleted at all."""
+    job = load_job_exact(job_id)
+    if job is None:
+        return Err("no_such_job", "no job %s on record" % job_id,
+                   job_id=job_id)
+    d = job.get("dir") or ""
+    name = job.get("name")
+    if not os.path.isdir(d):
+        return Err("missing_dir", "task %s worked in a directory that is gone"
+                   % job["id"], job_id=job["id"], name=name, dir=d)
+    captured = captured or {}
+    root = os.path.realpath(d)
+    removed = 0
+    try:
+        subprocess.run(["git", "-C", d, "checkout", "--", "."],
+                       capture_output=True, timeout=30, check=True)
+        for rel in captured.get("untracked", []):
+            path = os.path.realpath(os.path.join(d, rel))
+            if path.startswith(root + os.sep) and os.path.isfile(path):
+                os.unlink(path)
+                removed += 1
+    except Exception as e:                                       # noqa: BLE001
+        ctx.log("undo failed for job %d: %s" % (job["id"], e))
+        # The tree may be part-restored, and the caller has to be able to say
+        # so — hence `detail`, which phrase() may read where error.message is
+        # forbidden (§1.2).
+        return Err("io_error", "undo failed for task %s: %s" % (job["id"], e),
+                   job_id=job["id"], name=name, detail=str(e))
+    job["status"] = "undone"
+    job["updated"] = int(time.time())
+    save_job(job)
+    ctx.log("undo executed for job %d (%d untracked removed)"
+            % (job["id"], removed))
+    return Ok(job_id=job["id"], name=name,
+              restored=len(captured.get("modified", [])), removed=removed,
+              now="undone")
+
+
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else None
     print(json.dumps(catalog(which), indent=1, sort_keys=True))
