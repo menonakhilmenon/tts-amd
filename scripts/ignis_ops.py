@@ -470,7 +470,13 @@ class Err(object):
         self.fields = fields
 
 
-def _envelope(name, result, extra=None):
+def envelope(name, result, extra=None):
+    """One Ok/Err as the §1.1 wire shape. PUBLIC, and it has to be: a
+    transport that gates an op on its own behalf (the board's `stop` button —
+    §2.9, where the op holds the weaker class and the UI arms explicitly)
+    produces refusals that never passed through `execute()`, and they must be
+    the same shape as the ones that did. One implementation of the envelope,
+    or `{"t":"op-result"}` grows a second dialect nobody can test."""
     if isinstance(result, Ok):
         env = {"ok": True, "op": name, "data": result.data}
     else:
@@ -486,7 +492,9 @@ class Ctx(object):
     """Who is asking, and how to say so in the log.
 
     `caller` is one of cli/ui/voice and is checked against the op's caller
-    flags before the body runs. `confirmed` is a TRANSITIONAL escape hatch:
+    flags before the body runs.
+
+    `confirmed` is a TRANSITIONAL escape hatch:
     it says the caller has already satisfied this op's confirmation
     requirement through a mechanism outside this module — today that is
     ignis-web.py's in-memory `hub.agent_confirms`, redeemed in `on_text`
@@ -658,6 +666,20 @@ def _coerce(key, spec, value):
         if not (isinstance(kind, str) and AGENT_ID_RE.match(kind)
                 and isinstance(ident, str) and AGENT_ID_RE.match(ident)):
             return Err("bad_args", "%s has no usable kind/id" % key, arg=key)
+        # A JOB IS NOT A SESSION (§5.1, §5.3 / drift #23). `kind` stays a
+        # regex rather than an enum on purpose — narrowing it to
+        # claude|opencode would newly refuse things the board can send today
+        # — but this ONE value is refused, because it is the value that was
+        # already going wrong: `{"op":"private-on","kind":"job","id":"42"}`
+        # reached agent-registry.sh and wrote a privacy mark literally named
+        # `job-42`, marking nothing and unmarkable afterwards. Neither
+        # `session.private` nor `session.dismiss` looks its target up (both
+        # are deliberately idempotent and both must work on records the
+        # registry has already retired), so nothing downstream would ever
+        # have caught it. Refused here, once, for every transport.
+        if kind == "job":
+            return Err("bad_args", "%s: a job is not a session" % key,
+                       arg=key)
         return {"kind": kind, "id": ident}
     if typ == "path":
         if not isinstance(value, str) or not value:
@@ -686,6 +708,30 @@ def _coerce(key, spec, value):
         return value
     return Err("bad_args", "%s has an unknown declared type %r" % (key, typ),
                arg=key)
+
+
+def coerce_args(name, args):
+    """The bound arguments of one op, or an `Err` — WITHOUT running it.
+
+    Exists for the transports that must gate an op before `execute()` sees it
+    (§2.9: `job.stop` is `confirm="none"` at the op layer and gated by the
+    board, so the server arms the token itself). Two things make it necessary
+    rather than convenient:
+
+    * A confirm token is derived from the args, so the dict armed on the first
+      click and the dict checked on the second must be the SAME dict. A page
+      that sends `{"job_id": "42"}` once and `{"job_id": 42}` the next time
+      would otherwise arm a token it could never redeem.
+    * A gate that ran before validation would arm a button for arguments that
+      turn out to be nonsense, and answer the second click with `bad_args`
+      after the user had already agreed to it.
+
+    It is the same `_validate` `execute()` runs, so there is one schema check
+    and not a transport's approximation of one."""
+    spec = REGISTRY.get(name)
+    if spec is None:
+        return Err("bad_args", "no such op %r" % name, op_name=name)
+    return _validate(spec, args)
 
 
 def _validate(spec, args):
@@ -879,15 +925,15 @@ def execute(name, args=None, ctx=None, confirm=None):
     ctx = ctx or Ctx()
     spec = REGISTRY.get(name)
     if spec is None:
-        return _envelope(name, Err("bad_args", "no such op %r" % name,
+        return envelope(name, Err("bad_args", "no such op %r" % name,
                                    op_name=name))
     try:
         bound = _validate(spec, args)
         if isinstance(bound, Err):
             ctx.log("op %s from %s: %s" % (name, ctx.caller, bound.message))
-            return _envelope(name, bound)
+            return envelope(name, bound)
         if not getattr(spec, ctx.caller, False):
-            return _envelope(name, Err(
+            return envelope(name, Err(
                 "bad_args", "%s may not be invoked from %s"
                 % (name, ctx.caller), caller=ctx.caller))
 
@@ -905,24 +951,24 @@ def execute(name, args=None, ctx=None, confirm=None):
         if spec.private_guard:
             refusal = guard_private(bound["session"], ctx)
             if refusal is not None:
-                return _envelope(name, refusal)
+                return envelope(name, refusal)
 
         record = None
         if spec.confirm_class(bound) == "token" and not ctx.confirmed:
             if confirm:
                 record, err = take(confirm, name, bound)
                 if err is not None:
-                    return _envelope(name, err)
+                    return envelope(name, err)
             else:
                 captured, summary = {}, None
                 if spec.prepare is not None:
                     prepared = spec.prepare(ctx, **bound)
                     if isinstance(prepared, Err):
-                        return _envelope(name, prepared)
+                        return envelope(name, prepared)
                     captured = prepared.get("captured") or {}
                     summary = prepared.get("summary")
                 block = arm(name, bound, ctx, captured, summary)
-                return _envelope(
+                return envelope(
                     name,
                     Err("needs_confirm", "%s needs a click" % name),
                     {"confirm": block})
@@ -939,14 +985,14 @@ def execute(name, args=None, ctx=None, confirm=None):
         # the dispatcher turns it into a refusal so a caller never has to
         # choose between a crash and a hang (§1.3.5).
         ctx.log("op %s raised: %r" % (name, e))
-        return _envelope(name, Err("io_error", "%s failed: %s" % (name, e)))
+        return envelope(name, Err("io_error", "%s failed: %s" % (name, e)))
     if not isinstance(result, (Ok, Err)):
         ctx.log("op %s returned %r, not Ok/Err" % (name, type(result)))
-        return _envelope(name, Err("io_error", "%s returned nothing usable"
+        return envelope(name, Err("io_error", "%s returned nothing usable"
                                    % name))
     if isinstance(result, Err) and result.code not in ERROR_CODES:
         ctx.log("op %s used an undeclared error code %r" % (name, result.code))
-    return _envelope(name, result)
+    return envelope(name, result)
 
 
 # ------------------------------------------------------------ shared guards

@@ -525,6 +525,15 @@ STT_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
 SNAC_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snac")
 VAD_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vad")
 AUX_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aux")
+# The command layer's own pool, and it is deliberately not AUX_POOL — which is
+# where row actions ran until Phase 3, and which can be sitting in a 90 s SNAC
+# cold start (`_ensure_snac_blocking`). A board refresh that queued behind the
+# speech daemon starting up is a board that looks broken. Not CTL_POOL either:
+# that one is the controller's, and a mutating op already serialises against
+# the controller through `cmd_lock` (see run_op) rather than through a shared
+# worker count. Every op runs here, reads included: ignis_agents' readers walk
+# a directory of small files on an ntfs3 disk, which is not event-loop work.
+OPS_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="op")
 
 
 # ------------------------------------------------------------------- sessions
@@ -1256,6 +1265,151 @@ async def agents_watcher():
         hub.broadcast(payload)
 
 
+# ------------------------------------------------- the command layer, on WS
+#
+# `{"t":"op"}` -> `{"t":"op-result"}`, docs/command-protocol.md §4.2 and
+# docs/web-protocol.md §3.3. This is the point of the whole refactor: until
+# now, clicking a row composed the English sentence "tell Locke to " and
+# shipped it back through the clarifier and the router so the server could
+# recover an integer the page already had (web/app.js:727). A click carries an
+# exact identity; this is the transport that lets it stay one.
+#
+# Three properties are load-bearing and none of them is obvious.
+#
+# 1. THE OPS RUN IN THIS PROCESS. `ignis_ops` is stdlib-only precisely so that
+#    both the controller's system python and this venv python can import it,
+#    and that is what finally makes `ctx.caller == "ui"` TRUE. Every phase
+#    until now noted that the field lied: `do_stop_id` and `do_focus_id` pass
+#    "cli" even when the board pressed them, because the board reached them by
+#    spawning the controller (docs/command-protocol.md §2.4). It is also two
+#    process spawns and ~120 ms saved per click.
+#
+# 2. NOTHING BLOCKS THE EVENT LOOP. Ops shell out (agent-registry.sh, git,
+#    systemd-run, hush.sh, the `voicemode` script) and ops write files; see
+#    headline note 1 for what awaiting a child on the loop thread costs here.
+#    Every op goes to OPS_POOL, reads included.
+#
+# 3. A MUTATING OP TAKES `cmd_lock`, A READ-ONLY ONE DOES NOT. Row actions
+#    took no lock at all until Phase 3 (drift #21), so a stop could execute
+#    while a dispatch was still being routed by the model. A read that took
+#    the lock would be worse in the other direction: the board's refresh would
+#    queue behind a four-second LLM call.
+
+# Ops the BOARD gates that the op layer does not, with the TTL the row uses.
+#
+# `job.stop` is `confirm="none"` in the registry and that is not a regression
+# against docs/web-protocol.md §3.2 — the gate is a UI property ("the row
+# leaves the board either way"), and making it an op-level token would mean a
+# spoken "stop task three" also needed a click. So the op holds the weaker
+# class and the transport arms explicitly (docs/command-protocol.md §2.9).
+#
+# It arms a REAL record in ignis_ops' store — same derivation, same file, same
+# single-use and mismatch rules — never a private one. `hub.agent_confirms`
+# was that private one and it is gone: it lost every armed confirmation on a
+# server restart, and it was the reason `Ctx.confirmed` had to exist.
+UI_CONFIRM_OPS = {"job.stop": 20}
+
+# `rid` correlates a result with its request and is REQUIRED on `{"t":"op"}`:
+# with twenty ops and a page that can fire several, a result has to say which
+# request it answers (docs/command-protocol.md §4.2). The alias below has no
+# rid at all, so it needs a value meaning "answer nobody" that is not a legal
+# rid — and JSON null IS a legal rid, hence a sentinel object.
+_NO_RID = object()
+RID_MAX = 64
+
+
+def _op_blocking(name, args, confirm, caller="ui"):
+    """Runs in OPS_POOL. Returns the docs/command-protocol.md §1.1 envelope.
+
+    Never raises: `execute()` catches everything an op body can throw, and the
+    two branches above it here cannot throw at all."""
+    ctx = ignis_ops.Ctx(caller=caller, logger=log)
+    spec = ignis_ops.REGISTRY.get(name)
+    if spec is not None and name in UI_CONFIRM_OPS:
+        # Bind BEFORE arming, so the dict the token is derived from on the
+        # first click is the same dict it is checked against on the second —
+        # a page that sent {"job_id": "42"} once and {"job_id": 42} the next
+        # time would otherwise arm a token it could never redeem.
+        bound = ignis_ops.coerce_args(name, args)
+        if isinstance(bound, ignis_ops.Err):
+            return ignis_ops.envelope(name, bound)
+        # Only where the op layer is NOT already gating this invocation. If it
+        # ever is, its own token wins and this adds nothing — double-gating is
+        # exactly the bug `Ctx.confirmed` was invented to paper over.
+        if spec.confirm_class(bound) == "none":
+            if confirm:
+                _rec, err = ignis_ops.take(confirm, name, bound)
+                if err is not None:
+                    # Mismatch leaves the record ARMED (ignis_ops.take), so a
+                    # stale click cannot disarm a confirmation the user is
+                    # still holding.
+                    return ignis_ops.envelope(name, err)
+            else:
+                block = ignis_ops.arm(name, bound, ctx, summary=bound,
+                                      ttl=UI_CONFIRM_OPS[name])
+                return ignis_ops.envelope(
+                    name, ignis_ops.Err("needs_confirm",
+                                        "%s needs a click" % name),
+                    {"confirm": block})
+            return ignis_ops.execute(name, bound, ctx)
+    # The ordinary route, and the one that matters: redeeming is RE-EXECUTING
+    # the op with its token. `execute(op, args, confirm=id)` is the only
+    # branch that hands a body the record's `captured` blob, and `captured` is
+    # the only thing that lets job.dispatch/job.send write perm:"full"
+    # (docs/command-protocol.md §5.4). A redeem route that called
+    # `confirm.redeem` here instead would silently downgrade every elevation
+    # the board ever granted — that exact bug already shipped once.
+    return ignis_ops.execute(name, args, ctx, confirm=confirm)
+
+
+def _op_log_line(env):
+    """The line other tabs see in their log when the board moved under them.
+
+    Deliberately terse and deliberately not a phrase layer: an op returns
+    facts and Phase 4 is what turns them into sentences. Composed from
+    `error.code`, never from `error.message` (docs/command-protocol.md §1.2)."""
+    if env["ok"]:
+        return "%s done." % env["op"]
+    code = env["error"]["code"]
+    if code == "needs_confirm":
+        return None                  # nothing happened; the row is asking
+    return "%s refused (%s)." % (env["op"], code)
+
+
+async def run_op(sess, rid, name, args, confirm, announce=_op_log_line):
+    """One op, end to end: execute off the loop, answer the requester, tell
+    the other tabs, wake the board.
+
+    `announce` renders the broadcast line, or returns None for "say nothing".
+    The row-action alias passes its own so the sentences the page has always
+    shown do not change; everything else gets the terse default."""
+    spec = ignis_ops.REGISTRY.get(name)
+    mutates = bool(spec is not None and spec.mutates)
+    if mutates:
+        # Shared with run_command/run_confirm: a stop must not execute while a
+        # dispatch is still being routed. Read-only ops stay outside it.
+        async with hub.cmd_lock:
+            env = await hub.loop.run_in_executor(OPS_POOL, _op_blocking,
+                                                 name, args, confirm)
+    else:
+        env = await hub.loop.run_in_executor(OPS_POOL, _op_blocking,
+                                             name, args, confirm)
+    if rid is not _NO_RID:
+        out = {"t": "op-result", "rid": rid}
+        out.update(env)
+        sess.send(out)
+    if mutates:
+        line = announce(env) if announce else None
+        if line:
+            hub.broadcast({"t": "log", "level": "info", "msg": line})
+        if env["ok"]:
+            # The board is stale by definition now — this is the one moment we
+            # KNOW it changed, so do not make the user wait out the poll tick.
+            wake_agents()
+    return env
+
+
+
 # ------------------------------------------------------- row actions
 #
 # The board became a control surface on 2026-08-07: until then the only thing
@@ -1940,6 +2094,54 @@ async def on_text(sess, raw: str):
         # nudges the watcher; if that finds anything different, the fresh
         # one follows a moment later.
         send_agents(sess)
+        return
+
+    if kind == "ops":
+        # The capability list, generated from the registry rather than
+        # maintained in the page (docs/command-protocol.md §1.4). Filtered to
+        # what a UI caller may invoke, which is the same filter that keeps
+        # `confirm.redeem` out of the router's view — one function, not a
+        # habit spread over two components. Pure dict-building over an
+        # in-memory registry, so it is the one command-layer message that does
+        # not need a thread.
+        sess.send({"t": "ops", "catalog": ignis_ops.catalog("ui")})
+        return
+
+    if kind == "op":
+        # The command layer's WS transport. Every refusal below is an
+        # `op-result` carrying the §1.1 envelope, NOT a `{"t":"error"}`: a
+        # page that has to parse two shapes to find out what happened will
+        # eventually parse only one of them.
+        rid = msg.get("rid")
+        if not isinstance(rid, str) or not rid or len(rid) > RID_MAX:
+            # Answered on rid:null rather than dropped, so a page with a bug
+            # in its correlation ids finds out from the server instead of
+            # waiting for a reply that is never coming.
+            sess.send({"t": "op-result", "rid": None, "ok": False, "op": "",
+                       "error": {"code": "bad_args",
+                                 "message": "op needs a string rid"}})
+            return
+        name = msg.get("op")
+        args = msg.get("args")
+        confirm = msg.get("confirm")
+        if not isinstance(name, str) or not name:
+            sess.send({"t": "op-result", "rid": rid, "ok": False, "op": "",
+                       "error": {"code": "bad_args",
+                                 "message": "op needs a name"}})
+            return
+        if args is None:
+            args = {}
+        if not isinstance(args, dict) or not (confirm is None
+                                              or isinstance(confirm, str)):
+            sess.send({"t": "op-result", "rid": rid, "ok": False, "op": name,
+                       "error": {"code": "bad_args",
+                                 "message": "args must be an object and "
+                                            "confirm a string"}})
+            return
+        # Not awaited: an op can sit on `cmd_lock` behind a command that is
+        # still with the model, and the receive loop must keep draining mic
+        # frames and heartbeats while it does.
+        asyncio.create_task(run_op(sess, rid, name, args, confirm))
         return
 
     if kind == "agent-op":
