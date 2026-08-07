@@ -1049,6 +1049,77 @@ def projects_list(ctx):
               count=len(projects))
 
 
+@op("job.diff",
+    args={"job_id": {"type": "integer", "required": True}},
+    mutates=False, confirm="none",
+    speech="Say what a task actually changed on disk.",
+    cli=True, ui=True, voice=True)
+def job_diff(ctx, job_id):
+    """What a task actually changed on disk — the thing job.read cannot
+    answer, because that only replays the agent's own prose.
+
+    EVERY NUMBER COMES FROM GIT. Nothing here is inferred, and the phrase
+    layer that renders this stays a truthful template with no model in it:
+    a report about a diff is the one place a hallucinated count would be
+    indistinguishable from the truth to the person listening.
+
+    `files` is the list in the order the sentence renders it — tracked
+    changes from `diff --numstat HEAD` first, then the untracked ones, which
+    never show against HEAD and are the single most common thing a
+    dispatched task produces. `new` is that untracked tail on its own, so
+    the caller can say "(2 brand new)" without recounting.
+
+    SIDE EFFECT: this moves focus, unconditionally. See the note on
+    job.read; docs/command-protocol.md §2.4 proposes gating it on
+    ctx.caller == "voice" and that is Phase 4's to do, not this one's."""
+    job = load_job_exact(job_id)
+    if job is None:
+        return Err("no_such_job", "no job %s on record" % job_id,
+                   job_id=job_id)
+    d = job.get("dir") or ""
+    name = job.get("name")
+    if not os.path.isdir(d):
+        return Err("missing_dir", "task %s worked in a directory that is gone"
+                   % job["id"], job_id=job["id"], name=name, dir=d)
+    # Focus moves before the git checks, exactly as it did: the user has just
+    # named a task, and "it is not a repo" is an answer ABOUT that task.
+    set_focus(job["id"], ctx.log)
+
+    def git(*a):
+        try:
+            r = subprocess.run(["git", "-C", d] + list(a),
+                               capture_output=True, text=True, timeout=15)
+            return r.stdout.strip() if r.returncode == 0 else None
+        except Exception:                                    # noqa: BLE001
+            return None
+
+    if git("rev-parse", "--git-dir") is None:
+        return Err("not_git", "%s is not under git" % d,
+                   job_id=job["id"], name=name, dir=d)
+    files, add, rem = [], 0, 0
+    for line in (git("diff", "--numstat", "HEAD") or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            a_, r_, f = parts
+            files.append(os.path.basename(f))
+            add += int(a_) if a_.isdigit() else 0
+            rem += int(r_) if r_.isdigit() else 0
+    # Brand-new files never show in diff-vs-HEAD, and "the agent created
+    # a file" is the single most common thing a dispatched task does.
+    new = [os.path.basename(f) for f in
+           (git("ls-files", "--others", "--exclude-standard")
+            or "").splitlines()]
+    files += new
+    commits = []
+    since = job.get("started") or 0
+    if since:
+        out = git("log", "--format=%s",
+                  "--since", time.strftime("%F %T", time.localtime(since))) or ""
+        commits = [ln for ln in out.splitlines() if ln]
+    return Ok(job_id=job["id"], name=name, dir=d, files=files, new=new,
+              added=add, removed=rem, commits=commits, since=since)
+
+
 @op("agents.snapshot",
     args={},
     mutates=False, confirm="none",

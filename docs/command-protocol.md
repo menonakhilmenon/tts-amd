@@ -270,12 +270,29 @@ pass-through with no guards of its own.
 | **guards** | `no_such_job` · `missing_dir` (`:1724`) · `not_git` (`:1736`). Every number comes from `git`; nothing is inferred. |
 | **extracted from** | `do_diff()` `:1714-1758` (the `git()` helper `:1728-1734`, numstat `:1740-1746`, untracked `:1749-1752`, commits `:1753-1758`). Lines `:1759-1776` are the prose assembly and become `phrase()` — which stays **templated, no LLM** (`docs/command-layer.md:227`). |
 
-**Side effect to decide, not to inherit silently:** `do_diff` calls
-`set_focus` (`:1726`) and so does `do_read` (`:1523`). Focus is a
-*conversational* notion — "the task we are talking about" — and a page that
-renders a diff panel has not started a conversation about it. Phase 1 keeps
-the call (zero behaviour change) but moves it behind `ctx.caller == "voice"`;
-record the change here if that is ever widened.
+**Side effect, decided — and the decision is not the one this section first
+made.** `do_diff` calls `set_focus` (`:1726`) and so does `do_read`
+(`:1523`). Focus is a *conversational* notion — "the task we are talking
+about" — and a page that renders a diff panel has not started a conversation
+about it, so gating the call on `ctx.caller == "voice"` is right *eventually*.
+This section said Phase 1 would do it and called that zero behaviour change.
+It is not, in either direction, and Phase 1b implemented **unconditional**
+`set_focus` instead:
+
+- `ctx.caller` names the **transport**, not the origin. `do_stop_id` and
+  `do_focus_id` pass `"cli"` even when the board pressed them, because the
+  board reaches them by spawning the controller. A voice caller is only
+  honestly distinguishable once the page calls `execute()` in its own
+  process, which is Phase 3/4.
+- Gating it now would *remove* a side effect the CLI has today:
+  `ignis-ctl.py diff` and `ignis-ctl.py read` both move focus, and
+  `validate-ignis.sh` deletes `focus.json` after its diff block precisely
+  because they do. Dropping that is a behaviour change wearing a refactor's
+  clothes — the same mistake §5.3 catches elsewhere.
+
+So: the op moves focus for every caller, exactly as the `do_*` bodies did.
+Narrowing it is a deliberate later decision taken on its own evidence, and it
+belongs in the phase that makes `ctx.caller` true.
 
 ### 2.5 `job.read`
 

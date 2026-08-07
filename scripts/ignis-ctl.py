@@ -1661,51 +1661,32 @@ def do_reminders(intent):
     return "Cancelled %d reminders." % len(victims)
 
 
-def do_diff(intent):
-    """What a task actually changed on disk — the thing do_read can't
-    answer (it only replays the agent's prose). Truthful template, no
-    LLM: every number and name comes straight from git."""
-    job = resolve_job_target(intent.get("target"))
-    if job is None:
+def phrase_diff(r):
+    """One job.diff envelope, as the sentence Ignis says.
+
+    TEMPLATED, NO LLM, and that is the whole point of the intent: every
+    count and every filename in here came out of git a moment ago, and a
+    model rephrasing it could not be caught by anyone listening. The
+    pluralisation and the "and N more" truncation are load-bearing — the
+    validation suite reads this sentence, not the envelope."""
+    if not r["ok"]:
+        e = r["error"]
+        label = job_label({"id": e.get("job_id"), "name": e.get("name")})
+        if e["code"] == "missing_dir":
+            return "%s's project directory is missing." % label
+        if e["code"] == "not_git":
+            return ("%s worked in %s, which is not under git — nothing I can "
+                    "diff." % (label,
+                               os.path.basename((e.get("dir") or "").rstrip("/"))))
+        # no_such_job — the record went away between bind() and the op — and
+        # anything execute() catches on the way out. The same sentence the
+        # resolver's own miss produces: there is nothing to inspect.
         return canned("I have no task on record to inspect.",
                       "There is no task on my books to diff, I'm afraid.")
-    d = job.get("dir") or ""
-    label = job_label(job)
-    if not os.path.isdir(d):
-        return "%s's project directory is missing." % label
-    set_focus(job["id"])
-
-    def git(*a):
-        try:
-            r = subprocess.run(["git", "-C", d] + list(a),
-                               capture_output=True, text=True, timeout=15)
-            return r.stdout.strip() if r.returncode == 0 else None
-        except Exception:
-            return None
-
-    if git("rev-parse", "--git-dir") is None:
-        return ("%s worked in %s, which is not under git — nothing I can "
-                "diff." % (label, os.path.basename(d.rstrip("/"))))
-    files, add, rem = [], 0, 0
-    for line in (git("diff", "--numstat", "HEAD") or "").splitlines():
-        parts = line.split("\t")
-        if len(parts) == 3:
-            a_, r_, f = parts
-            files.append(os.path.basename(f))
-            add += int(a_) if a_.isdigit() else 0
-            rem += int(r_) if r_.isdigit() else 0
-    # Brand-new files never show in diff-vs-HEAD, and "the agent created
-    # a file" is the single most common thing a dispatched task does.
-    new = [os.path.basename(f) for f in
-           (git("ls-files", "--others", "--exclude-standard")
-            or "").splitlines()]
-    files += new
-    commits = []
-    if job.get("started"):
-        out = git("log", "--format=%s",
-                  "--since", time.strftime(
-                      "%F %T", time.localtime(job["started"]))) or ""
-        commits = [ln for ln in out.splitlines() if ln]
+    d = r["data"]
+    label = job_label({"id": d["job_id"], "name": d.get("name")})
+    files, new = d["files"], d["new"]
+    add, rem, commits = d["added"], d["removed"], d["commits"]
     bits = []
     if files:
         shown = ", ".join(files[:5])
@@ -1724,6 +1705,19 @@ def do_diff(intent):
         return ("%s has changed nothing on disk — no edits, no commits."
                 % label)
     return "%s: %s." % (label, ". ".join(bits))
+
+
+def do_diff(intent, caller="voice"):
+    """What a task actually changed on disk — the thing do_read can't
+    answer (it only replays the agent's prose)."""
+    # resolve_job_target is bind(), and it keeps guessing on purpose: it is
+    # interpreting speech. What it hands the op is an exact id.
+    job = resolve_job_target(intent.get("target"))
+    if job is None:
+        return canned("I have no task on record to inspect.",
+                      "There is no task on my books to diff, I'm afraid.")
+    return phrase_diff(
+        ignis_ops.execute("job.diff", {"job_id": job["id"]}, _ctx(caller)))
 
 
 # One job by its literal id, or None. No fuzzy matching, ever — and since
@@ -2221,7 +2215,8 @@ def main(argv):
     elif cmd == "focus-job":
         print(do_focus_id(args[0] if args else ""))
     elif cmd == "diff":
-        print(do_diff({"intent": "diff", "target": args[0] if args else None}))
+        print(do_diff({"intent": "diff", "target": args[0] if args else None},
+                      caller="cli"))
     elif cmd == "undo":
         print(do_undo({"intent": "undo", "target": args[0] if args else None}))
     elif cmd == "confirm-id":
