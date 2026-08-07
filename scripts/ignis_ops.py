@@ -70,13 +70,21 @@ REMIND_SH = os.path.join(REPO, "scripts", "ignis-remind.sh")
 # Append-only, and never compacted in place: this disk is ntfs3 and the file
 # is tiny. Dead entries are skipped on read, not rewritten (§5.5).
 REMINDERS_FILE = os.path.join(AGENTS_DIR, "reminders.jsonl")
-# The relay queue the global Stop hook drains. It follows IGNIS_AGENTS_DIR
-# because that is where ignis-ctl.py has always written it — note that
-# agent-registry.sh withdraws a marked session's file from
-# $IGNIS_REGISTRY_ROOT/inbox instead (agent-registry.sh:401), and the Stop
-# hook reads the real path unconditionally. The three agree everywhere but a
-# sandboxed validation run; fixing that is not this refactor's to do.
-INBOX_DIR = os.path.join(AGENTS_DIR, "inbox")
+# The relay queue the global Stop hook drains. It follows IGNIS_REGISTRY_ROOT,
+# NOT IGNIS_AGENTS_DIR, for the same reason the registry does (ignis-ctl.py:55):
+# the inbox is machine-wide. Its consumer is the global Stop hook, which knows
+# only the real path (claude-stop-hook.sh:14), and agent-registry.sh withdraws
+# a marked session's file from $IGNIS_REGISTRY_ROOT/inbox (:401).
+#
+# It followed IGNIS_AGENTS_DIR until 2026-08-07, and all three agreed in
+# production (both variables default to .voice/agents) — but in a SANDBOXED
+# validation run the controller wrote to one directory and the suite looked in
+# another that did not exist. `private-send-refused` asserts that a refused
+# relay leaves no inbox file behind; `[ ! -e ]` against a directory nothing
+# ever writes to cannot fail, so the half of that test the comment calls "the
+# part that matters" was vacuous. One root, one inbox, and the assertion means
+# something again.
+INBOX_DIR = os.path.join(REG_ROOT, "inbox")
 # agent-registry.sh remains the SOLE WRITER of the registry. Nothing in this
 # module writes a registry record; the session ops shell out to it exactly as
 # ignis-web.py's _run_agent_op did.
