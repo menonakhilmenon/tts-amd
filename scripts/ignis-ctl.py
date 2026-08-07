@@ -62,7 +62,6 @@ REG_DIR = os.path.join(
     os.environ.get("IGNIS_REGISTRY_ROOT", os.path.join(VOICE, "agents")),
     "registry")
 JOBS_DIR = os.path.join(AGENTS_DIR, "jobs")
-PROJECTS_FILE = os.path.expanduser("~/.config/voicemode/projects")
 LOG = os.path.join(VOICE, "ignis.log")
 
 OLLAMA = os.environ.get("OLLAMA_URL", "http://localhost:8000")
@@ -955,52 +954,14 @@ def norm(s):
     return re.sub(r"[^a-z0-9 ]", " ", (s or "").lower()).split()
 
 
-def load_projects(skip_private=False):
-    """name -> dir, from the projects file plus wherever agents have worked.
-
-    `skip_private` drops names LEARNED only from a private session's record.
-    A project the user configured explicitly always survives: naming it in
-    ~/.config/voicemode/projects is itself the statement that it is fine to
-    know about. This matters for exactly one caller — the clarify prompt,
-    which ships this dict to a cloud model — and it is deliberately not the
-    default, because resolve_project() uses the same dict to turn a spoken
-    name into a directory. Filtering there would mean marking a session
-    private silently broke "dispatch to that project", which is a
-    functional regression nobody asked for and would be baffling to debug.
-    The leak is what leaves the machine, not what the dict contains."""
-    projects = {}  # name -> dir
-    configured = set()
-    if os.path.isfile(PROJECTS_FILE):
-        for line in open(PROJECTS_FILE):
-            line = line.strip()
-            if line and "\t" in line and not line.startswith("#"):
-                name, d = line.split("\t", 1)
-                if os.path.isdir(d):
-                    projects[name] = d
-                    configured.add(name)
-    # Learn from wherever agents have been seen working. Jobs are handled
-    # separately from registry records and are never filtered: a job is a
-    # task Ignis dispatched himself, it carries no `kind`, and is_private
-    # now fails closed — so asking it about a job record would answer "yes"
-    # for every one of them and quietly empty the list.
-    marks = ignis_agents.load_private() if skip_private else set()
-    for rec in load_registry():
-        d = rec.get("dir", "")
-        if not d or not os.path.isdir(d):
-            continue
-        name = os.path.basename(d.rstrip("/"))
-        # A project seen in a private session AND a public one survives:
-        # skipping a record never removes a name another record supplies.
-        if (skip_private and name not in configured
-                and ignis_agents.is_private(rec.get("kind"),
-                                            rec.get("session_id"), marks)):
-            continue
-        projects.setdefault(name, d)
-    for job in load_jobs():
-        d = job.get("dir", "")
-        if d and os.path.isdir(d):
-            projects.setdefault(os.path.basename(d.rstrip("/")), d)
-    return projects
+# name -> dir, from the projects file plus wherever agents have worked.
+# Lives in ignis_ops with `projects.list`, which is the UNFILTERED view.
+# `skip_private=True` stays a plain call, from clarify_parts() only: that one
+# guards what leaves the machine for a cloud model, while this dict is also
+# what resolve_project() turns a spoken name into a directory with. Collapse
+# the two and marking a session private silently breaks "dispatch to that
+# project" — see the docstring at the definition.
+load_projects = ignis_ops.load_projects
 
 
 def resolve_project(name):
@@ -1958,8 +1919,9 @@ def do_status(caller="voice"):
     return fallback
 
 
-def do_projects():
-    names = sorted(load_projects().keys())
+def do_projects(caller="voice"):
+    r = ignis_ops.execute("projects.list", {}, _ctx(caller))
+    names = [p["name"] for p in r["data"]["projects"]] if r["ok"] else []
     if not names:
         return "I know no projects yet. Dispatch a task or run an agent somewhere first."
     return "I know these projects: %s." % ", ".join(names)

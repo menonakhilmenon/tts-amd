@@ -58,6 +58,7 @@ AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
 REG_ROOT = os.environ.get("IGNIS_REGISTRY_ROOT", os.path.join(VOICE, "agents"))
 REG_DIR = os.path.join(REG_ROOT, "registry")
 JOBS_DIR = os.path.join(AGENTS_DIR, "jobs")
+PROJECTS_FILE = os.path.expanduser("~/.config/voicemode/projects")
 FOCUS_FILE = os.path.join(AGENTS_DIR, "focus.json")
 CONFIRM_DIR = os.path.join(AGENTS_DIR, "confirm")
 LOG = os.path.join(VOICE, "ignis.log")
@@ -212,6 +213,58 @@ def load_registry():
     directory — REG_DIR follows IGNIS_REGISTRY_ROOT, not IGNIS_AGENTS_DIR,
     because the registry is machine-wide."""
     return ignis_agents.load_registry(REG_DIR)
+
+
+def load_projects(skip_private=False):
+    """name -> dir, from the projects file plus wherever agents have worked.
+
+    `skip_private` drops names LEARNED only from a private session's record.
+    A project the user configured explicitly always survives: naming it in
+    ~/.config/voicemode/projects is itself the statement that it is fine to
+    know about. This matters for exactly one caller — the clarify prompt,
+    which ships this dict to a cloud model — and it is deliberately not the
+    default, because resolve_project() uses the same dict to turn a spoken
+    name into a directory. Filtering there would mean marking a session
+    private silently broke "dispatch to that project", which is a
+    functional regression nobody asked for and would be baffling to debug.
+    The leak is what leaves the machine, not what the dict contains.
+
+    Which is why `projects.list` is the unfiltered view and the filtered one
+    stays a plain function call in `clarify_parts()`: they are two different
+    questions, and collapsing them costs a feature or leaks a name."""
+    projects = {}  # name -> dir
+    configured = set()
+    if os.path.isfile(PROJECTS_FILE):
+        for line in open(PROJECTS_FILE):
+            line = line.strip()
+            if line and "\t" in line and not line.startswith("#"):
+                name, d = line.split("\t", 1)
+                if os.path.isdir(d):
+                    projects[name] = d
+                    configured.add(name)
+    # Learn from wherever agents have been seen working. Jobs are handled
+    # separately from registry records and are never filtered: a job is a
+    # task Ignis dispatched himself, it carries no `kind`, and is_private
+    # fails closed — so asking it about a job record would answer "yes"
+    # for every one of them and quietly empty the list.
+    marks = ignis_agents.load_private() if skip_private else set()
+    for rec in load_registry():
+        d = rec.get("dir", "")
+        if not d or not os.path.isdir(d):
+            continue
+        name = os.path.basename(d.rstrip("/"))
+        # A project seen in a private session AND a public one survives:
+        # skipping a record never removes a name another record supplies.
+        if (skip_private and name not in configured
+                and ignis_agents.is_private(rec.get("kind"),
+                                            rec.get("session_id"), marks)):
+            continue
+        projects.setdefault(name, d)
+    for job in load_jobs():
+        d = job.get("dir", "")
+        if d and os.path.isdir(d):
+            projects.setdefault(os.path.basename(d.rstrip("/")), d)
+    return projects
 
 
 def find_session(kind, session_id):
@@ -977,6 +1030,23 @@ def status_facts(ctx):
         facts.append("A %s session in %s replied %s"
                      % (kind, proj, fuzzy_age(age_s)))
     return Ok(facts=facts, count=len(facts))
+
+
+@op("projects.list",
+    args={},
+    mutates=False, confirm="none",
+    speech="List the projects Ignis knows how to dispatch work to.",
+    cli=True, ui=True, voice=True)
+def projects_list(ctx):
+    """Every project, unfiltered — see load_projects' docstring for why the
+    `skip_private=True` view is NOT this op and must not become it. The one
+    caller that needs the filtered view is the clarify prompt, which is the
+    thing that leaves the machine; this list is what "dispatch to X" resolves
+    against, and a name missing from it is a feature that stops working."""
+    projects = load_projects()
+    return Ok(projects=[{"name": n, "dir": projects[n]}
+                        for n in sorted(projects)],
+              count=len(projects))
 
 
 @op("agents.snapshot",
