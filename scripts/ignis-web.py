@@ -1326,9 +1326,9 @@ def _phrase_session_op(op, ident, r):
 def _run_agent_op(op, kind, ident):
     """Runs in AUX_POOL. Returns the line to show the user.
 
-    The two session ops go through ignis_ops in this process; `stop` and
-    `focus` still spawn the controller, which reaches the same registry from
-    the other side. Phase 3 moves the whole row onto {"t":"op"} and this
+    The three session ops go through ignis_ops in this process; `stop` and
+    `focus` still spawn the controller, which reaches the same job records
+    from the other side. Phase 3 moves the whole row onto {"t":"op"} and this
     function goes with it."""
     session = {"kind": kind, "id": ident}
     # ctx.confirmed: on_text has already redeemed this row's confirmation
@@ -1340,16 +1340,15 @@ def _run_agent_op(op, kind, ident):
         return _phrase_session_op(op, ident, ignis_ops.execute(
             "session.private",
             {"session": session, "on": op == "private-on"}, ctx))
-    reg = os.path.join(REPO, "scripts", "agent-registry.sh")
     if op == "dismiss":
-        argv = ["bash", reg, "retire", kind, ident]
-        done = "Dismissed. The record is in retired/, not deleted."
-    elif op == "stop":
+        return _phrase_session_op(op, ident, ignis_ops.execute(
+            "session.dismiss", {"session": session}, ctx))
+    # The job ops keep spawning the controller, which phrases them itself —
+    # hence no `done` fallback here any more, only its stdout.
+    if op == "stop":
         argv = ["python3", CTL, "stop-job-id", ident]
-        done = None                  # the controller phrases this one itself
     elif op == "focus":
         argv = ["python3", CTL, "focus-job", ident]
-        done = None
     else:
         return "I do not know how to %s." % op
     try:
@@ -1361,7 +1360,7 @@ def _run_agent_op(op, kind, ident):
         out = (p.stdout or b"").decode(errors="replace").strip()
         if p.returncode != 0 and not out:
             return "That did not work (%s exited %d)." % (op, p.returncode)
-        return out or done or "Done."
+        return out or "Done."
     except subprocess.TimeoutExpired:
         log("agent-op %s timed out" % op)
         return "That timed out."

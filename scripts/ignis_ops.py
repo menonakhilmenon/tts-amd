@@ -809,6 +809,30 @@ def session_private(ctx, session, on):
     return Ok(session=session, private=bool(on))
 
 
+@op("session.dismiss",
+    args={"session": {"type": "session", "required": True}},
+    mutates=True, confirm="token", ttl=20,
+    speech="Take a session's row off the board.",
+    cli=True, ui=True, voice=False)          # no spoken intent for it today
+def session_dismiss(ctx, session):
+    """Gated even though it is reversible — the record moves to retired/, it
+    is never deleted — because the row leaves the board either way.
+    Self-healing: the session's next hook writes the record straight back.
+
+    `no_such_session` is deliberately NOT an error. agent-registry.sh retire
+    exits 0 when the record is already gone (agent-registry.sh:247) and the
+    op reports retired:true, because the postcondition holds either way and
+    a board that refuses to dismiss a row it is still showing is worse than
+    one that dismisses a row twice.
+
+    No `private_guard`: the board dismisses private rows today, and a mark
+    means "keep your hands off what it SAID", not "keep this row forever."""
+    err = _registry_sh(ctx, "retire", session["kind"], session["id"])
+    if err is not None:
+        return err
+    return Ok(session=session, retired=True)
+
+
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else None
     print(json.dumps(catalog(which), indent=1, sort_keys=True))
