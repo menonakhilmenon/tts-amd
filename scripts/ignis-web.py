@@ -95,6 +95,11 @@ from ignis_segment import CHUNK, SR, Segmenter  # noqa: E402
 # The page shows the same facts as data; both go through that one module so
 # the panel can never disagree with what he says out loud.
 import ignis_agents  # noqa: E402
+# ...and the one shared home for MUTATION. Stdlib-only by design, so the same
+# file serves this venv python and the controller's system python; a row
+# action that changes state runs through execute() here rather than growing a
+# second implementation of the same guard.
+import ignis_ops  # noqa: E402
 
 VOICE = os.path.join(REPO, ".voice")
 WEB_DIR = os.path.join(REPO, "web")
@@ -1300,15 +1305,43 @@ def _agent_target_ok(kind, ident):
     return bool(AGENT_ID_RE.match(kind or "") and AGENT_ID_RE.match(ident or ""))
 
 
-def _run_agent_op(op, kind, ident):
-    """Runs in CTL_POOL. Returns the line to show the user."""
-    reg = os.path.join(REPO, "scripts", "agent-registry.sh")
-    if op in ("private-on", "private-off"):
-        argv = ["bash", reg, "private", kind, ident,
-                "on" if op == "private-on" else "off"]
-        done = ("%s is private now — I shall leave it be." if op == "private-on"
+def _phrase_session_op(op, ident, r):
+    """One ignis_ops envelope, as the line the page has always shown.
+
+    The registry ops print nothing on stdout (agent-registry.sh:363-415,
+    :240-254), so the `out or done` passthrough below never fired for them —
+    which is why they can come through the command layer, which returns facts
+    rather than a helper's stdout, with no change to a single character."""
+    if r["ok"]:
+        if op == "dismiss":
+            return "Dismissed. The record is in retired/, not deleted."
+        return ("%s is private now — I shall leave it be." if op == "private-on"
                 else "%s is no longer private.") % ident[:12]
-    elif op == "dismiss":
+    if r["error"]["code"] == "timeout":
+        return "That timed out."
+    return "That did not work (%s exited %d)." % (
+        op, r["error"].get("exit_code", 1))
+
+
+def _run_agent_op(op, kind, ident):
+    """Runs in AUX_POOL. Returns the line to show the user.
+
+    The two session ops go through ignis_ops in this process; `stop` and
+    `focus` still spawn the controller, which reaches the same registry from
+    the other side. Phase 3 moves the whole row onto {"t":"op"} and this
+    function goes with it."""
+    session = {"kind": kind, "id": ident}
+    # ctx.confirmed: on_text has already redeemed this row's confirmation
+    # against hub.agent_confirms before we are ever called (:1924-1935), so
+    # the op must not arm a second one. Phase 3 deletes both the flag and the
+    # in-memory store when the page starts carrying an ignis_ops token.
+    ctx = ignis_ops.Ctx(caller="ui", logger=log, confirmed=True)
+    if op in ("private-on", "private-off"):
+        return _phrase_session_op(op, ident, ignis_ops.execute(
+            "session.private",
+            {"session": session, "on": op == "private-on"}, ctx))
+    reg = os.path.join(REPO, "scripts", "agent-registry.sh")
+    if op == "dismiss":
         argv = ["bash", reg, "retire", kind, ident]
         done = "Dismissed. The record is in retired/, not deleted."
     elif op == "stop":

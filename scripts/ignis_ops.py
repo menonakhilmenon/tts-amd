@@ -783,6 +783,32 @@ def job_stop(ctx, job_id):
     return Ok(job_id=job["id"], name=name, was=was, now="stopped")
 
 
+@op("session.private",
+    args={"session": {"type": "session", "required": True},
+          "on": {"type": "boolean", "required": True}},
+    mutates=True, confirm="token", ttl=20,
+    confirm_if=lambda a: not a.get("on"),
+    confirm_when="when turning privacy off",
+    speech="Tell Ignis to keep his hands off a session, or to stop doing so.",
+    cli=True, ui=True, voice=False)          # no spoken intent for it today
+def session_private(ctx, session, on):
+    """Idempotent in both directions, and gated in only one.
+
+    Turning privacy ON only ever removes Ignis's reach, so it happens on the
+    first click. Turning it OFF removes a protection the user deliberately
+    placed, so it asks (docs/web-protocol.md:197-201).
+
+    No `private_guard` here, for the obvious reason: this is the op that has
+    to work ON a private session. docs/command-protocol.md §5.1 says "every
+    session.* op checks it" and is over-broad — §2.13's guard row, which
+    lists only the id validation, is the one that survives contact."""
+    err = _registry_sh(ctx, "private", session["kind"], session["id"],
+                       "on" if on else "off")
+    if err is not None:
+        return err
+    return Ok(session=session, private=bool(on))
+
+
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else None
     print(json.dumps(catalog(which), indent=1, sort_keys=True))
