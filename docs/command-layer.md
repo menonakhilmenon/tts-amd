@@ -1,10 +1,15 @@
 # The command layer — making the deterministic path the real one
 
-Status: **proposal**, 2026-08-07. Rationale, target architecture and execution
-plan for extracting one deterministic command surface that the browser UI
-drives directly and Ignis-the-LLM drives as a tool. Nothing here is built yet.
-Companion to `docs/web-migration.md` (why the browser) and
-`docs/web-protocol.md` (the wire contract, which this changes).
+Status: **Phases 0–2 built, 2026-08-07.** Rationale, target architecture and
+execution plan for extracting one deterministic command surface that the
+browser UI drives directly and Ignis-the-LLM drives as a tool. All twenty ops
+live in `scripts/ignis_ops.py` and have a CLI transport (`op`, `ops`, `plan`);
+what remains is the page (Phase 3), the voice path (Phase 4) and the cleanup
+(Phase 5), so **the UI is still stochastic as §1 describes it** — that is what
+Phase 3 changes. The contract is `docs/command-protocol.md`, and it wins over
+this document wherever the two disagree. Companion to `docs/web-migration.md`
+(why the browser) and `docs/web-protocol.md` (the wire contract, which this
+changes).
 
 ---
 
