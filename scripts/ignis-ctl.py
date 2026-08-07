@@ -5,20 +5,18 @@ Routes a spoken/typed command to an intent (local LLM first, cloud fallback),
 executes it against the agent registry and job manager, and speaks the reply
 in Ignis's voice.
 
-CLI (used by the `ignis` wrapper and the validation suite):
-  ignis-ctl.py handle "<command>"       route + execute + speak; prints reply
-  ignis-ctl.py route  "<command>"       print the routed intent JSON (debug)
-  ignis-ctl.py dispatch --agent A --project P --instruction I   direct dispatch
-  ignis-ctl.py stop-job <id>            stop a job directly
-  ignis-ctl.py send <target> <text>     relay to a task or session directly
-  ignis-ctl.py read <target>            read back what a task/session said
-  ignis-ctl.py jobs                     list jobs as JSON
-  ignis-ctl.py status-facts             the facts a status report is built from
-  ignis-ctl.py status                   print (and speak) the status report
-  ignis-ctl.py confirm-id <pending-id>  clear the pending elevation/undo
-                                        (BUTTON ONLY — see below)
-
-Intents: status, dispatch, send, read, stop, projects, voicemode, silence, chat.
+THE VERB LIST IS NOT WRITTEN HERE ANY MORE — it is GENERATED. Run the script
+with no arguments, or `ignis-ctl.py help`, and `usage()` renders every verb in
+`VERBS`, every op in `ignis_ops.REGISTRY` and every intent in `INTENTS`. The
+hand-maintained list that used to sit here drifted from the code in ten
+separate places: it advertised `stop-job <id>` for a verb that takes a FUZZY
+target and would stop the wrong task, and it omitted `stop-job-id`,
+`focus-job`, `diff`, `undo`, `pending-id`, `reminders`, `parse-when`,
+`clarify`, `clarify-prompt`, `resolve`, `ack` and `murmur` entirely
+(docs/command-protocol.md §6, drift #1-#10). A list that cannot drift is the
+whole argument for having a registry at all, so this one is derived from the
+same table `main()` dispatches on — a verb appears in the help because it
+works, not because someone remembered.
 
 Confirmation is click-only (2026-08-07). Arming an elevated dispatch or an
 undo by voice is unchanged, but NOTHING spoken or typed can clear it: the
@@ -176,10 +174,7 @@ GREETING = re.compile(
 INTENTS = {"status", "dispatch", "send", "read", "stop", "diff",
            "reminder", "reminders", "undo",
            "projects", "voicemode", "silence", "chat", "confirm"}
-# The reminder ledger moved to ignis_ops with reminder.create/list/cancel.
-# Aliased rather than re-derived: two `os.path.join(AGENTS_DIR, ...)` for one
-# file is how a path drifts, and this one is append-only for ntfs3 reasons
-# that only hold if everybody agrees which file it is.
+
 REMINDERS_FILE = ignis_ops.REMINDERS_FILE
 PENDING = os.path.join(AGENTS_DIR, "pending.json")
 
@@ -2253,102 +2248,265 @@ def handle(text, do_speak=True):
     return full
 
 
+# ------------------------------------------------------------- the verb table
+#
+# Every verb in one place, with the one-line help that used to live in the
+# module docstring and drift from it. main() dispatches from this table and
+# usage() renders from it, so the two cannot disagree — which is drift #1-#9
+# of docs/command-protocol.md §6, closed by construction rather than by
+# remembering.
+#
+# EVERY VERB HERE IS LOAD-BEARING FOR ONE RELEASE (§4.1). `agentspeak`,
+# `ignis-job.sh`, `hush.sh`, the Claude hooks, the `ignis` wrapper,
+# `ignis-web.py` and both validation suites shell out to these by name;
+# breaking one breaks the machine, so Phase 2 adds `op`/`ops`/`plan` beside
+# them and changes none of them.
+
+
+class _Verb(object):
+    __slots__ = ("name", "args", "help", "group", "fn")
+
+    def __init__(self, name, args, help, group, fn):
+        self.name, self.args, self.help = name, args, help
+        self.group, self.fn = group, fn
+
+
+VERBS = {}
+
+
+def verb(name, args="", help="", group="main"):
+    """Register one CLI verb. `group` is "main" or "debug"; the five
+    bind/phrase helpers (`clarify`, `clarify-prompt`, `resolve`, `ack`,
+    `murmur`) and the two introspection verbs are "debug", which is drift
+    #9's answer: they are not ops and never will be, so they get a help
+    section rather than a catalogue entry.
+
+    A handler returns an exit status, or None for 0."""
+    def deco(fn):
+        VERBS[name] = _Verb(name, args, help, group, fn)
+        return fn
+    return deco
+
+
+@verb("handle", "<command>", "route + execute + speak; prints the reply")
+def _v_handle(args):
+    handle(" ".join(args))
+
+
+@verb("route", "<command>", "print the routed intent as JSON (no execution)")
+def _v_route(args):
+    print(json.dumps(route(" ".join(args))))
+
+
+@verb("dispatch", "--agent A --project P --instruction I",
+      "start a task directly (--elevated is unread here; use `op`)")
+def _v_dispatch(args):
+    opts = {}
+    it = iter(args)
+    for a in it:
+        if a.startswith("--"):
+            opts[a[2:]] = next(it, "")
+    print(do_dispatch({"intent": "dispatch", "agent": opts.get("agent"),
+                       "project": opts.get("project"),
+                       "instruction": opts.get("instruction")},
+                      caller="cli"))
+
+
+@verb("stop-job", "<target words>",
+      "stop a task by FUZZY target — the spoken path, and it guesses")
+def _v_stop_job(args):
+    print(do_stop({"intent": "stop", "target": args[0] if args else None},
+                  caller="cli"))
+
+
+@verb("stop-job-id", "<id>", "the panel's stop button: exact id, never fuzzy")
+def _v_stop_job_id(args):
+    # Exact id, never the fuzzy resolver — see load_job_exact. Not an intent,
+    # so route() can never produce it.
+    print(do_stop_id(args[0] if args else ""))
+
+
+@verb("focus-job", "<id>", "make a task the one vague references resolve to")
+def _v_focus_job(args):
+    print(do_focus_id(args[0] if args else ""))
+
+
+@verb("diff", "<target>", "say what a task changed on disk (from git)")
+def _v_diff(args):
+    print(do_diff({"intent": "diff", "target": args[0] if args else None},
+                  caller="cli"))
+
+
+@verb("undo", "<target>", "arm an undo of a task's working-tree changes")
+def _v_undo(args):
+    print(do_undo({"intent": "undo", "target": args[0] if args else None},
+                  caller="cli"))
+
+
+@verb("confirm-id", "<pending-id>",
+      "clear the pending elevation/undo — BUTTON ONLY, id is content-derived")
+def _v_confirm_id(args):
+    # The button. Not an intent, so route() can never produce it and no
+    # transcript can reach it; the id is content-derived, so nothing the
+    # user could say would match it even if a route existed. Speaks the
+    # outcome like `status` does — a click deserves an audible answer.
+    reply = do_confirm_id(args[0] if args else "")
+    speak(reply)
+    print(reply)
+
+
+@verb("pending-id", "", "what confirm-id currently expects, or nothing",
+      group="debug")
+def _v_pending_id(args):
+    try:
+        print(pending_token(json.load(open(PENDING))))
+    except Exception:
+        return 1
+
+
+@verb("parse-when", "<phrase>", "resolve a spoken delay to seconds, or -1",
+      group="debug")
+def _v_parse_when(args):
+    secs = parse_when(args[0] if args else "")
+    print(-1 if secs is None else secs)
+
+
+@verb("reminders", "[cancel [<words>]]", "list or cancel pending reminders")
+def _v_reminders(args):
+    print(do_reminders({"intent": "reminders",
+                        "setting": args[0] if args else None,
+                        "target": args[1] if len(args) > 1 else None},
+                       caller="cli"))
+
+
+@verb("send", "<target> <text>", "relay to a task or session directly")
+def _v_send(args):
+    print(do_send({"intent": "send", "target": args[0] if args else None,
+                   "instruction": " ".join(args[1:])}, caller="cli"))
+
+
+@verb("read", "<target>", "read back what a task or session last said")
+def _v_read(args):
+    print(do_read({"intent": "read", "target": args[0] if args else None},
+                  caller="cli"))
+
+
+@verb("status-facts", "", "the facts a status report is composed from")
+def _v_status_facts(args):
+    # The raw facts do_status composes from — what Ignis would say he knows,
+    # before the prose. Validation asserts on these rather than on a
+    # generated sentence.
+    print(json.dumps(gather_status_facts(), indent=1))
+
+
+@verb("jobs", "", "every job record as JSON")
+def _v_jobs(args):
+    print(json.dumps(load_jobs(), indent=1))
+
+
+@verb("status", "", "print (and speak) the composed status report")
+def _v_status(args):
+    reply = do_status(caller="cli")
+    speak(reply)
+    print(reply)
+
+
+@verb("clarify", "<command>", "the clarifier's verdict as JSON", group="debug")
+def _v_clarify(args):
+    print(json.dumps(clarify(" ".join(args))))
+
+
+@verb("clarify-prompt", "<command>",
+      "exactly what clarify would send a cloud model, with no LLM call",
+      group="debug")
+def _v_clarify_prompt(args):
+    # `clarify-omits-private` asserts on this rather than on a model's reply,
+    # which would be flaky and would not prove anything about what left the
+    # machine.
+    print("\n\n".join(clarify_parts(" ".join(args))))
+
+
+@verb("resolve", "[<target>]", "which task a fuzzy target resolves to",
+      group="debug")
+def _v_resolve(args):
+    j = resolve_job_target(" ".join(args) or None)
+    print(json.dumps({"job_id": j["id"] if j else None}))
+
+
+@verb("ack", "<command>", "compose (and speak) an acknowledgement",
+      group="debug")
+def _v_ack(args):
+    epoch0 = speak_epoch()
+    ack = gen_ack(" ".join(args))
+    if speak_epoch() == epoch0:  # user hasn't barged in meanwhile
+        speak(ack, ttl=20)
+    print(ack)
+
+
+@verb("murmur", "<marker>", "the mid-wait 'bear with me' watchdog",
+      group="debug")
+def _v_murmur(args):
+    murmur_watch(args[0])
+
+
+def usage():
+    """The help, rendered from VERBS, ignis_ops.REGISTRY and INTENTS.
+
+    GENERATED, because the hand-written version drifted from the code in ten
+    places and one of the ten was actively misleading (docs/command-protocol.md
+    §6). Nothing here is typed twice: a verb appears because it is registered,
+    an op appears because it is in the registry, an intent appears because
+    `route()` can emit it. `cli-help-generated` asserts the three lists are
+    complete, so the next verb added without a help line fails a test."""
+    out = [(__doc__ or "").strip(), "", "Verbs:"]
+    for group, heading in (("main", None),
+                           ("debug", "Debug / validation only:")):
+        rows = [v for v in VERBS.values() if v.group == group]
+        if not rows:
+            continue
+        if heading:
+            out += ["", heading]
+        sigs = {v.name: ("%s %s" % (v.name, v.args)).strip() for v in rows}
+        width = max(len(s) for s in sigs.values())
+        for v in rows:
+            out.append("  %-*s  %s" % (width, sigs[v.name], v.help))
+    out += ["", "Ops — `op <name> --json '{…}'`, from ignis_ops.REGISTRY:"]
+    cat = ignis_ops.catalog()
+    width = max(len(n) for n in cat)
+    for name in sorted(cat):
+        spec = cat[name]
+        need = ", ".join(sorted(k for k, a in spec["args"].items()
+                                if a.get("required"))) or "—"
+        gate = ""
+        if spec["confirm"] == "token":
+            gate = "  [confirm %s]" % (spec["confirm_when"] or "always")
+        out.append("  %-*s  %-22s %s%s"
+                   % (width, name, need,
+                      spec["speech"] or "(not spoken)", gate))
+    out += ["", "Intents (what route() may emit): %s."
+            % ", ".join(sorted(INTENTS))]
+    return "\n".join(out)
+
+
 def main(argv):
+    """Dispatch from VERBS. One table, so the help and the behaviour cannot
+    disagree — and so a verb someone still shells out to cannot be dropped by
+    accident, which is the whole of §4.1's one-release alias promise.
+
+    Exit status: whatever the handler returns, 0 for None — today only
+    `pending-id` uses it, and an unknown verb."""
     if not argv:
-        print(__doc__)
+        print(usage())
         return 1
     cmd, args = argv[0], argv[1:]
-    if cmd == "handle":
-        handle(" ".join(args))
-    elif cmd == "route":
-        print(json.dumps(route(" ".join(args))))
-    elif cmd == "clarify":
-        print(json.dumps(clarify(" ".join(args))))
-    elif cmd == "clarify-prompt":
-        # Debug/validation: exactly what clarify would send, with no LLM call.
-        # `clarify-omits-private` asserts on this rather than on a model's
-        # reply, which would be flaky and would not prove anything about what
-        # left the machine.
-        print("\n\n".join(clarify_parts(" ".join(args))))
-    elif cmd == "resolve":
-        j = resolve_job_target(" ".join(args) or None)
-        print(json.dumps({"job_id": j["id"] if j else None}))
-    elif cmd == "ack":
-        epoch0 = speak_epoch()
-        ack = gen_ack(" ".join(args))
-        if speak_epoch() == epoch0:  # user hasn't barged in meanwhile
-            speak(ack, ttl=20)
-        print(ack)
-    elif cmd == "murmur":
-        murmur_watch(args[0])
-    elif cmd == "dispatch":
-        opts = {}
-        it = iter(args)
-        for a in it:
-            if a.startswith("--"):
-                opts[a[2:]] = next(it, "")
-        print(do_dispatch({"intent": "dispatch", "agent": opts.get("agent"),
-                           "project": opts.get("project"),
-                           "instruction": opts.get("instruction")},
-                          caller="cli"))
-    elif cmd == "stop-job":
-        print(do_stop({"intent": "stop", "target": args[0] if args else None},
-                      caller="cli"))
-    elif cmd == "stop-job-id":
-        # The panel's stop button. Exact id, never the fuzzy resolver — see
-        # load_job_exact. Not an intent, so route() can never produce it.
-        print(do_stop_id(args[0] if args else ""))
-    elif cmd == "focus-job":
-        print(do_focus_id(args[0] if args else ""))
-    elif cmd == "diff":
-        print(do_diff({"intent": "diff", "target": args[0] if args else None},
-                      caller="cli"))
-    elif cmd == "undo":
-        print(do_undo({"intent": "undo", "target": args[0] if args else None},
-                      caller="cli"))
-    elif cmd == "confirm-id":
-        # The button. Not an intent, so route() can never produce it and no
-        # transcript can reach it; the id is content-derived, so nothing the
-        # user could say would match it even if a route existed. Speaks the
-        # outcome like `status` does — a click deserves an audible answer.
-        reply = do_confirm_id(args[0] if args else "")
-        speak(reply)
-        print(reply)
-    elif cmd == "pending-id":
-        # Debug/validation: what confirm-id currently expects, or nothing.
-        try:
-            print(pending_token(json.load(open(PENDING))))
-        except Exception:
-            return 1
-    elif cmd == "parse-when":
-        secs = parse_when(args[0] if args else "")
-        print(-1 if secs is None else secs)
-    elif cmd == "reminders":
-        print(do_reminders({"intent": "reminders",
-                            "setting": args[0] if args else None,
-                            "target": args[1] if len(args) > 1 else None},
-                           caller="cli"))
-    elif cmd == "send":
-        print(do_send({"intent": "send", "target": args[0] if args else None,
-                       "instruction": " ".join(args[1:])}, caller="cli"))
-    elif cmd == "read":
-        print(do_read({"intent": "read", "target": args[0] if args else None},
-                      caller="cli"))
-    elif cmd == "status-facts":
-        # The raw facts do_status composes from — what Ignis would say he
-        # knows, before the prose. Validation asserts on these rather than on
-        # a generated sentence.
-        print(json.dumps(gather_status_facts(), indent=1))
-    elif cmd == "jobs":
-        print(json.dumps(load_jobs(), indent=1))
-    elif cmd == "status":
-        reply = do_status(caller="cli")
-        speak(reply)
-        print(reply)
-    else:
-        print(__doc__)
+    if cmd in ("help", "--help", "-h"):
+        print(usage())
+        return 0
+    handler = VERBS.get(cmd)
+    if handler is None:
+        print(usage())
         return 1
-    return 0
+    return handler.fn(args) or 0
 
 
 if __name__ == "__main__":
