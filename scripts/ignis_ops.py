@@ -63,6 +63,7 @@ FOCUS_FILE = os.path.join(AGENTS_DIR, "focus.json")
 CONFIRM_DIR = os.path.join(AGENTS_DIR, "confirm")
 LOG = os.path.join(VOICE, "ignis.log")
 REGISTRY_SH = os.path.join(REPO, "scripts", "agent-registry.sh")
+VOICEMODE_SH = os.path.join(REPO, "voicemode")
 # agent-registry.sh remains the SOLE WRITER of the registry. Nothing in this
 # module writes a registry record; the session ops shell out to it exactly as
 # ignis-web.py's _run_agent_op did.
@@ -1231,6 +1232,49 @@ def agents_snapshot(ctx):
     has no guards of its own to bypass. The op exists so the CLI and the
     tests can see the same bytes the page sees."""
     return Ok(**ignis_agents.snapshot())
+
+
+# Phase 1b-ii moves the seven that MUTATE something outside the job records:
+# the voicemode flag, the speech path, the systemd reminder timers, and the
+# two relays. The `do_*` wrappers keep every sentence they returned.
+
+
+@op("voicemode.set",
+    args={"on": {"type": "boolean", "required": True}},
+    mutates=True, confirm="none",
+    speech="Turn spoken agent replies on or off.",
+    cli=True, ui=True, voice=True)
+def voicemode_set(ctx, on):
+    """Toggle the global "the agents may speak" flag, by shelling out to the
+    same `voicemode` script `do_voicemode` has always run.
+
+    A BOOLEAN, not a free string, and that closes drift #22: today
+    `do_voicemode` passes the router's `setting` straight through, and
+    ROUTER_SCHEMA's enum also admits "cancel" (it is shared with the
+    reminders intent), so a mis-routed voicemode/cancel runs `voicemode
+    cancel`, which exits 1 and changes nothing — while Ignis says "the agents
+    are muted" because the reply is chosen by `setting != "on"` and the exit
+    status is never read. Here the argument cannot be anything but a boolean
+    and a non-zero exit is `subprocess_failed`.
+
+    KNOWN COLLISION, not introduced here and not fixed here. `voicemode`
+    toggles ~/.config/voicemode/enabled, which is also the flag the web
+    server owns as its PRESENCE flag (docs/web-protocol.md:326-345), and
+    which every speech producer on the machine is gated on. `{"on": false}`
+    with a page open therefore removes a flag the server believes it owns
+    and silences the lot until the next connect re-creates it. That is
+    today's behaviour; this op is simply the first place both meanings of
+    the flag are visible at once (docs/command-protocol.md §2.15)."""
+    try:
+        p = subprocess.run([VOICEMODE_SH, "on" if on else "off"],
+                           capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        ctx.log("voicemode script timed out")
+        return Err("timeout", "voicemode exceeded 10s")
+    if p.returncode != 0:
+        return Err("subprocess_failed", "voicemode exited %d" % p.returncode,
+                   exit_code=p.returncode)
+    return Ok(on=bool(on))
 
 
 if __name__ == "__main__":

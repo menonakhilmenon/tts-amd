@@ -1945,8 +1945,27 @@ def do_projects(caller="voice"):
 
 
 def do_voicemode(intent):
+    """phrase() over `voicemode.set`, and the bind() in front of it is one
+    line: the router hands over a free-text `setting`, the op takes a boolean.
+
+    The mapping is deliberately NOT `on = setting == "on"` applied to
+    everything. ROUTER_SCHEMA's `setting` enum also admits "cancel" (it is
+    shared with the reminders intent), and today a mis-routed
+    voicemode/cancel runs `voicemode cancel`, which exits 1 and changes
+    nothing on disk while Ignis says "the agents are muted" — drift #22.
+    Folding that into `on=False` would make the mis-route actually mute the
+    machine, which is a behaviour change in the one direction this file
+    cannot afford: ~/.config/voicemode/enabled is also the web server's
+    presence flag, and removing it silences every speech producer on the box
+    (docs/command-protocol.md §2.15). So an unrecognised setting reaches no
+    op at all — the same on-disk outcome a failed `voicemode cancel` has
+    today — and the sentence is still chosen by the setting, byte for byte."""
     setting = intent.get("setting") or "on"
-    subprocess.run([os.path.join(REPO, "voicemode"), setting], capture_output=True)
+    if setting in ("on", "off"):
+        ignis_ops.execute("voicemode.set", {"on": setting == "on"},
+                          _ctx("voice"))
+    else:
+        log("voicemode: no usable setting in %r, nothing toggled" % setting)
     return ("Voice mode is on. The agents may speak."
             if setting == "on" else "Very well — the agents are muted.")
 
