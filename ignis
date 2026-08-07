@@ -19,6 +19,7 @@
 #                             spoken, he will not relay into it or stop it.
 #                             No argument reports the current state. Or launch
 #                             the session with IGNIS_PRIVATE=1 to start marked.
+#   ignis private list        every session currently marked, from anywhere.
 #
 # Commands Ignis understands (freely phrased): status reports, dispatching
 # tasks ("have claude fix the tests in tts amd"), follow-ups ("tell task two
@@ -71,6 +72,23 @@ case "${1:-}" in
         SET="${2:-}"
         KIND="${3:-claude}"
         SID="${4:-${CLAUDE_CODE_SESSION_ID:-}}"
+        if [ "$SET" = "list" ]; then
+            # Before the session guard: listing is about every mark on the
+            # machine and needs no session of its own. The marks were
+            # write-only until 2026-08-07 — you could set one from inside a
+            # session and had no way, anywhere, to ask what was marked.
+            "${REPO_DIR}/scripts/agent-registry.sh" private-list | jq -r '
+                if length == 0 then "No private sessions."
+                else "Private sessions — Ignis leaves these alone (\(length)):",
+                     (.[] | "  \(.kind)  \(
+                        if .record then ((.record.dir // "") | split("/") | last)
+                        else "(record retired)" end
+                      )  \(.session_id)"),
+                     "",
+                     "Clear one with: ignis private off <kind> <session-id>"
+                end'
+            exit 0
+        fi
         if [ -z "$SID" ]; then
             echo "No session to mark: run this inside a Claude Code session," >&2
             echo "or name one — ignis private on <kind> <session-id>" >&2
@@ -91,7 +109,7 @@ case "${1:-}" in
                 fi
                 ;;
             *)
-                echo "Usage: ignis private [on|off] [kind] [session-id]" >&2
+                echo "Usage: ignis private [on|off|list] [kind] [session-id]" >&2
                 exit 1
                 ;;
         esac

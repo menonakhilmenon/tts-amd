@@ -147,6 +147,14 @@
     // Last {"t":"agents"} payload. Kept so the age column can be re-rendered
     // on a local timer without asking the server for anything.
     agents: null,
+    // Which folded session groups the user has opened, by kind|project|status
+    // rather than by index: the board re-sorts itself as statuses change, and
+    // an expansion that followed position would jump to a different group.
+    agentExpanded: {},
+    // The armed row-action confirmation, if any: {id, op, kind, target,
+    // summary, label}. Exactly one at a time — a second gated click supersedes
+    // the first, and the server's token is single-use either way.
+    agentConfirm: null,
   };
 
   /* ------------------------------------------------------------------ *
@@ -539,6 +547,29 @@
         renderAgents();
         break;
 
+      case 'agent-confirm':
+        // The server armed a one-shot token for a destructive row action and
+        // is asking the row to put the question. Nothing has been done yet.
+        S.agentConfirm = {
+          id: m.id,
+          op: m.op,
+          kind: m.kind,
+          target: m.target,
+          summary: m.summary || m.op,
+          label: m.target,
+        };
+        renderAgents();
+        // The token expires server-side; drop our copy on the same clock so
+        // a stale question does not sit on the board looking live.
+        if (S.agentConfirmTimer) clearTimeout(S.agentConfirmTimer);
+        S.agentConfirmTimer = setTimeout(() => {
+          if (S.agentConfirm && S.agentConfirm.id === m.id) {
+            S.agentConfirm = null;
+            renderAgents();
+          }
+        }, (m.ttl || 20) * 1000);
+        break;
+
       case 'log':
         sys(m.level || 'info', m.msg || '');
         break;
@@ -765,7 +796,112 @@
       b.setAttribute('aria-disabled', 'true');
       b.tabIndex = -1;
     }
-    return b;
+
+    // No actions: the row is the whole thing, as it was before row actions
+    // existed. Returning the bare button keeps that case byte-identical.
+    if (!o.actions || !o.actions.length) return b;
+
+    const wrap = document.createElement('div');
+    wrap.className = 'agent-wrap';
+    wrap.appendChild(b);
+
+    const armed = S.agentConfirm;
+    const isArmed =
+      armed && armed.kind === o.opKind && armed.target === o.opId;
+
+    if (isArmed) {
+      // The row asks its own question, in place. Nothing has happened on the
+      // server yet — it has only armed a token bound to this op and target.
+      const bar = document.createElement('div');
+      bar.className = 'agent-confirm';
+      const q = document.createElement('span');
+      q.className = 'q';
+      q.textContent = capitalize(armed.summary) + '?';
+      bar.appendChild(q);
+      const yes = document.createElement('button');
+      yes.type = 'button';
+      yes.className = 'rowact is-confirm';
+      yes.textContent = 'confirm';
+      yes.addEventListener('click', () => {
+        sendAgentOp(armed.op, armed.kind, armed.target, armed.label, armed.id);
+        S.agentConfirm = null;
+        renderAgents();
+      });
+      const no = document.createElement('button');
+      no.type = 'button';
+      no.className = 'rowact';
+      no.textContent = 'cancel';
+      no.addEventListener('click', () => {
+        // Purely local: an unredeemed token expires on its own, and there is
+        // nothing to undo because nothing was done.
+        S.agentConfirm = null;
+        renderAgents();
+      });
+      bar.appendChild(yes);
+      bar.appendChild(no);
+      wrap.appendChild(bar);
+      return wrap;
+    }
+
+    const strip = document.createElement('div');
+    strip.className = 'agent-actions';
+    o.actions.forEach((a) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rowact' + (a.danger ? ' is-danger' : '');
+      btn.textContent = a.text;
+      if (a.title) btn.title = a.title;
+      btn.addEventListener('click', () =>
+        sendAgentOp(a.op, o.opKind, o.opId, o.name)
+      );
+      strip.appendChild(btn);
+    });
+    wrap.appendChild(strip);
+    return wrap;
+  }
+
+  function capitalize(s) {
+    return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+  }
+
+  /* One message for every row action. `confirm` is absent on the first
+   * click: the server answers a gated op with {"t":"agent-confirm"} and the
+   * row asks the question. Sending it again WITH the id it issued is what
+   * executes. See protocol §3 "agent-op". */
+  function sendAgentOp(op, kind, id, label, confirm) {
+    const msg = { t: 'agent-op', op, kind, id, label };
+    if (confirm) msg.confirm = confirm;
+    if (!sendJSON(msg)) sys('warn', 'Not connected — cannot do that.');
+  }
+
+  /* What a single session row can do. Marking one private is the action
+   * this panel exists to make possible: until now it could only be done
+   * from inside the session itself (`ignis private`), which is exactly when
+   * it does not occur to you — you think of it while looking at the board.
+   *
+   * Note which direction is gated. Turning privacy ON only ever removes
+   * Ignis's reach, so it happens on the first click. Turning it OFF removes
+   * a protection the user deliberately placed, so the server makes the row
+   * ask first. */
+  function sessionActions(s) {
+    if (!s.id) return [];
+    const acts = [];
+    if (s.private) {
+      acts.push({
+        op: 'private-off', text: 'un-private', danger: true,
+        title: 'let Ignis quote, speak about and relay into this session again',
+      });
+    } else {
+      acts.push({
+        op: 'private-on', text: 'private',
+        title: 'hands off: nothing stored, nothing spoken, no relaying in',
+      });
+    }
+    acts.push({
+      op: 'dismiss', text: 'dismiss', danger: true,
+      title: 'set this record aside (kept in retired/, not deleted)',
+    });
+    return acts;
   }
 
   function groupLabel(text) {
@@ -817,10 +953,30 @@
         if (j.live === false) flags.push({ text: '· process gone' });
         if (j.perm === 'full') flags.push({ text: '· full permissions' });
         if (j.focus) flags.push({ text: '· focus', accent: true });
+        // A task is Ignis's own dispatched job: it can be stopped (it has a
+        // process group) and it can be made the default for vague references.
+        // It is never "private" — that mark belongs to sessions the user
+        // owns, not to work Ignis started himself.
+        const jobActions = [];
+        if (!j.focus) {
+          jobActions.push({
+            op: 'focus', text: 'focus',
+            title: '"tell him to …" will mean this task',
+          });
+        }
+        if (j.status === 'running' || j.status === 'starting') {
+          jobActions.push({
+            op: 'stop', text: 'stop', danger: true,
+            title: 'terminate this task’s process group',
+          });
+        }
         box.appendChild(
           agentRow({
             status: j.status,
             name: jobTitle(j),
+            opKind: 'job',
+            opId: String(j.id),
+            actions: jobActions,
             flags,
             meta:
               (j.name ? 'task ' + j.id + ' · ' : '') +
@@ -851,6 +1007,14 @@
         // the spoken status report folds them. The age and the last message
         // belong to the most recently active one.
         const n = s.count || 1;
+        const key = s.kind + '|' + s.project + '|' + s.status;
+        const open = !!S.agentExpanded[key];
+        const members = s.members || [];
+
+        // A folded row is a summary, and a row action on a summary is a lie:
+        // "make this private" would mark exactly one of the four sessions it
+        // claims to stand for. So a group offers expansion instead, and the
+        // actions live on the individual rows underneath it.
         box.appendChild(
           agentRow({
             status: s.status,
@@ -861,12 +1025,48 @@
             since: s.updated,
             // Private sessions are shown but not addressable — see agentRow.
             address: s.private ? '' : sessionAddress(s),
+            opKind: s.kind,
+            opId: s.id,
+            actions: n > 1 ? [] : sessionActions(s),
             title:
               (s.dir || '') +
               (s.private ? '\nprivate — Ignis leaves this session alone' : '') +
               (n > 1 ? '\n' + n + ' sessions — newest shown' : s.id ? '\n' + s.id : ''),
           })
         );
+
+        if (n > 1 && members.length) {
+          const more = document.createElement('div');
+          more.className = 'agents-more is-link';
+          more.textContent = open
+            ? 'hide the ' + members.length + ' sessions'
+            : 'show the ' + members.length +
+              (members.length < n ? ' most recent' : '') + ' individually';
+          more.addEventListener('click', () => {
+            S.agentExpanded[key] = !open;
+            renderAgents();
+          });
+          box.appendChild(more);
+          if (open) {
+            members.forEach((m) => {
+              box.appendChild(
+                agentRow({
+                  status: s.status,
+                  name: (m.id || '').slice(0, 8) || '?',
+                  flags: [],
+                  meta: s.kind + ' · ' + s.project + ' · ' +
+                        (STATUS_WORD[s.status] || s.status),
+                  since: m.updated,
+                  address: '',
+                  opKind: s.kind,
+                  opId: m.id,
+                  actions: sessionActions({ ...s, id: m.id }),
+                  title: (s.dir || '') + (m.id ? '\n' + m.id : ''),
+                })
+              );
+            });
+          }
+        }
       });
     }
 
@@ -883,6 +1083,20 @@
       const p = document.createElement('div');
       p.className = 'agents-more';
       p.textContent = older + ' older record' + (older === 1 ? '' : 's') + ' hidden.';
+      box.appendChild(p);
+    }
+
+    // Records on disk that would not parse. Before this the panel simply
+    // showed fewer sessions than existed and said nothing — two all-NUL
+    // files sat in the registry for weeks that way. `agent-registry.sh
+    // prune` quarantines them into registry-bad/, so this line clears
+    // itself; `agent-registry.sh doctor` says which files they were.
+    if (a.invalid) {
+      const p = document.createElement('div');
+      p.className = 'agents-bad';
+      p.textContent =
+        a.invalid + ' record' + (a.invalid === 1 ? '' : 's') +
+        ' on disk could not be read — run `agent-registry.sh doctor`.';
       box.appendChild(p);
     }
   }

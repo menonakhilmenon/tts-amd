@@ -25,7 +25,7 @@ busy or unreachable.
 | | |
 |---|---|
 | **Speaks** | A LoRA fine-tuned Orpheus 3B model generates audio tokens; a SNAC codec decodes them to 24 kHz audio. Runs on an AMD GPU through Ollama and ROCm. |
-| **Listens** | A browser tab (push-to-talk or open-mic, the browser's own mic/speakers) or an always-on desktop wake word with voice-activity detection, or a global hotkey. Local speech-to-text, with echo cancellation so you can talk over it and it stops — see [a note on the browser front-end](#a-note-on-the-browser-front-end) below. |
+| **Listens** | A browser tab (push-to-talk or open-mic, the browser's own mic/speakers), or a global hotkey. Local speech-to-text, with echo cancellation so you can talk over it and it stops — see [a note on the browser front-end](#a-note-on-the-browser-front-end) below. The old always-on desktop wake word has been retired; the code is still in the tree. |
 | **Understands** | Freely-phrased commands are repaired against context, then routed to intents by a local 30B model. If something essential is missing it asks one clarifying question rather than guessing. |
 | **Works** | Dispatches background jobs to Claude Code or OpenCode, relays follow-ups into already-running sessions, reports what a job changed, and can undo it. |
 | **Remembers** | Three memory tiers with a nightly consolidation pass and embedding-based recall. |

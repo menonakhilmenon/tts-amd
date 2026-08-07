@@ -9,7 +9,6 @@ set -uo pipefail
 
 REPO_DIR="/var/mnt/hdd/tts-amd"
 CTL="${REPO_DIR}/scripts/ignis-ctl.py"
-REG_DIR="${REPO_DIR}/.voice/agents/registry"
 SPEAK_LOG="${REPO_DIR}/.voice/agentspeak.log"
 QUICK=0
 [ "${1:-}" = "--quick" ] && QUICK=1
@@ -18,9 +17,22 @@ QUICK=0
 # never enter the live conversation history (a test's elevated command was
 # once resurrected by the clarifier when the user said "yes, please proceed").
 export IGNIS_AGENTS_DIR="$(mktemp -d /tmp/ignis-validate-XXXXXX)"
+# And so does the machine-wide half — the registry, the privacy marks, the
+# locks. Until 2026-08-07 these tests wrote `testkind ses-123` and a handful
+# of `validate-*` records straight into the LIVE registry and deleted them
+# again by hand; a test that died between the two left debris in the real
+# panel. It also made the destructive cases below (prune, private-reap,
+# 20-way concurrent upsert) impossible to write safely at all. The hooks
+# inherit this through the environment, which is the whole reason
+# agent-registry.sh reads it rather than taking a flag.
+export IGNIS_REGISTRY_ROOT="${IGNIS_AGENTS_DIR}/registry-root"
+REG_DIR="${IGNIS_REGISTRY_ROOT}/registry"
+LOCK_DIR="${IGNIS_REGISTRY_ROOT}/locks"
+RETIRED_DIR="${IGNIS_REGISTRY_ROOT}/retired"
+BAD_DIR="${IGNIS_REGISTRY_ROOT}/registry-bad"
 trap 'rm -rf "$IGNIS_AGENTS_DIR"' EXIT
 JOBS_DIR="${IGNIS_AGENTS_DIR}/jobs"
-mkdir -p "$JOBS_DIR"
+mkdir -p "$JOBS_DIR" "$REG_DIR"
 
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$1"; }
@@ -74,6 +86,140 @@ if "${REPO_DIR}/scripts/agent-registry.sh" list \
 else bad "registry-roundtrip" "record not found after upsert"; fi
 rm -f "${REG_DIR}/testkind-ses-123.json"
 
+REG="${REPO_DIR}/scripts/agent-registry.sh"
+
+# --- concurrent writes -----------------------------------------------------
+# The regression this exists for: `upsert` was an unlocked read-modify-write
+# into a FIXED "<record>.tmp". Twenty parallel writers against the old code
+# landed 2 of 20 keys and printed a screenful of "mv: cannot stat" as they
+# clobbered each other's temp file — which is also the ntfs3 concurrent-
+# truncate pattern that has already lost two real sessions (the all-NUL
+# .tmp files dated 2026-07-19 and 07-30).
+for i in $(seq 1 20); do "$REG" upsert claude conc-1 "f${i}=v${i}" & done
+wait
+NKEYS="$(jq '[keys[] | select(startswith("f"))] | length' "${REG_DIR}/claude-conc-1.json" 2>/dev/null || echo 0)"
+[ "$NKEYS" = "20" ] \
+    && ok "registry-concurrent-upsert" \
+    || bad "registry-concurrent-upsert" "only ${NKEYS}/20 keys survived"
+jq -e . "${REG_DIR}/claude-conc-1.json" >/dev/null 2>&1 \
+    && ok "registry-concurrent-valid-json" \
+    || bad "registry-concurrent-valid-json" "record does not parse"
+
+# The lock serialises, but NEVER at the cost of hanging a hook: upsert runs
+# inside claude-stop-hook.sh on every agent turn, so on timeout it logs and
+# writes anyway rather than blocking a Claude Code session.
+( flock 9; sleep 3 ) 9>>"${LOCK_DIR}/claude-conc-1.lock" &
+HOLDER=$!
+sleep 0.3
+T0=$(date +%s%N)
+REG_LOCK_W=1 "$REG" upsert claude conc-1 "status=running"
+ELAPSED=$(( ($(date +%s%N) - T0) / 1000000 ))
+if [ "$ELAPSED" -lt 2500 ] \
+    && [ "$(jq -r .status "${REG_DIR}/claude-conc-1.json")" = "running" ]; then
+    ok "registry-lock-never-hangs"
+else bad "registry-lock-never-hangs" "took ${ELAPSED}ms, status=$(jq -r .status "${REG_DIR}/claude-conc-1.json")"; fi
+grep -q "lock timeout" "${IGNIS_REGISTRY_ROOT}/registry.log" 2>/dev/null \
+    && ok "registry-lock-timeout-logged" \
+    || bad "registry-lock-timeout-logged" "no lock timeout line in registry.log"
+wait "$HOLDER" 2>/dev/null || true
+
+# The ntfs3 rules, pinned so a future edit cannot quietly undo them. Comment
+# lines are stripped first — the rules are about code, and the code carries
+# a long explanation of the very pattern it must not use.
+CODE="$(grep -v '^[[:space:]]*#' "$REG")"
+grep -qE '\$\{[fr]\}\.tmp"' <<<"$CODE" \
+    && bad "registry-tmp-unique" "a fixed <record>.tmp survives in the code" \
+    || ok "registry-tmp-unique"
+grep -qE '9>[^>]' <<<"$CODE" \
+    && bad "registry-lock-append-only" "a truncating 9> lock redirect survives" \
+    || ok "registry-lock-append-only"
+
+# --- corruption ------------------------------------------------------------
+# One unreadable record used to take the whole registry with it: `list` is
+# `jq -s`, which is all-or-nothing, and its `|| echo '[]'` fallback made
+# every consumer see an EMPTY machine. (NUL bytes happen to parse as
+# whitespace; a truncated write is what actually triggers it.)
+"$REG" upsert claude corrupt-neighbour "status=idle" "dir=/tmp"
+printf '{"trunc":' > "${REG_DIR}/claude-corrupt.json"
+[ "$("$REG" list | jq '[.[] | select(.session_id == "corrupt-neighbour")] | length')" = "1" ] \
+    && ok "registry-list-survives-corruption" \
+    || bad "registry-list-survives-corruption" "one bad record blanked the list"
+
+INVALID="$(.venv/bin/python -c "
+import sys; sys.path.insert(0, '${REPO_DIR}/scripts')
+import ignis_agents; print(ignis_agents.snapshot()['invalid'])
+" 2>/dev/null || echo 0)"
+[ "${INVALID:-0}" -ge 1 ] \
+    && ok "registry-corruption-counted" \
+    || bad "registry-corruption-counted" "snapshot reported invalid=${INVALID}"
+
+# prune QUARANTINES what will not parse. The old prune deleted it: `jq ...
+# || echo 0` made an unreadable record look infinitely old, so the one file
+# that could explain a corruption was always the first thing destroyed.
+"$REG" prune
+if [ ! -f "${REG_DIR}/claude-corrupt.json" ] && ls "${BAD_DIR}"/ >/dev/null 2>&1 \
+    && [ "$(ls -1 "${BAD_DIR}" | wc -l)" -ge 1 ]; then
+    ok "registry-corruption-quarantined"
+else bad "registry-corruption-quarantined" "bad record not moved to registry-bad/"; fi
+
+# Debris from a writer that died between jq and mv. Anything younger than an
+# hour belongs to a writer that may still be running.
+printf '\0\0\0' > "${REG_DIR}/claude-zz.json.999.tmp"
+touch -d '2 hours ago' "${REG_DIR}/claude-zz.json.999.tmp"
+printf '\0\0\0' > "${REG_DIR}/claude-zz.json.998.tmp"
+"$REG" prune
+if [ ! -f "${REG_DIR}/claude-zz.json.999.tmp" ] \
+    && [ -f "${REG_DIR}/claude-zz.json.998.tmp" ]; then
+    ok "registry-stray-tmp-reaped"
+else bad "registry-stray-tmp-reaped" "old .tmp kept or fresh .tmp destroyed"; fi
+rm -f "${REG_DIR}"/*.tmp
+
+# --- sweep and prune -------------------------------------------------------
+NOW="$(date +%s)"
+"$REG" upsert claude sweep-old "status=idle" "dir=/tmp"
+"$REG" upsert claude sweep-new "status=idle" "dir=/tmp"
+OLDSTAMP=$(( NOW - 30*3600 ))
+jq --argjson u "$OLDSTAMP" '.updated = $u' "${REG_DIR}/claude-sweep-old.json" \
+    > "${REG_DIR}/x.tmp" && mv "${REG_DIR}/x.tmp" "${REG_DIR}/claude-sweep-old.json"
+jq --argjson u "$(( NOW - 3*3600 ))" '.updated = $u' "${REG_DIR}/claude-sweep-new.json" \
+    > "${REG_DIR}/y.tmp" && mv "${REG_DIR}/y.tmp" "${REG_DIR}/claude-sweep-new.json"
+"$REG" sweep
+if [ "$(jq -r .status "${REG_DIR}/claude-sweep-old.json")" = "ended" ] \
+    && [ "$(jq -r .swept "${REG_DIR}/claude-sweep-old.json")" = "stale-idle" ] \
+    && [ "$(jq -r .updated "${REG_DIR}/claude-sweep-old.json")" = "$OLDSTAMP" ]; then
+    # updated is preserved on purpose: prune must still retire the record on
+    # its ORIGINAL clock, not on the clock of the sweep that relabelled it.
+    ok "registry-sweep-idle"
+else bad "registry-sweep-idle" "$(cat "${REG_DIR}/claude-sweep-old.json")"; fi
+[ "$(jq -r .status "${REG_DIR}/claude-sweep-new.json")" = "idle" ] \
+    && ok "registry-sweep-spares-fresh" \
+    || bad "registry-sweep-spares-fresh" "a 3h-old idle record was swept"
+
+# prune RETIRES rather than deletes — the first prune this registry ever ran
+# faced a 23-day backlog of 116 records, which is not a thing to delete on
+# the strength of a cutoff nobody had ever exercised.
+jq --argjson u "$(( NOW - 9*24*3600 ))" '.updated = $u' "${REG_DIR}/claude-sweep-old.json" \
+    > "${REG_DIR}/z.tmp" && mv "${REG_DIR}/z.tmp" "${REG_DIR}/claude-sweep-old.json"
+"$REG" prune
+if [ ! -f "${REG_DIR}/claude-sweep-old.json" ] \
+    && [ -f "${RETIRED_DIR}/claude-sweep-old.json" ]; then
+    ok "registry-prune-retires"
+else bad "registry-prune-retires" "expired record was not moved to retired/"; fi
+
+# The scheduler actually calls it. This one assertion is what would have
+# caught the real defect: `prune` existed, was correct, and had NEVER run,
+# because opencode-health.sh only ever called `sweep`.
+grep -q 'agent-registry.sh maintain' "${REPO_DIR}/scripts/opencode-health.sh" \
+    && ok "registry-maintenance-scheduled" \
+    || bad "registry-maintenance-scheduled" "nothing invokes agent-registry.sh maintain"
+
+# And the live registry is in fact being maintained. A scheduler that dies
+# silently fails here instead of rotting for three weeks.
+STALE="$(find "${REPO_DIR}/.voice/agents/registry" -maxdepth 1 -name '*.json' -mtime +8 2>/dev/null | wc -l)"
+[ "${STALE:-0}" -eq 0 ] \
+    && ok "registry-no-ancient-records" \
+    || bad "registry-no-ancient-records" "${STALE} live records older than the 7-day cutoff"
+
 say "Claude hooks feed the registry"
 printf '{"session_id":"validate-reg","cwd":"/tmp","last_assistant_message":"registry test reply"}' \
     | VOICEMODE_TEST=1 bash "${REPO_DIR}/scripts/claude-stop-hook.sh" >/dev/null 2>&1
@@ -91,12 +237,12 @@ else bad "session-hook-registry" "no running record from SessionStart hook"; fi
 rm -f "${REG_DIR}/claude-validate-reg2.json"
 
 say "Private sessions (hands off)"
-# These use the LIVE registry and privacy dir — the marks are machine-wide by
-# design (hooks know only the real path), so IGNIS_AGENTS_DIR cannot redirect
-# them. Fixed ids, cleaned up at the end of the block.
-PRIV_DIR="${REPO_DIR}/.voice/agents/private"
-INBOX_DIR="${REPO_DIR}/.voice/agents/inbox"
-REG="${REPO_DIR}/scripts/agent-registry.sh"
+# Sandboxed via IGNIS_REGISTRY_ROOT since 2026-08-07 — these used to run
+# against the live registry and privacy dir because nothing could redirect
+# them. The cleanup below is kept anyway: it costs nothing and the block
+# reads more honestly for saying what it owns.
+PRIV_DIR="${IGNIS_REGISTRY_ROOT}/private"
+INBOX_DIR="${IGNIS_REGISTRY_ROOT}/inbox"
 PSID="validate-private"
 priv_cleanup() {
     rm -f "${PRIV_DIR}/claude-${PSID}" "${REG_DIR}/claude-${PSID}.json" \
@@ -168,7 +314,70 @@ printf '{"session_id":"validate-privenv","cwd":"/tmp","hook_event_name":"Session
 [ "$("$REG" private claude validate-privenv)" = "1" ] \
     && ok "private-env-at-launch" || bad "private-env-at-launch" "IGNIS_PRIVATE=1 left no mark"
 
+# The WRITER refuses the text fields, not just the hooks. Called directly,
+# bypassing every hook-side check, which is the point: the mark is enforced
+# in agent-registry.sh's upsert by an allowlist, so a field added next year
+# is private-safe without anyone remembering to think about it.
+"$REG" upsert claude "$PSID" "status=needs_input" "last_message=WRITER-CANARY" \
+    "last_reply=WRITER-CANARY-2"
+if [ "$(jq -r .status "${REG_DIR}/claude-${PSID}.json")" = "needs_input" ] \
+    && ! grep -q "WRITER-CANARY" "${REG_DIR}/claude-${PSID}.json"; then
+    ok "private-upsert-refuses-text"
+else bad "private-upsert-refuses-text" "$(cat "${REG_DIR}/claude-${PSID}.json")"; fi
+
+# The routing prompt is the widest thing Ignis says to a cloud model on an
+# ordinary command — every project, every task, every session. It was the one
+# reader never updated when private sessions landed (a2852f1), so a marked
+# session's project name went out with every single utterance. Asserted on
+# the PROMPT, not on a model's reply: a reply would be flaky and would not
+# show what actually left the machine.
+if ! python3 "$CTL" clarify-prompt "what is everyone doing" 2>/dev/null \
+        | grep -q "validate-private"; then
+    ok "clarify-omits-private"
+else bad "clarify-omits-private" "private session named in the clarify prompt"; fi
+
+# is_private answers about an act ON a session (quote it, speak about it,
+# relay into it). A session it cannot NAME must therefore be treated as
+# private: "we could not check" is not "the user did not ask".
+if .venv/bin/python -c "
+import sys; sys.path.insert(0, '${REPO_DIR}/scripts')
+import ignis_agents as ia
+sys.exit(0 if all([ia.is_private('', ''), ia.is_private('claude', None),
+                   ia.is_private(None, 'abc')]) else 1)
+" 2>/dev/null; then
+    ok "private-fails-closed"
+else bad "private-fails-closed" "an unnameable session was treated as public"; fi
+
+# The marks were write-only: settable from inside a session, and readable
+# from nowhere at all.
+if "${REPO_DIR}/ignis" private list 2>/dev/null | grep -q "$PSID"; then
+    ok "private-list"
+else bad "private-list" "ignis private list does not name the marked session"; fi
+
+# Reaping a mark is the worst thing this could get wrong — a mark dropped a
+# moment early turns a session the user asked Ignis to leave alone back into
+# one he speaks for. Two independent clocks must agree: no record ANYWHERE,
+# and the mark itself past its own horizon. The negative cases matter more
+# than the positive one.
+PRIV_KEEP_D=0 "$REG" private-reap
+[ -e "${PRIV_DIR}/claude-${PSID}" ] \
+    && ok "private-reap-spares-live" \
+    || bad "private-reap-spares-live" "mark reaped while its record still exists"
+"$REG" retire claude "$PSID"
+PRIV_KEEP_D=0 "$REG" private-reap
+[ -e "${PRIV_DIR}/claude-${PSID}" ] \
+    && ok "private-reap-spares-retired" \
+    || bad "private-reap-spares-retired" "mark reaped while its record sat in retired/"
+rm -f "${RETIRED_DIR}/claude-${PSID}.json"
+touch -d '1 hour ago' "${PRIV_DIR}/claude-${PSID}"
+PRIV_KEEP_D=0 "$REG" private-reap
+[ ! -e "${PRIV_DIR}/claude-${PSID}" ] \
+    && ok "private-reap-retires-orphan" \
+    || bad "private-reap-retires-orphan" "orphaned mark survived its own horizon"
+
 # And it is reversible.
+"$REG" upsert claude "$PSID" "status=idle" "dir=/tmp/validate-private"
+"$REG" private claude "$PSID" on
 "$REG" private claude "$PSID" off
 [ -z "$("$REG" private claude "$PSID")" ] \
     && ok "private-mark-cleared" || bad "private-mark-cleared" "mark survived off"

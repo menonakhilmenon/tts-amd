@@ -142,8 +142,9 @@ Whisper's own compression_ratio/no_speech_prob signals — knobs
 Infrastructure:
 
 - **Browser front-end** (2026-08-07, `scripts/ignis-web.py` + `web/`, systemd user
-  service `ignis-web` via `scripts/install-web-service.sh` — additive, **not** wired into
-  `install.sh`): a front-end swap, not a rewrite — both daemon sockets already spoke a
+  service `ignis-web` via `scripts/install-web-service.sh` — installed by `install.sh`'s
+  service stage since it took over the primary listen path; it was opt-in while the
+  desktop listener still ran): a front-end swap, not a rewrite — both daemon sockets already spoke a
   transport-agnostic protocol, so this is a second client for them that talks WebSocket
   instead of PulseAudio. The page owns the mic (`getUserMedia`, browser echo cancellation)
   and the speakers (`AudioContext`); the server reuses the hands-free listener's exact VAD
@@ -343,7 +344,19 @@ Infrastructure:
   (SessionStart/Stop/Notification/SessionEnd hooks) and OpenCode session
   (voice plugin) is tracked with status running/idle/needs_input/ended, its
   directory, and last message — Ignis's status reports cover agents you
-  started manually, not just dispatched jobs.
+  started manually, not just dispatched jobs. `agent-registry.sh` is the SOLE
+  WRITER (readers take no lock — tmp+rename is atomic). 2026-08-07 hardening:
+  every write takes a `flock` on a sidecar in `locks/` (never on the record —
+  flock binds to the inode and every write replaces it), every temp file is
+  `.$$.tmp` (a shared `<record>.tmp` is the ntfs3 truncate hazard, and it had
+  already left two all-NUL files and lost two sessions, 07-19 and 07-30), and
+  `upsert` writes anyway if the lock times out because it runs in the Stop
+  hook on every turn. `prune` RETIRES to `retired/` rather than deleting, and
+  quarantines what will not parse into `registry-bad/` — the old prune deleted
+  unreadable records first, since `jq || echo 0` made them look infinitely
+  old. `opencode-health.sh` calls `maintain`, not `sweep`: it said `sweep`
+  until 2026-08-07 and prune had therefore NEVER run — 116 records, oldest 23
+  days past a 7-day cutoff.
 - **Private sessions** (2026-08-07, `.voice/agents/private/`): `ignis private
   on` inside a session — or `IGNIS_PRIVATE=1 claude` / `IGNIS_PRIVATE=1
   opencode` at launch — tells Ignis to keep his hands off it. The three claude
@@ -353,6 +366,17 @@ Infrastructure:
   `gather_status_facts` skips it. It stays on the browser panel, tagged and
   inert — the report is what goes quiet, not the user's own board. Marking is
   retroactive (scrubs `last_message`/`last_reply`, withdraws a queued relay).
+  Enforced in the WRITER since 2026-08-07: `upsert` keeps an allowlist
+  (dir/status) for a marked session, so a hook that read the mark microseconds
+  before it appeared cannot put the text back, and a field added next year is
+  private-safe by default. `is_private` fails CLOSED — a session that cannot
+  be NAMED is treated as private, because every caller is about to act ON it.
+  Two leaks closed the same day: `clarify()` built the routing prompt from
+  `load_registry()` with no filter, so a marked session's project and status
+  went to the cloud model on EVERY voice command, and `load_projects()` leaked
+  the name of a project seen only in a private session (filtered for the
+  prompt only — `resolve_project` still sees it, or marking a session private
+  would silently break dispatching to that project).
   Two rules worth keeping: the mark lives OUTSIDE the registry record so
   `prune`/`sweep` cannot clear it, and a *named* private session is answered
   BEFORE any fuzzy match is tried (`private_session_named`) — filtering it out
@@ -610,7 +634,7 @@ curl -s localhost:8787/healthz              # {"ok":true,"sessions":N,"speaking"
 | `scripts/ignis-web.py` | Browser front-end server: session registry, presence gate, VAD segmentation, speech queue (`127.0.0.1:8787`) |
 | `scripts/ignis_segment.py` | VAD hysteresis segmenter shared by the browser server, extracted from `ignis-handsfree.py` |
 | `scripts/ignis_agents.py` | The one reader for the job + registry records, and the page's agent-overview snapshot (import it, never copy it) |
-| `scripts/install-web-service.sh` | Installs `ignis-web.service` — additive, opt-in, not part of `install.sh` |
+| `scripts/install-web-service.sh` | Installs `ignis-web.service` — run by `install.sh`'s service stage |
 | `web/index.html`, `web/app.js`, `web/worklet-*.js` | The browser page: transcript log, PTT/open-mic, confirm buttons, agent overview |
 | `docs/web-migration.md`, `docs/web-protocol.md` | Rationale/design decisions and the full interface contract for the browser front-end |
 | `opencode-plugin/voice.js` | OpenCode plugin: speak completed replies |

@@ -276,8 +276,8 @@ All under `~/.config/systemd/user/`.
 | Unit | Purpose | Without it |
 |---|---|---|
 | `ydotoold.service` | Virtual keyboard daemon | The dictation hotkey cannot type |
-| `ignis-voicestack.service` | Brings Ollama up at login, with retries | Manual start after every reboot; hands-free comes up with no brain |
-| `ignis-handsfree.service` | The wake-word and conversation loop | No wake word; the hotkey still works |
+| `ignis-voicestack.service` | Brings Ollama up at login, with retries | Manual start after every reboot; the front-end comes up with no brain |
+| `ignis-web.service` | The browser front-end at `127.0.0.1:8787` — the primary way to talk to Ignis | No page to open; the hotkeys and CLI paths still work |
 | `opencode-server.service` | Shared OpenCode server on port 4096 | Internal LLM calls fail or fall back |
 | `opencode-health.service` + `.timer` | Restarts the server when it is unreachable, slow, or over a day old | The server degrades over days |
 | `ignis-dream.service` + `.timer` | Nightly memory consolidation at 03:30 | Long-term memory stops growing |
@@ -286,9 +286,11 @@ All under `~/.config/systemd/user/`.
 Reminders are scheduled at runtime as transient `systemd-run` units and clean
 themselves up.
 
-One more unit exists but is **not** created by `install.sh` or the `services` stage:
-`ignis-web.service`, the browser front-end, installed separately with
-`scripts/install-web-service.sh` — see [below](#the-browser-front-end-optional).
+One more unit exists that a fresh install no longer creates:
+`ignis-handsfree.service`, the retired desktop wake-word listener. `install.sh` used
+to install and enable it, which meant re-running the installer un-retired it; it is
+now a manual rollback step (`scripts/install-handsfree.sh`) — see
+[below](#the-browser-front-end-now-the-primary-way-to-talk-to-ignis).
 
 ### Files
 
@@ -408,16 +410,16 @@ public ntfy topics are guessable by design.
 ### The browser front-end (now the primary way to talk to Ignis)
 
 `scripts/ignis-web.py` and the `web/` page are the primary way to talk to Ignis — a
-browser tab owns the microphone and speakers instead of PipeWire. **It is not part of
-`install.sh`.** The `venv` stage already installs its Python dependencies (`fastapi`,
-`uvicorn`, `websockets` are in `requirements/runtime.txt`), but the systemd unit is a
-separate, opt-in step on a fresh clone:
+browser tab owns the microphone and speakers instead of PipeWire. The `venv` stage
+installs its Python dependencies (`fastapi`, `uvicorn`, `websockets` are in
+`requirements/runtime.txt`) and the service stage installs the systemd unit, so a fresh
+clone gets it. To install or repair just the unit by hand:
 
 ```bash
 scripts/install-web-service.sh
 ```
 
-Running it is additive by itself — it does **not** touch or disable
+Running it does **not** touch or disable
 `ignis-handsfree.service` or the hotkeys. On this machine the always-on desktop listener
 (`ignis-handsfree.service`) has separately been retired (`disable`d and stopped,
 2026-08-07): the browser's own echo cancellation was the biggest open question in the

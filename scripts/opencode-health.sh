@@ -19,9 +19,16 @@ log() { printf '[%s] %s\n' "$(date '+%F %T')" "$1" >> "$LOG"; }
 # Rotate by rename, never truncate (ntfs3); one previous generation.
 [ "$(stat -c%s "$LOG" 2>/dev/null || echo 0)" -gt 2000000 ] && mv -f "$LOG" "$LOG.1" 2>/dev/null || true
 
-# Piggyback: reconcile zombie registry records every run (cheap; before
-# the early-exit restart paths so it always happens).
-bash /var/mnt/hdd/tts-amd/scripts/agent-registry.sh sweep 2>/dev/null || true
+# Piggyback: registry maintenance every run (cheap; before the early-exit
+# restart paths so it always happens). `maintain`, not `sweep` — the cadence
+# policy lives in agent-registry.sh, which runs the cheap sweep every pass
+# and gates the expensive prune to hourly by a stamp file.
+# 2026-08-07: this line said `sweep` and prune had therefore NEVER run in the
+# registry's lifetime — 116 records, the oldest 23 days past a 7-day cutoff.
+# validate-ignis.sh now asserts both that this line says `maintain` and that
+# no record on disk is older than the cutoff, so a scheduler that silently
+# stops fails the suite instead of rotting for another three weeks.
+bash /var/mnt/hdd/tts-amd/scripts/agent-registry.sh maintain 2>/dev/null || true
 
 ms="$(curl -sf -o /dev/null -w '%{time_total}' --max-time 5 \
       "http://localhost:${PORT}/global/health" 2>/dev/null \

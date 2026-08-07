@@ -100,9 +100,9 @@ If both LLM summarizer paths fail, `agentspeak` still speaks a canned fallback l
 rather than going silent — so total silence points at the gate, the lock, or the
 audio path, not at the summarizer.
 
-**8. The web server is running but no browser tab is open.** If you have installed
-`ignis-web.service` (`scripts/install-web-service.sh` — this is opt-in, not part of
-`install.sh`), `_speak_raw` tries it before anything else: it POSTs to
+**8. The web server is running but no browser tab is open.** With
+`ignis-web.service` installed (`install.sh`'s service stage, or
+`scripts/install-web-service.sh` by hand), `_speak_raw` tries it before anything else: it POSTs to
 `http://127.0.0.1:8787/speak` whenever the token file exists and the server answers its
 health check. With the server up and **no tab connected**, the utterance is dropped on
 purpose — page-gating is the point of the migration, and falling through to the PC
@@ -750,6 +750,36 @@ wedges your shell too.
 - The daemon log lives under `.voice/`, not beside the socket in `orpheus/`, because
   that is where the original wedge happened. The dead inode left behind by that
   incident is deliberately not touched; nothing references it.
+- **Temp files count too, and this one had already bitten.** A fixed
+  `<record>.tmp` shared by concurrent writers is the same pattern as a truncating
+  lock. `agent-registry.sh` used one until 2026-08-07 and the registry held two
+  155/158-byte **all-NUL** `.tmp` files, dated 2026-07-19 and 07-30, whose target
+  records never appeared — the inode's size committed, the data blocks did not,
+  and the `mv` never ran. Two sessions vanished, silently, weeks apart, with
+  nothing looking for the debris. Every temp path is now `<path>.$$.tmp`, and
+  `validate-ignis.sh` greps the script to keep it that way.
+
+### The panel says "N records could not be read"
+
+`ignis_agents.snapshot()` counts registry and job files that will not parse and
+the browser panel shows the number. It is a real count of real files — before
+2026-08-07 they were skipped in silence, which is how the two NUL files above
+went unnoticed for weeks.
+
+```bash
+scripts/agent-registry.sh doctor     # names the files, changes nothing
+cat .voice/agents/registry.log       # lock timeouts, quarantines, reaped marks
+scripts/agent-registry.sh prune      # quarantines them into registry-bad/
+```
+
+`prune` **moves** them to `.voice/agents/registry-bad/` rather than deleting —
+the broken file is the only evidence of how it got that way. The panel's count
+returns to zero once it has run, so the warning is loud enough to notice and
+clears itself. (The old `prune` deleted them: `jq -r '.updated // 0' || echo 0`
+made an unreadable record look infinitely old, so the one file that could
+explain a corruption was always the first thing destroyed.)
+
+Do **not** test-truncate one to investigate — see the rule above.
 
 **The real fix is to leave ntfs3.** See [MIGRATE-EXT4.md](../MIGRATE-EXT4.md): copy
 the tree to an ext4 or btrfs volume and keep the old path alive with a bind mount, so
@@ -835,21 +865,22 @@ Two consequences worth knowing:
 
 ## Nothing works after a reboot
 
-Hands-free is running but answers nothing; every LLM path fails; `speak` hangs
+The front-end is up but answers nothing; every LLM path fails; `speak` hangs
 starting Ollama.
 
 **Check the boot units first.** `ignis-voicestack.service` brings Ollama up at
-login with a 12 × 10 s retry loop, and hands-free orders itself after it:
+login with a 12 × 10 s retry loop, and `ignis-web` orders itself after it:
 
 ```bash
-systemctl --user status ignis-voicestack ignis-handsfree opencode-server ydotoold
+systemctl --user status ignis-voicestack ignis-web opencode-server ydotoold
 journalctl --user -u ignis-voicestack -n 50
 curl -s localhost:8000/api/version
 ```
 
-Note that hands-free declares `Wants=` (not `Requires=`) the voicestack, so it starts
-happily even when the stack failed — and then has no brain and no voice. A running
-`ignis-handsfree` process proves nothing on its own.
+Note that `ignis-web` declares `Wants=` (not `Requires=`) the voicestack, so it starts
+happily even when the stack failed — and then has no brain and no voice. A served page
+proves nothing on its own. (The retired `ignis-handsfree.service` had the same ordering
+and the same caveat.)
 
 **If the voicestack failed**, the usual causes are game mode still being on (above),
 the `tts-amd` container being stopped or exited, or podman not being ready yet at
@@ -858,7 +889,7 @@ login. Recover manually:
 ```bash
 bash <repo>/scripts/dbox.sh status
 bash <repo>/scripts/ollama.sh start
-systemctl --user restart ignis-voicestack ignis-handsfree
+systemctl --user restart ignis-voicestack ignis-web
 ```
 
 **And check the mic.** Warm reboots wedge the USB mic — see
@@ -1082,7 +1113,7 @@ journalctl --user -u ydotoold -n 50
 | `ignis --route "have claude fix the tests"` | The routing decision alone, with no action taken |
 | `OLLAMA_HOST=localhost:8000 ollama ps` | Which models are resident; both the smart model and the TTS model must appear after a speak |
 | `curl -s localhost:8000/api/tags` / `curl -s localhost:4096/global/health` | Ollama and the OpenCode server are answering |
-| `systemctl --user status opencode-server ignis-handsfree ignis-voicestack ydotoold` | The four units that must be up for hands-free operation |
+| `systemctl --user status opencode-server ignis-web ignis-voicestack ydotoold` | The four units that must be up for normal operation. (`ignis-handsfree` was retired 2026-08-07 and is expected to be `disabled`/`inactive` — see below) |
 | `sudo <repo>/scripts/fix-blue-mic.sh` | Prints the live capture peak before attempting anything — a fast hardware verdict |
 | `curl -s localhost:8787/healthz` | Whether the browser front-end is up and, in `sessions`, whether any tab is actually connected — the second number is the one that determines whether `_speak_raw`'s web sink will actually be heard |
 

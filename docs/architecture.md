@@ -132,7 +132,7 @@ which is almost certainly how the confusion started.
 | STT daemon (`transcribe.py serve`) | faster-whisper or Parakeet, CPU int8, plus hotword biasing and vocabulary correction | **container** | `orpheus/.stt.sock` (mode 0777 so host and container both reach it) | lazily by `./transcribe`, serialized behind `flock` on `.voice/stt-spawn.lock` | All transcription. Cold start genuinely can take two minutes |
 | `opencode serve` | Shared OpenCode server; the only route to the cloud fallback model | host, systemd user unit | `127.0.0.1:4096` | `opencode-server.service` | Cloud fallback for clarify/status/chat, `ignisify`, and the nightly dream's primary author |
 | `ignis --handsfree` | Always-on VAD + wake-word + conversation loop | host (runs the container-built venv python) | none; client of `.stt.sock` | `ignis-handsfree.service` | Hands-free entirely. The Meta+Alt+I push-to-talk hotkey still works |
-| `ignis-web.py` | Browser front-end server: session registry, presence gate, VAD segmentation (`scripts/ignis_segment.py`), speech queue, and the client for both daemon sockets that the browser actually talks to | **host** (runs the same container-built venv python `ignis-handsfree.py` uses) | `127.0.0.1:8787` — never `0.0.0.0` | `scripts/install-web-service.sh` → `ignis-web.service`; **not** wired into `install.sh`, so a fresh clone does not get it automatically | The browser front-end entirely. `ignis-handsfree.service`, the hotkeys, and every CLI path are unaffected — see [§6](#6-the-listen-paths-hands-free-and-the-browser) |
+| `ignis-web.py` | Browser front-end server: session registry, presence gate, VAD segmentation (`scripts/ignis_segment.py`), speech queue, and the client for both daemon sockets that the browser actually talks to | **host** (runs the same container-built venv python `ignis-handsfree.py` uses) | `127.0.0.1:8787` — never `0.0.0.0` | `scripts/install-web-service.sh` → `ignis-web.service`, run by `install.sh`'s service stage | The browser front-end entirely. The hotkeys and every CLI path are unaffected — see [§6](#6-the-listen-paths-hands-free-and-the-browser) |
 | `ydotoold` | uinput virtual keyboard daemon | host, systemd user unit | `/run/user/<uid>/.ydotool_socket` | `ydotoold.service` | `listen --type`, i.e. the Meta+Alt+V dictation hotkey, silently does nothing |
 | `tts-amd` container | Ubuntu 22.04 distrobox with `/dev/kfd` and `/dev/dri` passed through and the repo bind-mounted at the same path | podman | — | `scripts/dbox.sh` (auto-creates and auto-starts) | Both audio daemons; anything GPU-side in Python |
 | `ignis-voicestack.service` | One-shot bring-up: retries `ollama.sh start` twelve times while podman and the network settle | host, systemd user unit | — | enabled at login | The stack needs a manual `scripts/ollama.sh start` after every reboot |
@@ -419,9 +419,12 @@ multi-tab handling has no way for a demoted (read-only) tab to show itself as su
 UI; a reminder or job completion with no tab open is simply dropped, not queued for the
 next connect; and closing the last tab does not free the ~14 GB of VRAM the voice models
 hold, because model unload on disconnect isn't implemented. `scripts/install-web-service.sh`
-installs `ignis-web.service` — idempotent and purely additive, it does not touch
-`ignis-handsfree.service` — but it is **not** wired into `install.sh`, so a fresh clone
-does not get the web front-end without running it by hand.
+installs `ignis-web.service` — idempotent, and it does not touch
+`ignis-handsfree.service` either way. `install.sh`'s service stage runs it, so a fresh
+clone gets the browser front-end; that slot used to install the hands-free listener,
+which meant re-running the installer un-retired a daemon that had been deliberately
+stopped. Rolling back to the desktop listener is now the manual step
+(`scripts/install-handsfree.sh`), which is the right way round.
 
 ### The hands-free loop
 

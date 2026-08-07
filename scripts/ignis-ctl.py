@@ -52,7 +52,14 @@ VOICE = os.path.join(REPO, ".voice")
 # "delete stale branches with full permissions" got resurrected by the
 # clarifier from history when akhil said "yes, please proceed").
 AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
-REG_DIR = os.path.join(VOICE, "agents", "registry")
+# The registry is machine-wide, so it does NOT follow IGNIS_AGENTS_DIR — the
+# hooks that write it know only the real path. IGNIS_REGISTRY_ROOT moves it
+# anyway, and is the same variable agent-registry.sh and ignis_agents.py
+# read: without one name for this, a validation run would point the writer
+# at a scratch directory and leave the readers asserting on the live one.
+REG_DIR = os.path.join(
+    os.environ.get("IGNIS_REGISTRY_ROOT", os.path.join(VOICE, "agents")),
+    "registry")
 JOBS_DIR = os.path.join(AGENTS_DIR, "jobs")
 PROJECTS_FILE = os.path.expanduser("~/.config/voicemode/projects")
 LOG = os.path.join(VOICE, "ignis.log")
@@ -680,17 +687,26 @@ def get_focus(max_age=2700):
     return None
 
 
-def clarify(text, pending=None):
-    """Repair STT damage with context via GLM turbo; ask when genuinely unclear.
+def clarify_parts(text, pending=None):
+    """Everything clarify() sends to the model, as a list of blocks.
 
-    Returns {"command": "..."} (possibly unchanged) or {"question": "..."}.
-    Fails open: any error means the raw text passes through untouched."""
+    Split out from clarify() so the contents of that prompt can be ASSERTED
+    ON without an LLM round trip. This prompt is the widest thing Ignis says
+    to a cloud model on an ordinary voice command — every project name, every
+    task, every session — which is exactly why a privacy filter missing from
+    it (as one was, until 2026-08-07) is worth a test rather than a reading."""
     parts = ["You clean up voice commands for Ignis, a controller of coding "
              "agents. The text comes from speech-to-text and may contain "
              "mis-recognized words. Use the context to correct it.",
              "Known agents: claude, opencode (often misheard: 'clod', 'cloud "
              "code', 'open cold').",
-             "Known projects: " + ", ".join(sorted(load_projects().keys()))]
+             # skip_private: this list goes to a cloud model. A project whose
+             # only appearance on this machine is a private session should
+             # not have its name leave with it — closing the same hole the
+             # session list below had. One named in the projects file is
+             # exempt: configuring it is the statement that it is knowable.
+             "Known projects: "
+             + ", ".join(sorted(load_projects(skip_private=True).keys()))]
     jobs = load_jobs()[:5]
     if jobs:
         parts.append("Current tasks (codename = task number): " + "; ".join(
@@ -704,9 +720,16 @@ def clarify(text, pending=None):
                      "(\"promto\" -> Prompto, \"gladio\" -> Gladiolus) and "
                      "resolve them to the task number in the output command "
                      "(\"what did Prompto say\" -> \"what did task 3 say\").")
-    active = [s for s in load_registry()
-              if s.get("kind") == "claude" and s.get("session_id")
-              and time.time() - s.get("updated", 0) < 12 * 3600]
+    # The one reader that was missed when private sessions landed (a2852f1):
+    # this built the routing prompt straight from load_registry(), so a
+    # private session's project directory and status went out to the cloud
+    # model on every single voice command — the exact thing "keep your hands
+    # off this one" is asking not to happen. _live_sessions is the filter
+    # gather_status_facts, do_read and do_send already share, and it also
+    # drops Ignis's OWN job sessions, which have no business in a list the
+    # model is told the user "can relay instructions to" when they are
+    # already described as tasks eight lines above.
+    active = _live_sessions(private=False)[:5]
     if active:
         parts.append(
             "Active agent sessions (separate from tasks; the user can relay "
@@ -714,7 +737,7 @@ def clarify(text, pending=None):
             + "; ".join("claude session in %s (%s)"
                         % (os.path.basename((s.get("dir") or "").rstrip("/"))
                            or "?", s.get("status", "?"))
-                        for s in active[:5]))
+                        for s in active))
     lt = ignis_memory.render_long_term()
     if lt:
         parts.append("Ignis's long-term memory (background knowledge about "
@@ -784,6 +807,15 @@ def clarify(text, pending=None):
                      "The user's answer follows — produce the final combined "
                      "command." % (pending["question"], pending["original"]))
     parts.append('Voice text: "%s"' % text)
+    return parts
+
+
+def clarify(text, pending=None):
+    """Repair STT damage with context via GLM turbo; ask when genuinely unclear.
+
+    Returns {"command": "..."} (possibly unchanged) or {"question": "..."}.
+    Fails open: any error means the raw text passes through untouched."""
+    parts = clarify_parts(text, pending)
     schema = {"type": "object",
               "properties": {"command": {"type": "string"},
                              "question": {"type": "string"},
@@ -912,9 +944,15 @@ def job_path(jid):
 def save_job(job):
     os.makedirs(JOBS_DIR, exist_ok=True)
     p = job_path(job["id"])
-    with open(p + ".tmp", "w") as f:
+    # Per-process tmp name, same rule as agent-registry.sh: a fixed "<p>.tmp"
+    # means two writers for one job open the same path with O_TRUNC, which on
+    # this ntfs3 disk is the pattern that leaves a sized-but-empty file behind
+    # (two of them are sitting in .voice/agents/registry/ from July). Job
+    # records have several writers — ignis-job.sh, do_stop, the confirm path.
+    tmp = "%s.%d.tmp" % (p, os.getpid())
+    with open(tmp, "w") as f:
         json.dump(job, f, indent=1)
-    os.replace(p + ".tmp", p)
+    os.replace(tmp, p)
     return p
 
 
@@ -928,8 +966,21 @@ def norm(s):
     return re.sub(r"[^a-z0-9 ]", " ", (s or "").lower()).split()
 
 
-def load_projects():
+def load_projects(skip_private=False):
+    """name -> dir, from the projects file plus wherever agents have worked.
+
+    `skip_private` drops names LEARNED only from a private session's record.
+    A project the user configured explicitly always survives: naming it in
+    ~/.config/voicemode/projects is itself the statement that it is fine to
+    know about. This matters for exactly one caller — the clarify prompt,
+    which ships this dict to a cloud model — and it is deliberately not the
+    default, because resolve_project() uses the same dict to turn a spoken
+    name into a directory. Filtering there would mean marking a session
+    private silently broke "dispatch to that project", which is a
+    functional regression nobody asked for and would be baffling to debug.
+    The leak is what leaves the machine, not what the dict contains."""
     projects = {}  # name -> dir
+    configured = set()
     if os.path.isfile(PROJECTS_FILE):
         for line in open(PROJECTS_FILE):
             line = line.strip()
@@ -937,9 +988,27 @@ def load_projects():
                 name, d = line.split("\t", 1)
                 if os.path.isdir(d):
                     projects[name] = d
-    # Learn from wherever agents have been seen working.
-    for rec in load_registry() + load_jobs():
+                    configured.add(name)
+    # Learn from wherever agents have been seen working. Jobs are handled
+    # separately from registry records and are never filtered: a job is a
+    # task Ignis dispatched himself, it carries no `kind`, and is_private
+    # now fails closed — so asking it about a job record would answer "yes"
+    # for every one of them and quietly empty the list.
+    marks = ignis_agents.load_private() if skip_private else set()
+    for rec in load_registry():
         d = rec.get("dir", "")
+        if not d or not os.path.isdir(d):
+            continue
+        name = os.path.basename(d.rstrip("/"))
+        # A project seen in a private session AND a public one survives:
+        # skipping a record never removes a name another record supplies.
+        if (skip_private and name not in configured
+                and ignis_agents.is_private(rec.get("kind"),
+                                            rec.get("session_id"), marks)):
+            continue
+        projects.setdefault(name, d)
+    for job in load_jobs():
+        d = job.get("dir", "")
         if d and os.path.isdir(d):
             projects.setdefault(os.path.basename(d.rstrip("/")), d)
     return projects
@@ -1707,12 +1776,32 @@ def do_diff(intent):
     return "%s: %s." % (label, ". ".join(bits))
 
 
-def do_stop(intent):
-    job = resolve_job_target(intent.get("target"))
-    if job is None:
-        return canned("I have no tasks on record.",
-                      "My books are empty — no tasks to speak of.")
-    set_focus(job["id"])
+def load_job_exact(job_id):
+    """One job by its literal id, or None. No fuzzy matching, ever.
+
+    resolve_job_target() exists to interpret SPEECH: it takes "the clock
+    task", scores it against project names, and falls through to
+    `scored[0][1]` — an arbitrary job — when nothing matches, because
+    answering a voice command with the most plausible guess is better than
+    answering it with silence. A CLICK has none of that ambiguity to
+    resolve, and the same fallback that helps a spoken command would mean a
+    button labelled "stop task 7" stopping task 4 whenever task 7's record
+    had just been retired. Callers that came from a UI use this."""
+    try:
+        jid = int(job_id)
+    except (TypeError, ValueError):
+        return None
+    try:
+        with open(job_path(jid)) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def stop_job_record(job):
+    """Kill one job's process group and record the outcome. Shared by the
+    spoken `do_stop` and the panel's exact-id verb so there is one place
+    that knows how a task is stopped."""
     if job.get("status") != "running" or not job.get("pid"):
         return "%s is not running — nothing to stop." % job_label(job)
     try:
@@ -1730,6 +1819,33 @@ def do_stop(intent):
     job["updated"] = int(time.time())
     save_job(job)
     return "Done. %s has been stopped." % job_label(job)
+
+
+def do_stop_id(job_id):
+    """`stop-job-id <n>` — the panel's stop button. Exact, or nothing."""
+    job = load_job_exact(job_id)
+    if job is None:
+        return "There is no task %s on record." % job_id
+    set_focus(job["id"])
+    return stop_job_record(job)
+
+
+def do_focus_id(job_id):
+    """`focus-job <n>` — what vague references resolve to from here on."""
+    job = load_job_exact(job_id)
+    if job is None:
+        return "There is no task %s on record." % job_id
+    set_focus(job["id"])
+    return "Focus is on %s." % job_label(job)
+
+
+def do_stop(intent):
+    job = resolve_job_target(intent.get("target"))
+    if job is None:
+        return canned("I have no tasks on record.",
+                      "My books are empty — no tasks to speak of.")
+    set_focus(job["id"])
+    return stop_job_record(job)
 
 
 def fuzzy_age(seconds):
@@ -2175,6 +2291,12 @@ def main(argv):
         print(json.dumps(route(" ".join(args))))
     elif cmd == "clarify":
         print(json.dumps(clarify(" ".join(args))))
+    elif cmd == "clarify-prompt":
+        # Debug/validation: exactly what clarify would send, with no LLM call.
+        # `clarify-omits-private` asserts on this rather than on a model's
+        # reply, which would be flaky and would not prove anything about what
+        # left the machine.
+        print("\n\n".join(clarify_parts(" ".join(args))))
     elif cmd == "resolve":
         j = resolve_job_target(" ".join(args) or None)
         print(json.dumps({"job_id": j["id"] if j else None}))
@@ -2197,6 +2319,12 @@ def main(argv):
                            "instruction": opts.get("instruction")}))
     elif cmd == "stop-job":
         print(do_stop({"intent": "stop", "target": args[0] if args else None}))
+    elif cmd == "stop-job-id":
+        # The panel's stop button. Exact id, never the fuzzy resolver — see
+        # load_job_exact. Not an intent, so route() can never produce it.
+        print(do_stop_id(args[0] if args else ""))
+    elif cmd == "focus-job":
+        print(do_focus_id(args[0] if args else ""))
     elif cmd == "diff":
         print(do_diff({"intent": "diff", "target": args[0] if args else None}))
     elif cmd == "undo":

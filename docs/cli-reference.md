@@ -301,13 +301,15 @@ The only command here that does not depend on the repo path.
 
 The master controller. Routes freely-phrased spoken commands to intents — status
 reports, dispatching work to coding agents, follow-ups, reminders, memory. Bound to
-**Meta+Alt+I** by the installer, and normally running as the hands-free service.
+**Meta+Alt+I** by the installer. Normally it is reached through the browser
+front-end, which calls the same controller; the REPL and `--once` below are the
+direct routes.
 
 ```bash
 ignis                                    # voice REPL
 ignis --once "status report"             # one command — best for testing
 ignis --route "have claude fix the tests" # show the routing decision, do nothing
-ignis --handsfree                        # wake-word daemon in the foreground
+ignis --handsfree                        # wake-word daemon (RETIRED — see below)
 ```
 
 Only `$1` is inspected, so these are mutually exclusive:
@@ -320,7 +322,7 @@ Only `$1` is inspected, so these are mutually exclusive:
 | `--route "<text>"` | Print the routing decision without acting |
 | `--toggle` | Hotkey mode — `listen --toggle --notify --exec "ignis --handle"` |
 | `--handle "<text>"` | Internal: handle text, log to `.voice/ignis.log`, notify, always exit 0 |
-| `--handsfree` | Run the wake-word + VAD loop in the foreground |
+| `--handsfree` | Run the wake-word + VAD loop in the foreground — **retired 2026-08-07**, superseded by the browser front-end. `install.sh` no longer installs `ignis-handsfree.service`; the code and `scripts/install-handsfree.sh` remain for a manual rollback |
 | `--dream` | Nightly memory consolidation pass |
 | `--memory` | Print the current memory block |
 | `--recall "<query>"` | Query long-term memory |
@@ -338,6 +340,7 @@ tagged `private`, so your own board stays complete.
 ignis private on       # from inside the session — no arguments needed
 ignis private          # report the current state
 ignis private off      # hand it back to him
+ignis private list     # every marked session on the machine, from anywhere
 IGNIS_PRIVATE=1 claude # or start marked, from the first turn
 ```
 
@@ -348,8 +351,22 @@ marked by launching with `IGNIS_PRIVATE=1`, which the voice plugin picks up.
 
 Marking is **retroactive**: whatever the session already said is deleted from its
 registry record, and any instruction queued for it but not yet delivered is withdrawn.
+Since 2026-08-07 it is also enforced in the *writer*: `agent-registry.sh upsert` keeps
+an allowlist (`dir`, `status`) for a marked session, so a hook that checked the mark a
+microsecond before it appeared cannot put the text back afterwards — and a field added
+next year is private-safe without anyone remembering to think about it.
+
 The mark itself is durable — it lives outside the record, so neither `prune` nor
-`sweep` can clear it, and only `private off` will.
+`sweep` can clear it, and only `private off` will. `private-reap` eventually retires a
+mark whose session is gone, but only when two independent clocks agree: no record in
+`registry/` **or** `retired/`, and the mark itself older than `PRIV_KEEP_D` (90 days).
+Getting that wrong is the worst bug this could have — a mark dropped a moment early
+turns a session you asked him to leave alone back into one he speaks for — and the
+asymmetry is total, since an extra empty file costs nothing.
+
+`ignis private list` was added because the marks were otherwise **write-only**: you
+could set one from inside a session and read it back from nowhere. You can also toggle
+privacy from the browser panel's row actions, which is where you usually think of it.
 
 It sets `LISTEN_NAME=ignis` for its own recordings so they do not collide with plain
 dictation. The intents themselves live in `scripts/ignis-ctl.py`; memory in

@@ -592,7 +592,7 @@ stage_services() {
     say "    - Claude Code hooks in ~/.claude/settings.json (backed up first)"
     say "    - an OpenCode plugin symlink in ~/.config/opencode/plugin/"
     say "    - systemd user units: ydotoold, opencode-server, opencode-health.timer,"
-    say "      ignis-voicestack, ignis-handsfree, ignis-dream.timer, ignis-bench.timer"
+    say "      ignis-voicestack, ignis-web, ignis-dream.timer, ignis-bench.timer"
     say "    - KDE global shortcuts Meta+Alt+V and Meta+Alt+I"
     say ""
     confirm "Proceed?" || { warn "skipped host integrations"; return 0; }
@@ -602,10 +602,11 @@ stage_services() {
     run mkdir -p "${HOME}/.config/systemd/user"
 
     # Order matters, and each constraint is load-bearing:
-    #  - voicestack before handsfree: the handsfree unit declares Wants=/After= it.
+    #  - voicestack before the web server: the ignis-web unit declares
+    #    Wants=/After= it.
     #  - opencode-server before anything that calls llm.sh, or ensure_opencode
     #    nohups an unsupervised twin that fights the unit for port 4096.
-    #  - voice before handsfree: handsfree assumes the voicemode flag and the
+    #  - voice before the web server: it assumes the voicemode flag and the
     #    .voice/agents state dirs already exist.
     #  - bench last: it exercises every other piece, so installing it earlier
     #    just produces failing hourly runs.
@@ -618,8 +619,14 @@ stage_services() {
     step "  hooks, plugin, ydotoold, hotkeys"
     run bash "${REPO_DIR}/scripts/install-voice.sh"
 
-    step "  ignis-handsfree.service"
-    run bash "${REPO_DIR}/scripts/install-handsfree.sh"
+    # The browser front-end, which replaced the always-on desktop listener on
+    # 2026-08-07. This slot used to install and `enable --now`
+    # ignis-handsfree.service, which meant re-running the installer — the
+    # documented way to repair a partial install — silently un-retired the
+    # daemon that had been deliberately stopped. install-handsfree.sh is still
+    # on disk for a manual rollback; it is simply no longer automatic.
+    step "  ignis-web.service"
+    run bash "${REPO_DIR}/scripts/install-web-service.sh"
 
     step "  ignis-dream.timer"
     run bash "${REPO_DIR}/scripts/install-dream-timer.sh"

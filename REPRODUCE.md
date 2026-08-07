@@ -10,9 +10,16 @@
 > rest is kept as the manual, step-by-step account of the same install.
 
 Everything needed to rebuild the complete project — Orpheus TTS with the
-Ignis fine-tuned voice, local STT, the hands-free wake-word loop, the
-Ignis master controller, and all coding-agent integrations — on a fresh
+Ignis fine-tuned voice, local STT, the browser front-end, the Ignis
+master controller, and all coding-agent integrations — on a fresh
 machine, starting from `git clone`.
+
+> The always-on desktop wake-word loop (`ignis-handsfree.service`) was
+> **retired 2026-08-07**, superseded by the browser front-end. Its code
+> and `scripts/install-handsfree.sh` are still in the tree for a manual
+> rollback, and this document still records its steps as that rollback
+> path — but `install.sh` no longer installs it, and a fresh machine
+> should not need it.
 
 Read §1 first: two classes of things are **not in git** and are gone
 forever if the original machine dies without a backup.
@@ -155,8 +162,10 @@ Ignis's voice (Ollama token generation → SNAC decode → paplay).
                                       #   ~/.config/voicemode/projects seed, voicemode on
 ./scripts/install-opencode-service.sh # opencode-server.service (port 4096) + health timer
 ./scripts/install-voicestack-service.sh # ignis-voicestack.service: ollama at boot
-./scripts/install-handsfree.sh        # ignis-handsfree.service (wake word + VAD loop,
-                                      #   echo-cancel barge-in; ordered after voicestack)
+./scripts/install-web-service.sh      # ignis-web.service (browser front-end on
+                                      #   127.0.0.1:8787; ordered after voicestack)
+#./scripts/install-handsfree.sh       # ROLLBACK ONLY — the retired wake-word + VAD
+                                      #   loop. Not part of a fresh install.
 ./scripts/install-dream-timer.sh      # ignis-dream.timer (03:30 nightly memory consolidation)
 ./scripts/install-bench-timer.sh      # ignis-bench.timer (hourly latency tripwire; install
                                       #   LAST — it exercises everything above)
@@ -229,16 +238,18 @@ echo "ignis-$(openssl rand -hex 8)" > ~/.config/voicemode/ntfy-topic
                                       #   STT 0.6s · clarify ~1.4s · route 1.1s · ack 0.6s
                                       #   status e2e ~2-3.5s · chat e2e ~4s · recall 0.02s
                                       #   TTS first-chunk 0.8s (resident) · cloud ref ~4s
-systemctl --user status opencode-server ignis-handsfree ydotoold
+systemctl --user status opencode-server ignis-web ydotoold
 ```
 
-Then say "Ignis, status report" out loud.
+Then open `http://127.0.0.1:8787/`, click Connect, and say "Ignis,
+status report" out loud.
 
 **Boot note**: `ignis-voicestack.service` (installed above) brings
-ollama up at login with retries, and hands-free orders itself
+ollama up at login with retries, and `ignis-web` orders itself
 after it — reboots need no manual steps. **Warm reboots wedge the Blue
-mic** (no power cut; see §2): hands-free will log "mic delivers NO
-frames" and push a phone alert — replug the cable at the mic end.
+mic** (no power cut; see §2) — replug the cable at the mic end. The
+browser reports a dead mic itself; the retired hands-free loop used to
+log "mic delivers NO frames" and push a phone alert.
 
 ---
 
@@ -274,7 +285,8 @@ before deployment.
 | SNAC decode daemon (`orpheus/.snac.sock`) | container | lazily by `_speak_raw` |
 | STT daemon (`orpheus/.stt.sock`, faster-whisper small, CPU int8) | container | lazily by `./transcribe` (flock-serialized) |
 | opencode server, port 4096 | host, systemd user | `opencode-server.service` (auto) |
-| Hands-free wake loop | host, systemd user | `ignis-handsfree.service` (auto) |
+| Browser front-end, port 8787 | host, systemd user | `ignis-web.service` (auto) |
+| Hands-free wake loop | host, systemd user | `ignis-handsfree.service` — **retired 2026-08-07**, rollback only |
 | Nightly memory dream, 03:30 | host, systemd user | `ignis-dream.timer` (auto) |
 | Claude Code hooks → speech/registry/relay | host | `~/.claude/settings.json` (installed once) |
 | OpenCode plugin → speech/registry | host | `~/.config/opencode/plugin/voice.js` symlink |

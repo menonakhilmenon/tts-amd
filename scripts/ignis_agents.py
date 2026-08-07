@@ -21,6 +21,8 @@ Standalone check (prints the snapshot the page would get):
 
     .venv/bin/python scripts/ignis_agents.py
 """
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -33,12 +35,22 @@ VOICE = os.path.join(REPO, ".voice")
 # redirects the mutable job state for sandboxed validation runs, while the
 # registry is machine-wide and written by hooks that know only the real path.
 AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
-REG_DIR = os.path.join(VOICE, "agents", "registry")
+# IGNIS_REGISTRY_ROOT moves the machine-wide half too — the registry, the
+# privacy marks, the locks. It is the same variable agent-registry.sh reads,
+# and it exists so the validation suite can exercise locking and pruning
+# against a scratch directory rather than the live registry. A hook must
+# never set it; the default is the only value that is ever right in anger.
+REG_ROOT = os.environ.get("IGNIS_REGISTRY_ROOT", os.path.join(VOICE, "agents"))
+REG_DIR = os.path.join(REG_ROOT, "registry")
 # Privacy marks are machine-wide for the same reason the registry is: they are
 # written by hooks that know only the real path.
-PRIVATE_DIR = os.path.join(VOICE, "agents", "private")
+PRIVATE_DIR = os.path.join(REG_ROOT, "private")
+LOCK_DIR = os.path.join(REG_ROOT, "locks")
 JOBS_DIR = os.path.join(AGENTS_DIR, "jobs")
 FOCUS_FILE = os.path.join(AGENTS_DIR, "focus.json")
+# Where agent-registry.sh explains itself. Read by nothing here; named so the
+# panel's "unreadable" count has somewhere to point.
+ERR_LOG = os.path.join(REG_ROOT, "registry.log")
 
 JOB_RE = re.compile(r"job-\d+\.json")
 
@@ -60,6 +72,9 @@ SESSION_ORDER = {"needs_input": 0, "running": 1, "idle": 2}
 
 JOB_MAX = 12
 SESSION_MAX = 12
+# How many of a folded group's sessions the panel can expand to. Past this
+# the group is a number again, which is the honest thing for it to be.
+MEMBERS_MAX = 8
 # Enough to tell two tasks apart at a glance; the full text is one voice
 # command away ("what did Locke say"), and every extra kilobyte here is
 # broadcast to every open tab on every change.
@@ -69,18 +84,40 @@ MESSAGE_CHARS = 240
 
 # ------------------------------------------------------------------ readers
 
-def load_registry(reg_dir=None):
-    """Every session record the hooks and the OpenCode plugin have written."""
+def _valid_record(rec):
+    """A record we can act on: an object that names its own session.
+
+    A record missing `kind` or `session_id` cannot be matched against a
+    privacy mark, addressed, or grouped — it is debris wearing a JSON hat.
+    Checked BEFORE is_private, which now fails closed and would otherwise
+    flag every nameless record as private and give each one its own row on
+    the panel: noisiest exactly when things are already broken."""
+    return isinstance(rec, dict) and rec.get("kind") and rec.get("session_id")
+
+
+def load_registry(reg_dir=None, bad=None):
+    """Every session record the hooks and the OpenCode plugin have written.
+
+    `bad` is an optional list that collects the paths of records that would
+    not parse. Unreadable records are still skipped rather than raised — one
+    corrupt file must never blank the panel — but since 2026-08-07 they are
+    COUNTED rather than silently dropped: two all-NUL .tmp files sat in the
+    registry for weeks, their sessions simply absent, with no signal
+    anywhere that anything had been lost."""
     out = []
     reg_dir = reg_dir or REG_DIR
     if os.path.isdir(reg_dir):
         for f in os.listdir(reg_dir):
             if f.endswith(".json"):
-                try:
-                    with open(os.path.join(reg_dir, f)) as fh:
-                        out.append(json.load(fh))
-                except Exception:
-                    pass                 # half-written or hand-edited record
+                path = os.path.join(reg_dir, f)
+                rec = _read_json(path, bad)
+                if rec is None:
+                    continue
+                if not _valid_record(rec):
+                    if bad is not None:
+                        bad.append(path)
+                    continue
+                out.append(rec)
     return out
 
 
@@ -115,12 +152,23 @@ def load_private(priv_dir=None):
 
 def is_private(kind, session_id, marks=None):
     """Whether one session carries the hands-off mark. `marks` is the result
-    of load_private(), passed in when checking many sessions in a row."""
-    if not session_id:
-        return False
+    of load_private(), passed in when checking many sessions in a row.
+
+    Fails CLOSED. A session we cannot NAME cannot be matched against a mark,
+    so we cannot show that the user did not mark it — and everything gated on
+    this answer is an act ON the session: quote its text, read it aloud, put
+    its project name in a prompt to a cloud model, relay an instruction into
+    it. Every one of those is the wrong thing to do to a session that cannot
+    be identified. Before 2026-08-07 this returned False for a missing
+    session_id, and built the key as "-<sid>" for a missing kind so that a
+    kind-less record matched no mark and was silently public: two ways to
+    answer "not private" to a question we had no business answering at all.
+    """
+    if not kind or not session_id:
+        return True
     if marks is None:
         marks = load_private()
-    return "%s-%s" % (kind or "", str(session_id).replace("/", "_")) in marks
+    return "%s-%s" % (kind, str(session_id).replace("/", "_")) in marks
 
 
 def load_focus(path=None):
@@ -196,12 +244,63 @@ def _fresh_files(dirpath, cutoff, suffix=".json"):
     return out
 
 
-def _read_json(path):
+def _read_json(path, bad=None):
+    """Parse one record, or None. `bad` collects what would not parse.
+
+    Readers take NO lock, deliberately: every write in agent-registry.sh is
+    tmp+rename and rename is atomic, so a reader sees the old file whole or
+    the new one whole. There is nothing to synchronise with."""
     try:
         with open(path) as fh:
             return json.load(fh)
-    except Exception:
+    except (OSError, ValueError):
+        if bad is not None:
+            bad.append(path)
         return None
+    except Exception:
+        if bad is not None:
+            bad.append(path)
+        return None
+
+
+@contextlib.contextmanager
+def record_lock(kind, session_id, timeout=2.0):
+    """The registry write lock for one record, as agent-registry.sh takes it.
+
+    NOTHING IN THIS MODULE USES IT, and that is not an oversight — readers
+    need no lock (see _read_json). It is here so the protocol is written down
+    in both languages, and so the validation suite can hold the lock from
+    Python and prove the bash side blocks against it.
+
+    If you ever write a Python writer, the contract is: this exact sidecar
+    path, opened in APPEND mode — never "w", which is an O_TRUNC, and on this
+    ntfs3 disk a truncate racing another truncate is what wedged five daemons
+    in D-state on 2026-07-18 — one record at a time, never two locks held at
+    once, and always a timeout. On timeout, decide deliberately whether to
+    proceed unlocked (what `upsert` does, because a stalled hook stalls a
+    Claude Code session) or to give up (what maintenance does)."""
+    os.makedirs(LOCK_DIR, exist_ok=True)
+    path = os.path.join(LOCK_DIR, "%s-%s.lock"
+                        % (kind, str(session_id).replace("/", "_")))
+    fh = open(path, "a")
+    deadline = time.time() + timeout
+    got = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield got
+    finally:
+        if got:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
 
 
 # ----------------------------------------------------------------- snapshot
@@ -210,16 +309,19 @@ def snapshot(now=None):
     """The agent overview, JSON-ready.
 
     {"ts", "jobs": [...], "sessions": [...], "counts": {...},
-     "hidden": {"jobs": n, "sessions": n}}
+     "hidden": {"jobs": n, "sessions": n}, "invalid": n}
     """
     now = now or time.time()
     focus = load_focus()
+    # Per-call, not module-global: this runs every few seconds for the life
+    # of the server, and a global accumulator would only ever grow.
+    bad = []
 
     jobs = []
     for path in _fresh_files(JOBS_DIR, now - JOB_DONE_WINDOW - 86400):
         if not JOB_RE.fullmatch(os.path.basename(path)):
             continue
-        j = _read_json(path)
+        j = _read_json(path, bad)
         if j is not None:
             jobs.append(j)
 
@@ -257,8 +359,11 @@ def snapshot(now=None):
     marks = load_private()
     sessions, groups, hidden_sessions = [], {}, 0
     for path in _fresh_files(REG_DIR, oldest):
-        s = _read_json(path)
+        s = _read_json(path, bad)
         if s is None:
+            continue
+        if not _valid_record(s):
+            bad.append(path)
             continue
         status = s.get("status") or "?"
         updated = s.get("updated") or 0
@@ -298,11 +403,21 @@ def snapshot(now=None):
         elif key in groups:
             g = groups[key]
             g["count"] += 1
+            # Who is actually in the group. A folded row used to be a dead
+            # end: it said "×4" and there was no way, from the panel or
+            # anywhere else, to reach the other three — so a row action on
+            # one of them was impossible to express. Ids and timestamps only
+            # (no text), capped, so an eight-session project costs a few
+            # hundred bytes on a broadcast that only fires when something
+            # actually changed.
+            if len(g["members"]) < MEMBERS_MAX:
+                g["members"].append({"id": row["id"], "updated": updated})
             if updated > g["updated"]:        # the group wears its newest face
                 g.update({"id": row["id"], "updated": updated,
                           "last_message": row["last_message"],
                           "dir": row["dir"]})
         else:
+            row["members"] = [{"id": row["id"], "updated": updated}]
             groups[key] = row
             sessions.append(row)
     sessions.sort(key=lambda s: (SESSION_ORDER.get(s["status"], 3),
@@ -325,7 +440,16 @@ def snapshot(now=None):
     }
     return {"ts": int(now), "jobs": shown_jobs, "sessions": sessions,
             "counts": counts,
-            "hidden": {"jobs": hidden_jobs, "sessions": hidden_sessions}}
+            "hidden": {"jobs": hidden_jobs, "sessions": hidden_sessions},
+            # Files that would not parse this tick. A NUMBER, never the
+            # contents and never a row each: the panel is glanceable, and a
+            # permanently broken record must not permanently shout. It is
+            # inside the watcher's digest (ignis-web.py hashes everything but
+            # `ts`), so corruption appearing or clearing broadcasts for free,
+            # and `agent-registry.sh prune` quarantines the file — so the
+            # count returns to zero on its own. Loud enough to notice,
+            # transient by construction.
+            "invalid": len(bad)}
 
 
 if __name__ == "__main__":

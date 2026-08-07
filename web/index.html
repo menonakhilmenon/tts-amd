@@ -229,6 +229,55 @@ main {
 .agent-inert .agent-flag { color: var(--fg-faint); }
 .agents-empty, .agents-more { font-size: 12px; color: var(--fg-faint); }
 .agents-more { margin-top: 6px; }
+/* A clickable footer line — "3 sessions, show them", "12 older records
+   hidden". Looks like the text it replaces until you point at it. */
+.agents-more.is-link { cursor: pointer; text-decoration: underline dotted; }
+.agents-more.is-link:hover { color: var(--fg); }
+/* Corruption. One line, muted, and gone again as soon as `prune` has
+   quarantined the file — loud enough to notice, never loud enough to nag. */
+.agents-bad { font-size: 12px; color: var(--warn); margin-top: 6px; opacity: .85; }
+
+/* ---------- row actions ---------- */
+/* The row itself stays exactly what it was: a button that addresses the
+   composer. Actions live in a SIBLING strip, because a control inside a
+   <button> is invalid HTML and because the board must still read as a board
+   — they stay invisible until you point at the row or tab into it. They are
+   never display:none, so they remain reachable by keyboard. */
+.agent-wrap { border-radius: 8px; }
+/* A row with no actions is still a bare .agent (a finished task offers
+   nothing to do), so all four adjacencies need the separator, not just
+   wrapper-to-wrapper. */
+.agent-wrap + .agent-wrap,
+.agent-wrap + .agent,
+.agent + .agent-wrap { border-top: 1px solid rgba(128,128,128,.08); }
+.agent-wrap:hover { background: var(--bg-3); }
+.agent-wrap:hover > .agent:hover { background: transparent; }
+.agent-actions {
+  display: flex; gap: 4px; flex-wrap: wrap;
+  padding: 0 6px 5px 24px;
+  opacity: 0;
+  transition: opacity .12s ease;
+}
+.agent-wrap:hover .agent-actions,
+.agent-wrap:focus-within .agent-actions { opacity: 1; }
+.rowact {
+  font: inherit; font-family: var(--mono); font-size: 10px; line-height: 1;
+  color: var(--fg-faint); background: transparent;
+  border: 1px solid var(--line); border-radius: 5px;
+  padding: 3px 6px; cursor: pointer;
+}
+.rowact:hover { color: var(--fg); border-color: var(--accent); }
+.rowact:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* The destructive direction is never the one that looks safe to press. */
+.rowact.is-danger:hover { color: var(--err); border-color: var(--err); }
+/* The armed confirmation, inline in the row it belongs to. */
+.rowact.is-confirm { color: var(--err); border-color: var(--err); }
+.agent-confirm {
+  font-size: 11px; color: var(--warn);
+  padding: 0 6px 5px 24px; display: flex; gap: 6px; align-items: center;
+  flex-wrap: wrap;
+}
+.agent-confirm .q { flex: 1 1 auto; min-width: 0; }
 
 /* ---------- state pills ---------- */
 .pills { display: flex; gap: 8px; }

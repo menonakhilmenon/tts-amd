@@ -62,7 +62,7 @@ Configuration values referenced throughout are catalogued in
 | [`install-voice.sh`](#install-voicesh) | Installer | Claude hooks, OpenCode plugin, ydotoold, KDE hotkeys, state directories |
 | [`install-voicestack-service.sh`](#install-voicestack-servicesh) | Installer | `ignis-voicestack.service` — bring the model stack up at login |
 | [`install-handsfree.sh`](#install-handsfreesh) | Installer | `ignis-handsfree.service` |
-| [`install-web-service.sh`](#install-web-servicesh) | Installer | `ignis-web.service` — the browser front-end, additive and not wired into `install.sh` |
+| [`install-web-service.sh`](#install-web-servicesh) | Installer | `ignis-web.service` — the browser front-end, installed by `install.sh` |
 | [`install-opencode-service.sh`](#install-opencode-servicesh) | Installer | `opencode-server.service` plus its health timer |
 | [`install-dream-timer.sh`](#install-dream-timersh) | Installer | `ignis-dream.timer` — nightly memory consolidation |
 | [`install-bench-timer.sh`](#install-bench-timersh) | Installer | `ignis-bench.timer` — hourly latency benchmark |
@@ -540,17 +540,63 @@ managed for you.
 |---|---|
 | `upsert <kind> <session_id> [key=value ...]` | Create or update a record |
 | `list` | Print every record as a JSON array |
-| `prune` | Drop records not updated in seven days |
-| `sweep` | Move stale `running`/`needs_input` records to `status=ended`, tagged `swept="stale-<previous>"` |
+| `prune` | Retire records not updated in seven days into `retired/`; quarantine unreadable ones; reap stray `.tmp` and orphaned locks |
+| `sweep` | Move stale `running`/`needs_input`/`idle` records to `status=ended`, tagged `swept="stale-<previous>"` |
+| `retire <kind> <session_id>` | Set one record aside by hand (what the panel's *dismiss* does) |
+| `retired` | Print everything in `retired/` as a JSON array |
+| `maintain` | **The one entry point a scheduler calls.** `sweep` every run; `prune` + `private-reap` hourly, gated by a stamp file |
+| `doctor` | Report debris — unreadable records, stray `.tmp`, orphaned locks and marks — and change nothing |
 | `private <kind> <session_id> [on\|off]` | Query (prints `1` or nothing) or set the hands-off mark for one session |
+| `private-list` | Every mark as JSON, joined to its record (`record: null` = the record has been retired out from under it) |
+| `private-reap` | Retire marks whose session no longer exists anywhere |
 
 | Variable | Default | Effect |
 |---|---|---|
 | `SWEEP_H` | `12` | Age in hours after which `sweep` considers an active record a zombie |
+| `SWEEP_IDLE_H` | `24` | Same, for `idle` — a longer clock, because an idle record is not obviously a zombie |
+| `PRUNE_D` | `7` | Age in days after which `prune` retires a record |
+| `RETIRE_D` | `90` | Age in days after which a retired record is finally deleted |
+| `PRUNE_EVERY_S` | `3600` | How often `maintain` is willing to run the expensive `prune` |
+| `PRIV_KEEP_D` | `90` | How old an orphaned privacy mark must be before `private-reap` will touch it |
+| `REG_LOCK_W` | `2` | Seconds `upsert` waits for the record lock before writing anyway |
+| `REG_LOCK_W_MAINT` | `10` | Same, for maintenance passes, which give up instead |
+| `IGNIS_REGISTRY_ROOT` | `<repo>/.voice/agents` | Moves the whole machine-wide half — registry, marks, locks, retired. For the validation suite; a hook must never set it |
 
 Records live in `<repo>/.voice/agents/registry/` as `<kind>-<session_id>.json`, with
-slashes in the session id replaced by underscores. This path is fixed and is not
-redirected by `IGNIS_AGENTS_DIR`.
+slashes in the session id replaced by underscores. This path is machine-wide and is not
+redirected by `IGNIS_AGENTS_DIR` (`IGNIS_REGISTRY_ROOT` moves it, for tests only).
+Siblings: `private/` (marks), `locks/` (one lock file per record), `retired/` (aged out),
+`registry-bad/` (quarantined), `registry.log` (why any of that happened).
+
+**This script is the sole writer.** `ignis_agents.py` and everything importing it are
+pure readers and take no lock: every write here is tmp+rename and rename is atomic, so a
+reader sees the old record whole or the new one whole. Anything that wants to write goes
+through this script. `ignis_agents.record_lock()` documents the protocol in Python for a
+future writer; nothing uses it today.
+
+### Locking, and two rules that are not the same rule
+
+Every read-modify-write takes a `flock` on a sidecar in `locks/`, named exactly like the
+record. **The lock cannot live on the record file itself**: `flock` binds to the *inode*,
+and every write here replaces the inode by rename, so a writer arriving after a rename
+would lock a different inode than the writer still holding the old one — mutual exclusion
+that silently isn't. The sidecar is never renamed, and is unlinked only when no record for
+it exists in either `registry/` or `retired/`.
+
+The lock only prevents **lost updates**. ntfs3 safety comes from the *other* rule —
+every temporary file is `<path>.$$.tmp`, unique per process. Those are independent, and
+keeping them independent is what lets `upsert` write **anyway** when the lock times out
+(`REG_LOCK_W`, 2 s): it runs inside `claude-stop-hook.sh` on every agent turn, and a hook
+that blocks blocks a Claude Code session. A lost update is worse than no lock; a hung
+session is worse than both. Maintenance passes take the lock per record inside their
+loops — never once around the whole scan — and give up rather than wait.
+
+> Both defects were real. Twenty parallel `upsert`s against the pre-2026-08-07 code
+> landed **2 of 20** keys and printed a screenful of `mv: cannot stat` as they clobbered
+> a shared `<record>.tmp`. That shared temp path is also the ntfs3 concurrent-truncate
+> pattern, and it had already destroyed two sessions: `registry/` held 155- and 158-byte
+> **all-NUL** `.tmp` files dated 2026-07-19 and 2026-07-30 whose target records never
+> appeared. `validate-ignis.sh` now pins both rules by grepping the script itself.
 
 Privacy marks live *beside* the registry, in `<repo>/.voice/agents/private/` as
 `<kind>-<session_id>` (empty files, same naming). They are deliberately **not** part of
@@ -566,8 +612,19 @@ plainly covers what it already said. The user-facing form is
 > terminal was closed or whose process was killed leaves a record stuck at `running`
 > forever, since the hook that would have retired it never fires. Sweeping preserves the
 > original `updated` timestamp so `prune` still retires the record on its original clock.
-> [`opencode-health.sh`](#opencode-healthsh) runs a sweep on every pass, which is what
+> [`opencode-health.sh`](#opencode-healthsh) runs `maintain` on every pass, which is what
 > keeps this maintenance happening without a timer of its own.
+>
+> It said `sweep` until 2026-08-07, and so **`prune` had never run once** in the
+> registry's life: 116 records on disk, the oldest 23 days past a 7-day cutoff, plus the
+> two NUL `.tmp` files nothing was looking for. That is why `prune` now *retires* rather
+> than deletes — a cutoff nobody has ever exercised is not one to hand three weeks of
+> history to — and why `validate-ignis.sh` asserts both that this call exists
+> (`registry-maintenance-scheduled`) and that the live registry has no record older than
+> the cutoff (`registry-no-ancient-records`). A scheduler that dies now fails the suite
+> instead of rotting unnoticed. The weakness that remains: `opencode-health.timer` is
+> installed by `install-opencode-service.sh`, so a machine that retires OpenCode loses
+> registry maintenance — at which point move the `maintain` call into a timer of its own.
 
 ## `claude-stop-hook.sh`
 
@@ -895,12 +952,18 @@ Uninstall instructions exist only as a comment in the script's header; there is 
 ## `install-web-service.sh`
 
 Creates `~/.config/systemd/user/ignis-web.service` for the browser front-end, then
-reloads the daemon and enables and starts it. **Not** part of `install.sh` or the
-`services` stage — this is a separate, opt-in step you run by hand once you want the
-browser path. The installer itself does **not** touch or disable
-`ignis-handsfree.service` — that was a separate, deliberate step (`docs/web-migration.md`
-phase 6), taken 2026-08-07 once the browser's echo cancellation had been validated
-acoustically: `systemctl --user disable --now ignis-handsfree`.
+reloads the daemon and enables and starts it. Run by `install.sh`'s `services` stage,
+in the slot that used to install `ignis-handsfree.service`. It was an opt-in step you
+ran by hand while the desktop listener was still the primary path; it became part of
+the default install once the browser replaced it.
+
+This script does **not** touch or disable `ignis-handsfree.service` — retiring that was
+a separate, deliberate step (`docs/web-migration.md` phase 6), taken 2026-08-07 once the
+browser's echo cancellation had been validated acoustically:
+`systemctl --user disable --now ignis-handsfree`. What changed on the installer side is
+only that the retirement now *survives* a re-run: `install.sh` no longer reinstalls and
+re-enables the listener behind your back. Rolling back is the manual step —
+`scripts/install-handsfree.sh`.
 
 ```bash
 scripts/install-web-service.sh

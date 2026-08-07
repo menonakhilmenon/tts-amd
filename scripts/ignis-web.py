@@ -166,6 +166,18 @@ SNAC_TERM_WAIT_S = 8.0
 # Broadcasts are change-gated (see agents_watcher), so a quiet machine costs
 # one stat sweep every few seconds and no traffic at all.
 AGENTS_POLL_S = float(os.environ.get("IGNIS_WEB_AGENTS_POLL", "4"))
+# How long the presence flag survives the last tab closing. A refresh, a
+# dropped wifi frame or a laptop lid takes a few seconds to come back, and
+# for every one of those seconds the OLD behaviour told the entire machine
+# that nobody was listening: hooks fell silent, agentspeak dropped its
+# utterances on the floor (ignis-web.py:1052 is the only record they ever
+# existed), and the reminder timer skipped its turn. Clearing on a real
+# departure is right; clearing on a blink is not, and the two are
+# indistinguishable at the moment the socket closes — so wait a little and
+# find out. Deliberately NOT applied to release_gpu_soon(), which akhil
+# chose to keep immediate: handing the card back early costs a re-warm,
+# while going quiet early loses words outright.
+PRESENCE_LINGER_S = float(os.environ.get("IGNIS_WEB_PRESENCE_LINGER", "20"))
 
 # Static assets: same directory only, harmless extensions only. The contract
 # names `/app.js` and `/worklet-*.js`; this is a small superset so the
@@ -259,11 +271,18 @@ def presence_set():
     """Create ~/.config/voicemode/enabled — the ONE flag every existing
     speech producer already honours (agentspeak:68). Touching it here is what
     makes Claude hooks, the OpenCode plugin, ignis-job.sh and the reminder
-    timer page-aware without a line changed in any of them."""
+    timer page-aware without a line changed in any of them.
+
+    The file's EXISTENCE is the value and that contract is not changing —
+    every consumer tests `[ -f ]`. We write our pid into it anyway, which no
+    existing reader looks at and which lets presence_reclaim() tell a flag
+    this server is standing behind from one a dead server left lying."""
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(ENABLED_FLAG, "a"):
-            os.utime(ENABLED_FLAG, None)
+        tmp = "%s.%d.tmp" % (ENABLED_FLAG, os.getpid())
+        with open(tmp, "w") as fh:
+            fh.write("%d\n" % os.getpid())
+        os.replace(tmp, ENABLED_FLAG)
         log("presence: voicemode enabled (a page is open)")
     except OSError as e:
         log("presence: could not create %s: %s" % (ENABLED_FLAG, e))
@@ -277,6 +296,61 @@ def presence_clear():
         pass
     except OSError as e:
         log("presence: could not remove %s: %s" % (ENABLED_FLAG, e))
+
+
+def presence_reclaim():
+    """Drop a flag left behind by a server that died without cleaning up.
+
+    lifespan() clears the flag on entry and exit, but neither runs when the
+    process is SIGKILLed (OOM, `systemctl kill -s KILL`, a hard reset) — and
+    the flag that survives that tells every hook on the machine to keep
+    talking to a room with nobody in it, forever, with nothing to indicate
+    why. Called before presence_clear() at startup so the log distinguishes
+    "we crashed last time" from an ordinary restart. The unit also carries an
+    ExecStopPost for the cases systemd does observe."""
+    try:
+        with open(ENABLED_FLAG) as fh:
+            pid = int((fh.read().strip() or "0").split()[0])
+    except (OSError, ValueError, IndexError):
+        return                       # absent, or the old zero-byte format
+    if pid <= 0 or pid == os.getpid():
+        return
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        log("presence: reclaiming flag left by dead server pid %d" % pid)
+        return
+    except PermissionError:
+        pass                         # alive, just not ours — leave it
+
+
+def _cancel_presence_clear():
+    """Call off a pending teardown. True if there actually was one.
+
+    The caller says WHY, because this is reached from two places that mean
+    opposite things — a page arriving (the hold was wrong) and the server
+    shutting down (the hold is moot) — and a log line that guessed would be
+    wrong half the time."""
+    t = hub.presence_task
+    hub.presence_task = None
+    if t is not None and not t.done():
+        t.cancel()
+        return True
+    return False
+
+
+async def _presence_clear_later():
+    try:
+        await asyncio.sleep(PRESENCE_LINGER_S)
+    except asyncio.CancelledError:
+        raise
+    # Re-check rather than trust the schedule: the cancel and a reconnect can
+    # interleave, and the session set is the authority on whether anyone is
+    # actually here.
+    if hub.sessions:
+        return
+    presence_clear()
+    hub.presence_task = None
 
 
 # ------------------------------------------------------- GPU release on close
@@ -609,6 +683,8 @@ class Hub:
         self.agents_last = None      # last {"t":"agents"} payload broadcast
         self.agents_digest = None    # its content hash, minus the timestamp
         self.agents_wake = None      # asyncio.Event, created in lifespan
+        self.presence_task = None    # pending presence_clear during the linger
+        self.agent_confirms = {}     # one-shot row-action confirmations
         self.loop = None
 
     # -- membership -------------------------------------------------------
@@ -624,6 +700,12 @@ class Hub:
         first = not self.sessions
         self.sessions[sess.id] = sess
         self.order.append(sess.id)
+        # Before presence_set, and unconditionally: a tab arriving during the
+        # linger window finds the flag already up, so `first` is True but
+        # there is nothing to set — the thing that actually needs doing is
+        # calling off the teardown that is still scheduled.
+        if _cancel_presence_clear():
+            log("presence: hold cancelled — a page came back")
         if first:
             presence_set()
         log("session %s connected from %s (%d open)"
@@ -636,7 +718,20 @@ class Hub:
             self.order.remove(sess.id)
         log("session %s gone (%d open)" % (sess.id, len(self.sessions)))
         if not self.sessions:
-            presence_clear()
+            # Presence goes down after PRESENCE_LINGER_S, not now: a refresh
+            # or a wifi blink is indistinguishable from leaving at this exact
+            # moment, and being wrong costs spoken words that are never
+            # recovered. The GPU below is the opposite trade and stays
+            # immediate. If the loop is gone (shutdown), clear synchronously
+            # — there will be no later.
+            if self.loop is not None and PRESENCE_LINGER_S > 0:
+                _cancel_presence_clear()
+                self.presence_task = self.loop.create_task(
+                    _presence_clear_later())
+                log("presence: holding for %.0fs in case a page comes back"
+                    % PRESENCE_LINGER_S)
+            else:
+                presence_clear()
             # Nothing can hear us and nothing will ask us anything, so the
             # ~14 GB of resident models are pure occupancy. Hand the card
             # back at once (akhil chose this over an idle grace period);
@@ -1156,6 +1251,149 @@ async def agents_watcher():
         hub.broadcast(payload)
 
 
+# ------------------------------------------------------- row actions
+#
+# The board became a control surface on 2026-08-07: until then the only thing
+# a row could do was pre-fill the composer with "tell the claude session in
+# X to ", and marking a session private was possible ONLY from inside that
+# session — which is exactly when you are least likely to think of it.
+#
+# Two rules shape everything below.
+#
+# 1. A CLICK CARRIES AN EXACT IDENTITY. Every op names its target literally
+#    and the controller resolves it with load_job_exact / a literal session
+#    id. The fuzzy resolvers (resolve_job_target, _match_session) exist to
+#    interpret speech and deliberately guess when they are unsure; a button
+#    has nothing to guess about, and a guess here means stopping the wrong
+#    task.
+# 2. THE DESTRUCTIVE DIRECTION IS CONFIRMED, and the confirmation is bound to
+#    the op AND the target. A token issued for "stop task 7" cannot execute
+#    "private off on session X" — that binding, not the timing, is what makes
+#    a second click safe on a board that redraws itself every four seconds.
+#
+# There is deliberately no per-row staleness token. The obvious design — hash
+# each row's identity and `updated` into the snapshot, refuse on mismatch —
+# refuses far more often than it protects: a running session's `updated`
+# changes every turn, so "make this private" would fail precisely on the
+# sessions most worth marking. The click handler closes over the row's own
+# data, so a redraw cannot retarget it, and every op is either idempotent
+# (private, focus) or self-healing (dismiss: the session's next hook writes
+# the record straight back).
+
+# op -> (needs confirm, what the confirmation says)
+AGENT_OPS = {
+    "private-on":  (False, "make %s private"),
+    "private-off": (True,  "let Ignis see %s again"),
+    "focus":       (False, "focus on %s"),
+    "stop":        (True,  "stop %s"),
+    "dismiss":     (True,  "dismiss %s from the board"),
+}
+AGENT_CONFIRM_TTL = 20.0
+# Session ids are UUIDs and kinds are `claude`/`opencode`. Nothing reaches a
+# subprocess argument list unvalidated even though there is no shell in the
+# path — a session id with a slash in it would escape the registry's naming
+# convention, which is a correctness problem before it is a security one.
+AGENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _agent_target_ok(kind, ident):
+    return bool(AGENT_ID_RE.match(kind or "") and AGENT_ID_RE.match(ident or ""))
+
+
+def _run_agent_op(op, kind, ident):
+    """Runs in CTL_POOL. Returns the line to show the user."""
+    reg = os.path.join(REPO, "scripts", "agent-registry.sh")
+    if op in ("private-on", "private-off"):
+        argv = ["bash", reg, "private", kind, ident,
+                "on" if op == "private-on" else "off"]
+        done = ("%s is private now — I shall leave it be." if op == "private-on"
+                else "%s is no longer private.") % ident[:12]
+    elif op == "dismiss":
+        argv = ["bash", reg, "retire", kind, ident]
+        done = "Dismissed. The record is in retired/, not deleted."
+    elif op == "stop":
+        argv = ["python3", CTL, "stop-job-id", ident]
+        done = None                  # the controller phrases this one itself
+    elif op == "focus":
+        argv = ["python3", CTL, "focus-job", ident]
+        done = None
+    else:
+        return "I do not know how to %s." % op
+    try:
+        p = subprocess.run(argv, timeout=60,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        err = (p.stderr or b"").decode(errors="replace").strip()
+        if err:
+            log("agent-op %s stderr: %s" % (op, err[:300]))
+        out = (p.stdout or b"").decode(errors="replace").strip()
+        if p.returncode != 0 and not out:
+            return "That did not work (%s exited %d)." % (op, p.returncode)
+        return out or done or "Done."
+    except subprocess.TimeoutExpired:
+        log("agent-op %s timed out" % op)
+        return "That timed out."
+
+
+async def run_agent_op(sess, op, kind, ident, label):
+    """Execute one row action and tell every page what happened."""
+    msg = await hub.loop.run_in_executor(AUX_POOL, _run_agent_op,
+                                         op, kind, ident)
+    log("agent-op %s on %s-%s: %s" % (op, kind, ident[:12], msg[:120]))
+    hub.broadcast({"t": "log", "level": "info", "msg": msg})
+    # The board is now stale by definition — this is the one moment we KNOW
+    # it changed, so do not make the user wait out the poll tick to see it.
+    wake_agents()
+    return msg
+
+
+def agent_confirm_new(op, kind, ident, label):
+    """Arm a one-shot confirmation and return what to send the page.
+
+    Bound to (op, kind, ident) and single-use, so a click on a superseded
+    button cannot execute a different action than the one it was labelled
+    with — the same property read_pending() gives the elevation button, kept
+    local because pending.json means an Ignis-PROPOSED elevation or undo and
+    conflating the two would blur what a confirmation is for."""
+    now = time.time()
+    # Opportunistic sweep; there are never more than a handful.
+    for cid, rec in list(hub.agent_confirms.items()):
+        if rec["expires"] <= now:
+            hub.agent_confirms.pop(cid, None)
+    cid = uuid.uuid4().hex[:12]
+    hub.agent_confirms[cid] = {"op": op, "kind": kind, "id": ident,
+                               "expires": now + AGENT_CONFIRM_TTL}
+    return {"t": "agent-confirm", "id": cid, "op": op, "kind": kind,
+            "target": ident,
+            "summary": AGENT_OPS[op][1] % label,
+            "ttl": int(AGENT_CONFIRM_TTL)}
+
+
+def agent_confirm_take(cid, op, kind, ident):
+    """Redeem a confirmation. Consumed on success or expiry, never on a
+    mismatch.
+
+    The mismatch case deliberately leaves the token armed. Popping it first
+    and validating afterwards is the obvious shape and it is wrong: a single
+    malformed message would silently disarm a confirmation the user is
+    holding, and the next click — the correct one — would come back "that
+    confirmation has expired" with nothing having happened and no way to tell
+    why. Refusing without consuming means the wrong request is rejected and
+    the right one still works; the TTL bounds it either way."""
+    rec = hub.agent_confirms.get(cid or "")
+    if rec is None:
+        return False, "that confirmation has expired"
+    if rec["expires"] <= time.time():
+        hub.agent_confirms.pop(cid, None)
+        return False, "that confirmation has expired"
+    if (rec["op"], rec["kind"], rec["id"]) != (op, kind, ident):
+        # The button said one thing and the message asked for another.
+        log("agent-op confirm mismatch: armed %r, asked %r"
+            % ((rec["op"], rec["kind"], rec["id"]), (op, kind, ident)))
+        return False, "that confirmation was for something else"
+    hub.agent_confirms.pop(cid, None)
+    return True, None
+
+
 async def run_command(text, conf=None, sig=None, source="stt"):
     """Transcript -> controller -> reply. The controller speaks its own reply
     through agentspeak -> _speak_raw -> POST /speak on this server, so this
@@ -1363,7 +1601,9 @@ async def lifespan(app):
     hub.agents_wake = asyncio.Event()
     os.makedirs(SHM_DIR, mode=0o700, exist_ok=True)
     os.makedirs(VOICE, exist_ok=True)
-    # No page is open yet, by definition.
+    # No page is open yet, by definition. Reclaim first so the log says
+    # whether the flag we are about to remove was our predecessor's corpse.
+    presence_reclaim()
     presence_clear()
     tasks = [asyncio.create_task(speech_worker()),
              asyncio.create_task(reaper()),
@@ -1377,6 +1617,9 @@ async def lifespan(app):
             t.cancel()
         with contextlib.suppress(Exception):
             await asyncio.gather(*tasks, return_exceptions=True)
+        # A linger in flight must not outlive the server: shutting down IS
+        # the departure the hold was waiting to rule out.
+        _cancel_presence_clear()
         presence_clear()
         log("ignis-web stopped")
 
@@ -1665,6 +1908,31 @@ async def on_text(sess, raw: str):
         # nudges the watcher; if that finds anything different, the fresh
         # one follows a moment later.
         send_agents(sess)
+        return
+
+    if kind == "agent-op":
+        op = str(msg.get("op") or "")
+        target_kind = str(msg.get("kind") or "")
+        ident = str(msg.get("id") or "")
+        label = str(msg.get("label") or ident)[:80]
+        if op not in AGENT_OPS:
+            sess.send({"t": "error", "msg": "unknown action %r" % op})
+            return
+        if not _agent_target_ok(target_kind, ident):
+            sess.send({"t": "error", "msg": "that row has no usable id"})
+            return
+        needs_confirm = AGENT_OPS[op][0]
+        given = msg.get("confirm")
+        if needs_confirm and not given:
+            # First click: arm, and let the row ask. Nothing has happened yet.
+            sess.send(agent_confirm_new(op, target_kind, ident, label))
+            return
+        if needs_confirm:
+            ok, why = agent_confirm_take(str(given), op, target_kind, ident)
+            if not ok:
+                sess.send({"t": "error", "msg": why})
+                return
+        asyncio.create_task(run_agent_op(sess, op, target_kind, ident, label))
         return
 
     if kind == "cancel":

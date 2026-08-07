@@ -139,6 +139,12 @@ fi
 # Same sandboxing contract as validate-ignis.sh: no test command may enter
 # the live job registry or the live conversation history.
 export IGNIS_AGENTS_DIR="${SANDBOX}/agents"
+# The machine-wide half too — registry, privacy marks, locks, retired. The
+# `rowops` suite really does mark sessions private and retire records, and it
+# must do that to a scratch directory rather than to the panel the user is
+# looking at. The suite refuses to run at all if this is unset.
+export IGNIS_REGISTRY_ROOT="${SANDBOX}/registry-root"
+mkdir -p "${IGNIS_REGISTRY_ROOT}/registry"
 export IGNIS_NO_SPEAK=1
 export IGNIS_WEB_DUCK=0            # never touch the user's PC audio levels
 # ...and never touch the user's GPU. The fixture connects and disconnects
@@ -147,6 +153,14 @@ export IGNIS_WEB_DUCK=0            # never touch the user's PC audio levels
 # models the later sections then cold-start again. The release logic is
 # tested as a unit below (against a decoy process tree, no GPU involved).
 export IGNIS_WEB_RELEASE_GPU=0
+# The presence flag outlives the last socket by this many seconds in
+# production (default 20) so a refresh or a wifi blink does not silence the
+# whole machine. The suite connects and disconnects dozens of times and would
+# otherwise spend minutes waiting out real windows, so it runs a short one —
+# short enough to keep the fixture quick, long enough that
+# `presence-lingers-after-close` can actually observe the flag being held.
+# The presence assertions scale their own timeouts off this value.
+export IGNIS_WEB_PRESENCE_LINGER=3
 export IGNIS_WEB_LOG="$SRV_LOG"
 export IGNIS_CTL_STUB_LOG="$CTL_LOG"
 # Point the speech sink at THIS server, not at whatever holds the default

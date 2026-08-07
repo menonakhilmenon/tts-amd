@@ -13,7 +13,7 @@ this document; change it here first, never in one component only.
 | Segmenter | `scripts/ignis_segment.py` (host, needs `.venv` for numpy + silero) |
 | Bind | `127.0.0.1:8787` — **never** `0.0.0.0` |
 | Token | `~/.config/voicemode/web-token`, mode 0600, 32 hex chars, created on first start |
-| Presence flag | `~/.config/voicemode/enabled` — created on first session, removed on last |
+| Presence flag | `~/.config/voicemode/enabled` — created on first session, removed `IGNIS_WEB_PRESENCE_LINGER` seconds (default 20) after the last |
 | STT scratch | `/dev/shm/ignis-web/` (tmpfs, shared with the container — **never** `.voice/`) |
 
 ## 1. Audio formats
@@ -64,6 +64,7 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | `{"t":"text","body":"…"}` | Typed command — skips STT, goes straight to the controller |
 | `{"t":"confirm","id":"…"}` | Button confirmation of a pending elevation/undo |
 | `{"t":"agents"}` | Refresh the agent overview now (§3.1). Answered from the last snapshot immediately; a changed one follows if the re-read finds anything |
+| `{"t":"agent-op","op":"…","kind":"…","id":"…","label":"…","confirm":"…"}` | Act on one row of the agent overview (§3.2). `confirm` is omitted on the first click |
 | `{"t":"cancel"}` | Barge-in / "be quiet" — stop speaking now |
 | `{"t":"ping"}` | Heartbeat |
 
@@ -79,6 +80,7 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | `{"t":"audio_end"}` | Current utterance finished streaming |
 | `{"t":"pending","id":"…","kind":"elevation"\|"undo","summary":"…"}` | Show a confirm button |
 | `{"t":"agents",…}` | The agent overview — what is running on this machine (§3.1) |
+| `{"t":"agent-confirm","id":"…","op":"…","kind":"…","target":"…","summary":"…","ttl":20}` | A row action needs confirming before it will run (§3.2) |
 | `{"t":"log","level":"info"\|"warn"\|"error","msg":"…"}` | Surface in the UI log |
 | `{"t":"error","msg":"…"}` | Something failed |
 | `{"t":"pong"}` | Heartbeat reply |
@@ -100,10 +102,12 @@ never disagree with what he says.
            "started": 1786100000, "updated": 1786105000, "focus": true}],
  "sessions": [{"id": "<session-id>", "kind": "claude", "project": "tts-amd",
                "dir": "…", "status": "idle", "updated": 1786103148,
-               "count": 4, "private": false, "last_message": "…"}],
+               "count": 4, "private": false, "last_message": "…",
+               "members": [{"id": "<session-id>", "updated": 1786103148}]}],
  "counts": {"jobs_active": 1, "jobs_pending": 0, "needs_input": 0,
             "sessions_running": 1, "sessions_idle": 4},
- "hidden": {"jobs": 0, "sessions": 3}}
+ "hidden": {"jobs": 0, "sessions": 3},
+ "invalid": 0}
 ```
 
 - **`live`** is `os.kill(pid, 0)` on the job's runner, and only for a job whose
@@ -125,6 +129,20 @@ never disagree with what he says.
   the row is never folded into a group, since that would put a session Ignis
   must not touch behind a row that invites you to address it. The page renders
   it inert: tagged `· private`, not clickable, out of the tab order.
+- **`members`** is present on a folded row (`count` > 1): the session ids and
+  timestamps behind the number, capped at 8, ids and timestamps only. Without
+  it a group was a dead end — the panel said "×4" and there was no way, from
+  anywhere, to reach the other three, so a row action on one of them could not
+  be expressed. The page expands a group into individual rows on demand.
+- **`invalid`** counts registry and job files that would not parse this tick.
+  A NUMBER, never the contents and never a row each: the panel is glanceable,
+  and a permanently broken record must not permanently shout. It sits inside
+  the change digest, so corruption appearing or clearing broadcasts for free,
+  and `agent-registry.sh prune` quarantines the file into
+  `.voice/agents/registry-bad/` — so the count returns to zero on its own.
+  `agent-registry.sh doctor` names the files. Before 2026-08-07 an unreadable
+  record was silently skipped: two all-NUL `.tmp` files sat in the registry for
+  weeks with their sessions simply absent and no signal anywhere.
 - **Timestamps, never rendered ages.** The server hashes the payload minus `ts`
   and broadcasts only when it differs, so an idle machine produces no traffic at
   all; the page ages its own rows on a local timer. Rendering "12m ago"
@@ -138,6 +156,67 @@ never disagree with what he says.
 - Sent unprompted to a page the moment it connects (from the last snapshot, so
   a tab opening onto an unchanged board is not left with an empty panel), on
   every change, and on request.
+
+### 3.2 Row actions
+
+Until 2026-08-07 the board was read-only: the only thing a row could do was
+pre-fill the composer with `tell the claude session in X to `, and marking a
+session private was possible **only from inside that session** (`ignis
+private`) — which is exactly when it does not occur to you. You think of it
+while looking at the board.
+
+`{"t":"agent-op"}` acts on one row. Five ops:
+
+| `op` | Target | Confirmed | Runs |
+| --- | --- | --- | --- |
+| `private-on` | session | no | `agent-registry.sh private <kind> <id> on` |
+| `private-off` | session | **yes** | `agent-registry.sh private <kind> <id> off` |
+| `dismiss` | session | **yes** | `agent-registry.sh retire <kind> <id>` |
+| `focus` | job (`kind:"job"`) | no | `ignis-ctl.py focus-job <id>` |
+| `stop` | job (`kind:"job"`) | **yes** | `ignis-ctl.py stop-job-id <id>` |
+
+Two rules shape the design.
+
+**A click carries an exact identity.** Row actions use `stop-job-id` and
+`focus-job`, not the spoken `stop-job`. The fuzzy resolvers
+(`resolve_job_target`, `_match_session`) exist to interpret *speech* and
+deliberately guess when unsure — `resolve_job_target("99")` with no task 99 on
+record returns whichever job scores highest, which is right for a voice command
+and catastrophic for a button labelled "stop task 99". The exact verbs refuse
+instead.
+
+**The destructive direction is confirmed, and the confirmation is bound to the
+op AND the target.** A gated op sent without `confirm` changes nothing; the
+server replies `{"t":"agent-confirm"}` with a single-use id (20 s) and the row
+asks the question in place. Sending the op again with that id executes it. A
+token armed for `stop`/task 7 cannot execute `dismiss`/task 7 — that binding,
+not the timing, is what makes a second click safe on a board that redraws every
+four seconds. A mismatch is refused **without consuming the token**, so a
+malformed message cannot silently disarm a confirmation the user is holding.
+
+Note which direction is gated. Turning privacy **on** only ever removes Ignis's
+reach, so it happens on the first click; turning it **off** removes a
+protection the user deliberately placed, so it asks. `dismiss` asks even though
+it is reversible (the record moves to `.voice/agents/retired/`, it is never
+deleted) because the row leaves the board either way.
+
+There is deliberately **no per-row staleness token**. The obvious design — hash
+each row's identity and `updated` into the snapshot and refuse on mismatch —
+refuses far more often than it protects: a running session's `updated` changes
+every turn, so "make this private" would fail precisely on the sessions most
+worth marking. The page's click handler closes over the row's own data, so a
+redraw cannot retarget it, and every op is either idempotent (`private-*`,
+`focus`) or self-healing (`dismiss` — the session's next hook writes the record
+straight back).
+
+A folded row (`count` > 1) offers **no** actions: "make this private" on a
+summary would mark exactly one of the four sessions it claims to stand for.
+Expand it first (`members`), and act on the individual rows.
+
+Every op runs as a subprocess in a thread pool (nothing blocking on the event
+loop), broadcasts its outcome as a `log` message to every open page, and wakes
+the overview watcher so the board reflects it immediately rather than up to a
+poll tick later.
 
 Windows and caps live in `ignis_agents.py`: ended jobs stay listed for an hour,
 sessions for 4 h (`needs_input`) / 8 h (`running`) / 2 h (`idle`), 12 rows each,
@@ -247,9 +326,21 @@ OpenCode plugin, `ignis-job.sh`, reminders) page-gated without touching them:
 > **Settled state (2026-08-07): the web server owns this flag.** `~/.config/voicemode/enabled`
 > predates the web server and used to also gate the desktop hands-free listener; now that
 > `ignis-handsfree.service` is retired (`disable`d and stopped), the web server is the
-> flag's sole owner. It creates the flag on first tab connect and removes it on last
-> disconnect or server shutdown — nothing speaks (Claude hooks, the OpenCode plugin, jobs,
-> reminders — every producer gated by this flag) while no tab is open. `voicemode on` is
+> flag's sole owner. It creates the flag on first tab connect and removes it
+> **`IGNIS_WEB_PRESENCE_LINGER` seconds after the last disconnect** (default 20), or at
+> once on server shutdown — nothing speaks (Claude hooks, the OpenCode plugin, jobs,
+> reminders — every producer gated by this flag) while no tab is open. The linger exists
+> because a refresh, a dropped wifi frame and actually leaving are indistinguishable at
+> the moment the socket closes, and for every second it guesses wrong the whole machine
+> goes quiet and the words are never recovered. Any new connection cancels a pending
+> clear. This is deliberately **not** applied to the GPU release, which stays immediate:
+> handing the card back early costs a re-warm, going quiet early loses speech.
+>
+> The flag now contains the server's pid (its *existence* is still the value — every
+> consumer tests `[ -f ]` and is unaffected). A `SIGKILL`ed server cannot run its own
+> cleanup, and a flag that outlives its server tells the machine to talk to an empty room
+> forever; the server reclaims a flag whose pid is dead at startup, and the unit carries
+> `ExecStopPost=/bin/rm -f` for the exits systemd does observe. `voicemode on` is
 > still there as a manual override for the rare case you want speech to go out with no tab
 > connected (it falls back to local `paplay`, per the three-outcome contract below).
 >

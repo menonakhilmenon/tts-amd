@@ -16,7 +16,7 @@ it is baked into every script as a `REPO_DIR` constant; see
 
 ## Where to set environment variables
 
-The daemons — the hands-free listener, the OpenCode server, the dream timer, the
+The daemons — the browser front-end, the OpenCode server, the dream timer, the
 bench timer — are started by **systemd user units**. A systemd user service does
 not read `~/.bashrc`, `~/.profile`, or anything else your shell sources, so
 exporting a variable in your shell changes nothing for them. The same is true of
@@ -25,7 +25,7 @@ the KDE hotkeys, which are launched from `.desktop` files.
 Use a systemd drop-in for the unit you actually want to affect:
 
 ```bash
-systemctl --user edit ignis-handsfree.service
+systemctl --user edit ignis-web.service
 ```
 
 which opens an override file where you add:
@@ -39,7 +39,7 @@ Environment=IGNIS_MEDIA_CHATTER_MIN=5
 then:
 
 ```bash
-systemctl --user restart ignis-handsfree.service
+systemctl --user restart ignis-web.service
 ```
 
 `systemctl --user edit` writes `~/.config/systemd/user/<unit>.d/override.conf`
@@ -267,6 +267,12 @@ first-audio latency against seam artefacts in the streamed audio.
 
 ### The hands-free listener
 
+> **Retired 2026-08-07** — superseded by the browser front-end below, and no longer
+> installed by `install.sh`. These variables are only read by
+> `scripts/ignis-handsfree.py`, which nothing starts unless you roll back with
+> `scripts/install-handsfree.sh`. Kept for that rollback; see
+> [architecture.md §6](architecture.md#6-the-listen-paths-hands-free-and-the-browser).
+
 | Variable | Default | Effect |
 |---|---|---|
 | `HANDSFREE_DEVICE` | the echo-cancel source when AEC loaded, otherwise the default Pulse source | Capture device for the always-on stream, passed as `parecord --device`. |
@@ -442,7 +448,9 @@ the gray band in which a wake word is demoted to a confirmation prompt rather
 than obeyed outright, which is usually a better trade than simply raising the
 floor: you keep the recall, you only pay one extra "Sir?".
 
-Restart `ignis-handsfree.service` after any of these.
+Restart `ignis-web.service` after any of these (or `ignis-handsfree.service` if you
+have rolled back to the retired desktop listener — the noise heuristic is shared,
+it lives once in `scripts/ignis_noise.py`).
 
 ### Disable the cloud fallback entirely
 

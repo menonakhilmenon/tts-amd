@@ -23,7 +23,7 @@ REPRODUCE.md §3) — solved with a bind mount, zero code changes.
 
 ```bash
 # 0. Stop everything that writes to the tree
-systemctl --user stop ignis-handsfree opencode-server opencode-health.timer
+systemctl --user stop ignis-web opencode-server opencode-health.timer
 scripts/ollama.sh stop
 P='transcribe.py serve'; pkill -f "$P"; P='speak.py serve'; pkill -f "$P"
 
@@ -44,9 +44,9 @@ sudo systemctl daemon-reload && sudo mount /var/mnt/hdd/tts-amd
 # 4. Restart the stack; the distrobox container must be restarted so it
 #    sees the new mount (it maps the host root at /run/host)
 podman stop tts-amd
-systemctl --user start opencode-server opencode-health.timer ignis-handsfree
+systemctl --user start opencode-server opencode-health.timer ignis-web
 scripts/ollama.sh start
-bash scripts/validate-ignis.sh          # expect 30/30
+bash scripts/validate-ignis.sh          # expect all green (61/0 at time of writing)
 
 # 5. After a few good days: delete the old copy
 sudo rm -rf /var/mnt/hdd/tts-amd.ntfs-old

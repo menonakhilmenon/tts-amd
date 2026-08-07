@@ -18,6 +18,7 @@ Built-in suites (`--suite NAME`, repeatable, or `all`):
     audio      replay the existing eval clips, assert the transcripts
     ptt        frames outside a PTT window must produce no transcript
     presence   ~/.config/voicemode/enabled tracks the live session set
+    rowops     agent-overview row actions: gating, confirm binding, refusals
     security   bad Host / hostile Origin / missing token, HTTP and WS
     bargein    measure flush-to-silence latency, assert no audio after flush
     ttl        an over-age queued utterance is dropped, not spoken late
@@ -599,12 +600,47 @@ async def suite_presence(args, res):
             status == 200 and json.loads(body or b"{}").get("sessions") == 1,
             "healthz=%s" % (body or b"")[:60].decode(errors="replace"))
 
+    # The linger: the flag outlives the last socket by
+    # IGNIS_WEB_PRESENCE_LINGER seconds (validate-web.sh sets 3). A refresh,
+    # a dropped wifi frame and actually leaving are indistinguishable at the
+    # moment the socket closes, and for every second the server guesses wrong
+    # the WHOLE machine goes quiet — hooks, jobs, reminders — and those words
+    # are never recovered. So it waits a little and finds out.
+    linger = float(os.environ.get("IGNIS_WEB_PRESENCE_LINGER", "20"))
     t0 = time.monotonic()
     await cli.close()
-    ok, t1 = await flag_becomes(False)
+    await asyncio.sleep(min(0.5, linger / 4))
+    res.add("presence-lingers-after-close", os.path.exists(ENABLED_FLAG),
+            "flag held %.1fs into a %.0fs window"
+            % (time.monotonic() - t0, linger)
+            if os.path.exists(ENABLED_FLAG)
+            else "flag cleared immediately — the linger is not in effect")
+
+    ok, t1 = await flag_becomes(False, max(6.0, linger * 2))
     res.add("presence-clear-on-clean-close", ok,
             "flag removed %.0f ms after close frame" % (1000 * (t1 - t0))
             if ok else "flag survived a clean disconnect")
+
+    # ...and a page that comes back inside the window calls the teardown off.
+    # This is the case the linger exists for; without the cancel it would
+    # merely delay the outage rather than prevent it.
+    cli = await Client(args.base, args.token).connect()
+    ok, _ = await flag_becomes(True)
+    if ok:
+        await cli.close()
+        await asyncio.sleep(min(0.5, linger / 4))
+        cli = await Client(args.base, args.token).connect()
+        await asyncio.sleep(linger + 1.0)
+        held = os.path.exists(ENABLED_FLAG)
+        res.add("presence-linger-cancelled-by-reconnect", held,
+                "flag still up %.0fs after a reconnect inside the window"
+                % (linger + 1.0) if held
+                else "a pending clear fired despite a page being back")
+        await cli.close()
+        await flag_becomes(False, max(6.0, linger * 2))
+    else:
+        res.add("presence-linger-cancelled-by-reconnect", False,
+                "flag never set, cannot test the cancel")
 
     # The half-open case the reaper exists for: RST, no close frame. This
     # must be handled by the disconnect path, NOT 75 s later by the idle
@@ -617,7 +653,7 @@ async def suite_presence(args, res):
     else:
         t0 = time.monotonic()
         await cli.kill()
-        ok, t1 = await flag_becomes(False, timeout=15.0)
+        ok, t1 = await flag_becomes(False, timeout=max(15.0, linger * 3))
         dt = t1 - t0
         res.add("presence-clear-on-abrupt-drop", ok,
                 "flag removed %.0f ms after RST (no close frame)" % (1000 * dt)
@@ -625,6 +661,119 @@ async def suite_presence(args, res):
         res.add("presence-drop-not-via-reaper", ok and dt < 10.0,
                 "%.1fs — from the disconnect path, not the 75 s idle reaper"
                 % dt)
+
+
+async def suite_rowops(args, res):
+    """Row actions on the agent overview (protocol section 3.2).
+
+    The board became a control surface on 2026-08-07. The two properties
+    worth a standing test are the ones a careless refactor would quietly
+    lose: a gated op must change NOTHING until it is confirmed, and a
+    confirmation must be bound to the op AND the target it was issued for.
+
+    Runs against the sandboxed registry (`IGNIS_REGISTRY_ROOT`, set by
+    validate-web.sh) — these ops really do write to disk.
+    """
+    import subprocess
+    root = os.environ.get("IGNIS_REGISTRY_ROOT")
+    if not root:
+        res.add("rowops-sandboxed", False,
+                "IGNIS_REGISTRY_ROOT unset — refusing to act on the live registry")
+        return
+    res.add("rowops-sandboxed", True, root)
+
+    reg = os.path.join(REPO, "scripts", "agent-registry.sh")
+    sid = "web-eval-%s" % secrets.token_hex(4)
+
+    def registry(*a):
+        return subprocess.run(["bash", reg] + list(a),
+                              capture_output=True, text=True).stdout.strip()
+
+    def marked():
+        return registry("private", "claude", sid) == "1"
+
+    registry("upsert", "claude", sid, "status=idle", "dir=/tmp/web-eval-proj")
+    cli = await Client(args.base, args.token).connect()
+
+    # Client.wait() rescans from the beginning, which is right for "did this
+    # ever arrive?" and wrong here: this suite sends the same KINDS of message
+    # over and over, so a waiter would match an event from three assertions
+    # ago and never see the one it asked for. Wait for a NEW one instead.
+    async def wait_new(t, seen, timeout=15.0, what=""):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            evs = cli.find(t)
+            if len(evs) > seen:
+                return evs[-1]
+            await asyncio.sleep(0.05)
+        raise Timeout("no new %r within %.0fs (%s)" % (t, timeout, what))
+
+    try:
+        # Ungated: private-on only ever REMOVES Ignis's reach, so it runs on
+        # the first click.
+        nlog = len(cli.find("log"))
+        await cli.send({"t": "agent-op", "op": "private-on",
+                        "kind": "claude", "id": sid, "label": "web-eval-proj"})
+        await wait_new("log", nlog, what="private-on outcome")
+        res.add("rowops-private-on-immediate", marked(),
+                "mark written without a confirmation step" if marked()
+                else "private-on did not take effect")
+
+        # Gated: private-off REMOVES a protection the user placed, so it asks.
+        nconf = len(cli.find("agent-confirm"))
+        await cli.send({"t": "agent-op", "op": "private-off",
+                        "kind": "claude", "id": sid, "label": "web-eval-proj"})
+        conf = await wait_new("agent-confirm", nconf, what="agent-confirm")
+        res.add("rowops-gated-op-asks-first", marked(),
+                "confirmation armed and the mark is untouched" if marked()
+                else "private-off took effect WITHOUT confirmation")
+
+        # The binding, which is the whole safety property: a token issued for
+        # one op cannot execute another. `dismiss` would retire the record.
+        nerr = len(cli.find("error"))
+        await cli.send({"t": "agent-op", "op": "dismiss", "kind": "claude",
+                        "id": sid, "confirm": conf["id"]})
+        err = await wait_new("error", nerr, what="refusal")
+        rec = os.path.join(root, "registry", "claude-%s.json" % sid)
+        res.add("rowops-confirm-bound-to-op",
+                os.path.exists(rec) and "something else" in err.get("msg", ""),
+                "refused: %r" % err.get("msg", "")[:60])
+
+        # ...and refusing must not have consumed it. Popping first and
+        # validating after is the obvious shape and it is wrong: one
+        # malformed message would silently disarm a confirmation the user is
+        # holding, and their next (correct) click would fail for no visible
+        # reason.
+        nlog = len(cli.find("log"))
+        await cli.send({"t": "agent-op", "op": "private-off",
+                        "kind": "claude", "id": sid, "confirm": conf["id"]})
+        await wait_new("log", nlog, what="private-off outcome")
+        res.add("rowops-mismatch-does-not-consume", not marked(),
+                "the original confirmation still worked" if not marked()
+                else "a mismatched attempt burned the token")
+
+        # Single-use.
+        n = len(cli.find("error"))
+        await cli.send({"t": "agent-op", "op": "private-off",
+                        "kind": "claude", "id": sid, "confirm": conf["id"]})
+        await wait_new("error", n, what="replay refusal")
+        res.add("rowops-confirm-single-use", len(cli.find("error")) > n,
+                "a redeemed confirmation cannot be replayed")
+
+        # Unknown ops and unusable targets never reach a subprocess.
+        for op, kind, ident, name in (
+                ("rm-rf", "claude", sid, "rowops-rejects-unknown-op"),
+                ("stop", "claude", "../../etc/passwd", "rowops-rejects-bad-id"),
+                ("stop", "", "7", "rowops-rejects-empty-kind")):
+            n = len(cli.find("error"))
+            await cli.send({"t": "agent-op", "op": op, "kind": kind, "id": ident})
+            await wait_new("error", n, timeout=10.0, what=name)
+            res.add(name, len(cli.find("error")) > n,
+                    cli.find("error")[-1].get("msg", "")[:60])
+    finally:
+        await cli.close()
+        registry("private", "claude", sid, "off")
+        registry("retire", "claude", sid)
 
 
 async def suite_security(args, res):
@@ -994,9 +1143,11 @@ async def run_one(args, res):
 # Ordered as docs/web-migration.md section 8 lists the coverage, and
 # cheapest-first: the two that need the GPU-backed SNAC daemon come last.
 SUITES = {"audio": suite_audio, "ptt": suite_ptt, "presence": suite_presence,
+          "rowops": suite_rowops,
           "security": suite_security, "bargein": suite_bargein,
           "ttl": suite_ttl}
-ALL_SUITES = ["audio", "ptt", "presence", "security", "bargein", "ttl"]
+ALL_SUITES = ["audio", "ptt", "presence", "rowops", "security",
+              "bargein", "ttl"]
 
 
 def read_token(path):
