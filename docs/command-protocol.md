@@ -613,6 +613,23 @@ is how the board's row buttons keep today's `(op, kind, id)` binding
 only `id` is how the elevation button works today
 (`{"t":"confirm","id":…}`, `ignis-web.py:1883-1904`). Both remain valid.
 
+**It does not re-implement the redeem — it delegates.** The body reads the
+record to learn which op was armed, checks any supplied `op`/`args` against
+it, and then calls `execute(rec.op, rec.args, ctx, confirm=id)`. That is the
+same route §4.2's `{"t":"op", …, "confirm": …}` takes, so there is one
+consume, one expiry check, and one place where `captured` reaches a body. Two
+redeem routes with two copies of that logic is how one of them silently stops
+granting what it should — see §5.4, which is the bug this phase found.
+
+**Two stores, until Phase 3.** `do_dispatch`, `do_send` and `do_undo` write
+the legacy `pending.json` *as well as* arming an op token, because the page's
+Confirm button still redeems through `do_confirm_id` and `read_pending`
+renders from that file. `confirm.redeem` has no caller yet; Phase 3 wires the
+page to it and deletes `set_pending`, `pending_token`, `pending_elevation`'s
+file, `_confirm_undo` and `do_confirm_id` together. Until then both records
+are armed for the same request and must stay consistent — the legacy one
+carries the untracked list `_confirm_undo` deletes from.
+
 ---
 
 ## 3. Confirmation, unified
@@ -673,7 +690,16 @@ token the caller quotes stays exactly as derived (§3.3):
   deletes exactly the untracked files it saw at arm time (`:1322-1326`); a
   redeem that re-scanned the tree would delete files the user created while
   deciding. The token derivation covers it (below), so a tampered `captured`
-  cannot be redeemed.
+  cannot be redeemed **under a token derived before the tampering** — which
+  is what the derivation actually buys, and less than this line first claimed.
+  `read_confirm()` compares the record's own `id` field against the id asked
+  for; it does **not** re-derive the hash from the contents, so a writer who
+  can edit the record can edit `captured` and recompute `id` to match — the
+  derivation uses no secret, by design (below). That is not a hole worth
+  closing here: anything that can write `<agents-dir>/confirm/` can arm a
+  fresh record for whatever it likes, so the record's integrity is the
+  directory's, not the hash's. What the derivation defends against is a
+  *stale* or *substituted* token, and it does that completely.
 - On disk, not in memory, so the CLI and the server agree and so a web-server
   restart does not silently disarm a confirmation the user is holding —
   today's `hub.agent_confirms` loses them all.

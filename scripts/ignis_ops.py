@@ -2002,6 +2002,68 @@ def job_undo(ctx, job_id, captured=None):
               now="undone")
 
 
+@op("confirm.redeem",
+    args={"id": {"type": "string", "required": True, "minLength": 1},
+          "op": {"type": "string"},
+          "args": {"type": "object"}},
+    mutates=True, confirm="none",
+    speech="",                               # never spoken; see voice=False
+    cli=True, ui=True, voice=False)
+def confirm_redeem(ctx, id, op=None, args=None):
+    """Clear an armed confirmation and run what it was armed for.
+
+    `voice=False`, AND THAT FLAG IS LOAD-BEARING. The router's catalogue is
+    generated from this registry with the caller's flag as the filter
+    (`catalog()`), so the model is never told this op exists and cannot emit
+    its name; `execute()` then refuses a voice caller a second time from the
+    same declaration. That is strictly stronger than the old guarantee, which
+    was that `route()` happened not to produce a verb nobody had wired into
+    INTENTS.
+
+    READ ignis-ctl.py:101-116 BEFORE TOUCHING THIS. CONFIRMISH and
+    CONFIRM_CONF were a confidence floor on the confirm-shaped utterances,
+    and they are deliberately gone: a threshold narrows the window in which
+    an overheard "go ahead" starts a bypassPermissions job but cannot close
+    it, because the attack surface is confirming by voice AT ALL. Nothing may
+    reintroduce a confidence gate, an intent or alias that reaches this op,
+    or an op that confirms itself inline instead of arming (§3.4).
+    `do_confirm()` stays a dead end that says so out loud.
+
+    IT DOES NOT RE-IMPLEMENT THE REDEEM — it delegates to `execute()` with
+    the token, which is the same route `{"t":"op", ..., "confirm": <token>}`
+    takes (§4.2). One consume, one expiry check, one place where `captured`
+    reaches a body. Two redeem routes with two copies of that logic is how
+    one of them silently stops granting what it should — which is exactly the
+    bug this phase found in `job.send`.
+
+    Supplying `op`/`args` binds the redemption to a specific request, which
+    is how the board's row buttons keep today's (op, kind, id) compare; the
+    elevation button supplies only `id`. Both remain valid, and a mismatch on
+    either is refused WITHOUT CONSUMING the record — see `take()`."""
+    rec = read_confirm(id)
+    if rec is None:
+        return Err("nothing_pending", "no confirmation armed under that id",
+                   id=id)
+    # Checked here as well as inside take(), because the record has to be
+    # read to learn WHICH op to execute, and executing the armed op merely to
+    # have `take` reject it would run the caller-flag and privacy checks of
+    # an op the caller never asked for.
+    if op is not None and rec.get("op") != op:
+        return Err("mismatch", "that confirmation was for something else",
+                   id=id, armed_for=rec.get("op"))
+    if args is not None and rec.get("args") != args:
+        return Err("mismatch", "that confirmation was for something else",
+                   id=id, armed_for=rec.get("op"))
+    inner = execute(rec["op"], rec["args"], ctx, confirm=id)
+    if not inner["ok"]:
+        err = dict(inner["error"])
+        code = err.pop("code")
+        message = err.pop("message", None)
+        err["op"] = inner["op"]
+        return Err(code, message, **err)
+    return Ok(**dict(inner["data"], op=inner["op"]))
+
+
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else None
     print(json.dumps(catalog(which), indent=1, sort_keys=True))
