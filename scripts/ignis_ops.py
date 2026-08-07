@@ -2077,7 +2077,19 @@ def confirm_redeem(ctx, id, op=None, args=None):
     if args is not None and rec.get("args") != args:
         return Err("mismatch", "that confirmation was for something else",
                    id=id, armed_for=rec.get("op"))
-    inner = execute(rec["op"], rec["args"], ctx, confirm=id)
+    # ctx.confirmed is CLEARED for the inner call, and that is not tidiness.
+    # It is the transitional escape hatch that says "some store outside this
+    # module already took the confirmation" (ignis-web.py's in-memory
+    # `hub.agent_confirms`), and it makes execute() skip the confirm rule
+    # entirely — which here would mean the token is never consumed, `captured`
+    # never reaches the body, and an elevated dispatch allocates a SECOND task
+    # with "edits" while the reserved one sits `pending` on the board for ever
+    # and the token stays armed. Every one of those is wrong, and all four
+    # come from one flag. Redeeming a token IS the confirmation; nothing may
+    # stand in for the record this op was handed the id of.
+    inner_ctx = Ctx(caller=ctx.caller, invocation=ctx.invocation,
+                    logger=ctx.log, confirmed=False)
+    inner = execute(rec["op"], rec["args"], inner_ctx, confirm=id)
     if not inner["ok"]:
         err = dict(inner["error"])
         code = err.pop("code")
