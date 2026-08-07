@@ -629,6 +629,316 @@ if grep -qi "commit" <<<"$OUT" && ! grep -qi "file.* changed" <<<"$OUT"; then
 else bad "diff-clean-tree" "$OUT"; fi
 rm -rf "$DDIR" "${JOBS_DIR}/job-9995.json" "${IGNIS_AGENTS_DIR}/focus.json"
 
+# ---------------------------------------------------------------------------
+# The command layer, asserted on ENVELOPES rather than on prose
+# (docs/command-protocol.md §4.1). Every assertion above this line reads a
+# sentence Ignis would say, which is the only surface that existed; a
+# sentence is rewritten every time someone improves the phrasing, so the
+# tests that watch the dangerous behaviour have been pinned to the most
+# volatile thing in the file. These read `error.code` and the structured
+# fields, which change only when the contract does.
+#
+# All of it is sandboxed by the IGNIS_AGENTS_DIR / IGNIS_REGISTRY_ROOT
+# exports at the top: the confirm store, the job records, the registry and
+# the inbox are all inside the throwaway dir, and nothing below dispatches a
+# real agent or touches a real project.
+say "Command layer (op / ops / plan)"
+# Start from a clean confirm store and no job records. `do_undo` and the
+# elevated `do_dispatch` above arm an op-layer confirm record as well as the
+# legacy pending.json (§2.20, two stores until Phase 3), and the legacy
+# redeem does not consume the op one — so leftovers with a live 120 s TTL
+# would be sitting here, and the "exactly one record is armed" assertions
+# below would be counting them.
+CONF_DIR="${IGNIS_AGENTS_DIR}/confirm"
+rm -rf "$CONF_DIR"
+rm -f "${JOBS_DIR}"/job-*.json "${JOBS_DIR}"/job-*.log \
+      "${IGNIS_AGENTS_DIR}/focus.json"
+
+# THE ONE THAT MATTERS. `confirm.redeem` is voice=False, and the router's
+# catalogue is GENERATED from the registry with the caller as the filter — so
+# the model is never told the op exists and cannot emit its name. Phase 1c
+# proved the filter works and nothing pinned it; a `voice=True` typo would
+# otherwise put a bypassPermissions redeem back within reach of an overheard
+# "go ahead", which is the exact hole 2026-08-07 welded shut (§3.4).
+V="$(python3 "$CTL" ops --for=voice 2>/dev/null)"
+U="$(python3 "$CTL" ops --for=ui 2>/dev/null)"
+if [ "$(jq -r 'has("confirm.redeem")' <<<"$V")" = "false" ] \
+    && [ "$(jq -r 'has("confirm.redeem")' <<<"$U")" = "true" ] \
+    && [ "$(jq -r '.["job.undo"].callers | index("voice") != null' <<<"$V")" = "true" ]; then
+    # job.undo IS in the voice view on purpose: voice may ARM the two-step,
+    # and only a click may fire it. A filter that hid it would break the
+    # feature; a filter that showed confirm.redeem would break the machine.
+    ok "ops-voice-omits-redeem"
+else bad "ops-voice-omits-redeem" "voice=$(jq -c 'keys' <<<"$V")"; fi
+
+# Every declared schema survives the trip through catalog() unchanged, every
+# declared type is one the dispatcher can actually coerce, and every declared
+# argument is a parameter the body can receive. A catalogue entry a caller
+# obeys and still gets `bad_args` for is worse than no catalogue.
+R="$(python3 - "$REPO_DIR" 2>&1 <<'PYEOF'
+import json, os, sys
+sys.path.insert(0, os.path.join(sys.argv[1], "scripts"))
+import ignis_ops as ops
+
+cat = ops.catalog()
+assert set(cat) == set(ops.REGISTRY), "catalogue is not the registry"
+# docs/command-protocol.md §2 says twenty, and §7 argues the count out. A
+# twenty-first op is a change to that document first, so this fails on
+# purpose rather than letting the doc rot.
+assert len(cat) == 20, "%d ops, the contract says 20" % len(cat)
+assert json.loads(json.dumps(cat, sort_keys=True)) == cat, "no JSON round-trip"
+COERCIBLE = {"integer", "boolean", "string", "session", "path",
+             "object", "array"}
+for name, spec in ops.REGISTRY.items():
+    entry = cat[name]
+    assert entry["args"] == spec.args, name
+    assert entry["confirm"] in ("none", "token"), name
+    # ttl is required iff confirm == "token" (§1.4).
+    assert (entry["ttl"] is not None) == (entry["confirm"] == "token"), name
+    assert entry["callers"], "%s may be invoked by nobody" % name
+    code = spec.fn.__code__
+    takes = code.co_varnames[:code.co_argcount]
+    for key, a in spec.args.items():
+        t = a.get("type", "string")
+        assert t in COERCIBLE, "%s.%s declares type %r" % (name, key, t)
+        assert key in takes, "%s declares %s, its body cannot take it" \
+            % (name, key)
+        assert not (a.get("required") and "default" in a), \
+            "%s.%s is required AND defaulted" % (name, key)
+for c in ops.CALLERS:
+    view = ops.catalog(c)
+    want = {n for n, s in ops.REGISTRY.items() if getattr(s, c)}
+    assert set(view) == want, "%s view is %s" % (c, sorted(set(view) ^ want))
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "ops-catalog-roundtrips"; else bad "ops-catalog-roundtrips" "$R"; fi
+
+# Exit status carries the outcome, so a caller need not parse prose to learn
+# whether anything happened: 0 ok, 2 refused, 1 usage. And `op` prints the
+# envelope even on a refusal — an empty stdout with a non-zero exit cannot
+# tell "refused" from "crashed", which is the specific improvement over
+# asserting on sentences (§4.1).
+E_OK=0; E_REFUSED=0; E_USAGE=0; E_UNKNOWN=0
+OUT="$(python3 "$CTL" op status.facts 2>/dev/null)"; E_OK=$?
+OUT2="$(python3 "$CTL" op job.stop --json '{"job_id":424242}' 2>/dev/null)"; E_REFUSED=$?
+python3 "$CTL" op job.stop --json 'not json at all' >/dev/null 2>&1; E_USAGE=$?
+OUT4="$(python3 "$CTL" op no.such.op 2>/dev/null)"; E_UNKNOWN=$?
+if [ "$E_OK" = 0 ] && [ "$E_REFUSED" = 2 ] && [ "$E_USAGE" = 1 ] \
+    && [ "$E_UNKNOWN" = 2 ] \
+    && [ "$(jq -r .ok <<<"$OUT")" = "true" ] \
+    && [ "$(jq -r .error.code <<<"$OUT2")" = "no_such_job" ] \
+    && [ "$(jq -r .error.code <<<"$OUT4")" = "bad_args" ]; then
+    ok "op-exit-status"
+else bad "op-exit-status" "ok=$E_OK refused=$E_REFUSED usage=$E_USAGE unknown=$E_UNKNOWN"; fi
+
+# "One line of JSON on stdout, nothing else." Ops never print and never
+# speak; the CLI prints exactly the envelope, so a shell caller can pipe it
+# straight into jq without stripping a banner off the front.
+if [ "$(wc -l <<<"$OUT")" = "1" ] && jq -e . <<<"$OUT" >/dev/null 2>&1 \
+    && [ "$(wc -l <<<"$OUT2")" = "1" ] && jq -e . <<<"$OUT2" >/dev/null 2>&1; then
+    ok "op-prints-one-json-line"
+else bad "op-prints-one-json-line" "$(head -c 120 <<<"$OUT")"; fi
+
+# NEVER A PLAUSIBLE TARGET. An unknown exact id is `no_such_job` and the op
+# stops — while the FUZZY verb beside it still falls through to whichever job
+# scores highest, which is right for a spoken "stop the clock task" and
+# catastrophic for a button labelled "stop task 9987" (§5.3, drift #1). Both
+# halves are asserted, because the contrast IS the guarantee: this phase adds
+# the exact route and changes nothing about the spoken one.
+setsid sleep 300 &
+SLPID=$!
+NOW=$(date +%s)
+cat > "${JOBS_DIR}/job-9989.json" <<EOF
+{"id": 9989, "agent": "claude", "project": "validate-ops", "dir": "/tmp",
+ "prompt": "fake", "status": "running", "pid": ${SLPID},
+ "started": ${NOW}, "updated": ${NOW}}
+EOF
+OUT="$(python3 "$CTL" op job.stop --json '{"job_id":9987}' 2>/dev/null)"; E=$?
+if [ "$E" = 2 ] && [ "$(jq -r .error.code <<<"$OUT")" = "no_such_job" ] \
+    && [ "$(jq -r .error.job_id <<<"$OUT")" = "9987" ] \
+    && kill -0 "$SLPID" 2>/dev/null \
+    && [ "$(jq -r .status "${JOBS_DIR}/job-9989.json")" = "running" ]; then
+    ok "op-exact-id-no-fallback"
+else bad "op-exact-id-no-fallback" "$OUT (9989 is $(jq -r .status "${JOBS_DIR}/job-9989.json"))"; fi
+# ...and the spoken verb, unchanged, still guesses its way to 9989.
+OUT="$(python3 "$CTL" stop-job 9987 2>/dev/null)"
+sleep 1
+if ! kill -0 "$SLPID" 2>/dev/null \
+    && [ "$(jq -r .status "${JOBS_DIR}/job-9989.json")" = "stopped" ]; then
+    ok "stop-job-fuzzy-still-guesses"
+else bad "stop-job-fuzzy-still-guesses" "$OUT"; fi
+kill "$SLPID" 2>/dev/null; wait "$SLPID" 2>/dev/null
+rm -f "${JOBS_DIR}/job-9989.json"
+
+# A confirm="token" op ARMS and does not act. `session.dismiss` is the safe
+# one to prove it on: the record moves to retired/ and is never deleted, and
+# the session's next hook would write it straight back.
+OSID="validate-op-confirm"
+"$REG" upsert testkind "$OSID" "dir=/tmp" "status=idle" >/dev/null 2>&1
+OUT="$(python3 "$CTL" op session.dismiss \
+       --arg session.kind=testkind --arg "session.id=${OSID}" 2>/dev/null)"
+OTOK="$(jq -r '.confirm.id // ""' <<<"$OUT")"
+if [ "$(jq -r .error.code <<<"$OUT")" = "needs_confirm" ] \
+    && [ -n "$OTOK" ] && [ "$(jq -r .confirm.ttl <<<"$OUT")" = "20" ] \
+    && [ -f "${REG_DIR}/testkind-${OSID}.json" ] \
+    && [ "$(ls -1 "$CONF_DIR" 2>/dev/null | wc -l)" = "1" ]; then
+    ok "op-arms-rather-than-executes"
+else bad "op-arms-rather-than-executes" "$OUT"; fi
+
+# A MISMATCHED TOKEN REFUSES WITHOUT CONSUMING. Popping the record first and
+# validating afterwards is the obvious shape and it is wrong: one malformed
+# message would silently disarm a confirmation the user is holding, and their
+# next — correct — click would come back "expired" with nothing having
+# happened and no way to tell why (§3.5). The token above is armed for
+# `session.dismiss`; offering it to `session.private` must bounce off and
+# leave the record exactly where it was.
+OUT="$(python3 "$CTL" op session.private --arg session.kind=testkind \
+       --arg "session.id=${OSID}" --arg on=false --confirm "$OTOK" 2>/dev/null)"
+if [ "$(jq -r .error.code <<<"$OUT")" = "mismatch" ] \
+    && [ "$(jq -r .error.armed_for <<<"$OUT")" = "session.dismiss" ] \
+    && [ "$(ls -1 "$CONF_DIR" 2>/dev/null | wc -l)" = "1" ] \
+    && [ -f "${REG_DIR}/testkind-${OSID}.json" ]; then
+    ok "op-mismatch-does-not-consume"
+else bad "op-mismatch-does-not-consume" "$OUT (records: $(ls -1 "$CONF_DIR" 2>/dev/null | wc -l))"; fi
+
+# ...and the record the mismatch left alone still redeems, through
+# `confirm.redeem` — which until now had no caller at all in the whole
+# machine. It does not re-implement the redeem: it reads the record to learn
+# which op was armed and delegates to execute() with the token, so there is
+# one consume and one expiry check (§2.20). Consumed on success, so a replay
+# is `nothing_pending`.
+OUT="$(python3 "$CTL" op confirm.redeem --arg "id=${OTOK}" 2>/dev/null)"; E=$?
+OUT2="$(python3 "$CTL" op confirm.redeem --arg "id=${OTOK}" 2>/dev/null)"
+if [ "$E" = 0 ] && [ "$(jq -r .data.op <<<"$OUT")" = "session.dismiss" ] \
+    && [ "$(jq -r .data.retired <<<"$OUT")" = "true" ] \
+    && [ ! -f "${REG_DIR}/testkind-${OSID}.json" ] \
+    && [ -f "${RETIRED_DIR}/testkind-${OSID}.json" ] \
+    && [ "$(jq -r .error.code <<<"$OUT2")" = "nothing_pending" ]; then
+    ok "op-redeem-executes-once"
+else bad "op-redeem-executes-once" "$OUT / replay $OUT2"; fi
+rm -f "${RETIRED_DIR}/testkind-${OSID}.json"
+
+# Voice may not reach the redeem, from the CLI either: the caller flags are
+# checked by execute() from the same declaration `catalog()` filters on, so
+# the guarantee holds even for a caller that never read the catalogue. Two
+# locks, one declaration.
+OUT="$(python3 "$CTL" op confirm.redeem --caller voice --arg id=whatever 2>/dev/null)"
+if [ "$(jq -r .error.code <<<"$OUT")" = "bad_args" ] \
+    && grep -qi "voice" <<<"$(jq -r .error.message <<<"$OUT")"; then
+    ok "op-refuses-voice-redeem"
+else bad "op-refuses-voice-redeem" "$OUT"; fi
+
+# Drift #11, closed. `ignis-ctl.py dispatch` parses `--elevated` into opts and
+# has never read it, so the CLI could not arm an elevation at all — the one
+# path a test of the confirm flow wants. The op can, and arming reserves the
+# task exactly as the spoken path does: a real job-N.json, `pending`, `edits`,
+# on the board while the user decides, and NO process spawned. It is never
+# redeemed here — a redeemed elevation starts a coding agent with full
+# permissions, which is not a thing a test may do.
+EPROJ="$(mktemp -d /tmp/ignis-validate-eldisp-XXXXXX)"
+OUT="$(python3 "$CTL" op job.dispatch --json \
+       "{\"project_dir\":\"${EPROJ}\",\"instruction\":\"validation: never confirmed\",\"elevated\":true}" 2>/dev/null)"
+EJ="$(jq -r '.confirm.summary.job_id // ""' <<<"$OUT")"
+if [ "$(jq -r .error.code <<<"$OUT")" = "needs_confirm" ] \
+    && [ "$(jq -r '.confirm.ttl' <<<"$OUT")" = "120" ] && [ -n "$EJ" ] \
+    && [ "$(jq -r .status "${JOBS_DIR}/job-${EJ}.json")" = "pending" ] \
+    && [ "$(jq -r .perm "${JOBS_DIR}/job-${EJ}.json")" = "edits" ] \
+    && [ ! -e "${JOBS_DIR}/job-${EJ}.log" ]; then
+    ok "op-dispatch-elevated-arms"
+else bad "op-dispatch-elevated-arms" "$OUT"; fi
+# An unelevated dispatch that names no project ASKS rather than guessing, and
+# it is a DISTINCT code from a malformed argument — that distinction is what
+# bind() turns into the clarifying question (§5.2).
+OUT="$(python3 "$CTL" op job.dispatch --arg instruction="add a webinar page" 2>/dev/null)"
+OUT2="$(python3 "$CTL" op job.dispatch --json '{"instruction":""}' 2>/dev/null)"
+if [ "$(jq -r .error.code <<<"$OUT")" = "project_required" ] \
+    && [ "$(jq -r .error.code <<<"$OUT2")" = "bad_args" ]; then
+    ok "op-dispatch-project-required"
+else bad "op-dispatch-project-required" "$OUT / $OUT2"; fi
+rm -rf "$EPROJ" "$CONF_DIR" "${JOBS_DIR}"/job-*.json "${JOBS_DIR}"/job-*.log \
+       "${IGNIS_AGENTS_DIR}/focus.json"
+
+# `plan` routes and stops. It is PARTIAL and says so in the output: bind() is
+# Phase 4, so `op` and `args` are present and honestly null rather than
+# guessed. Asserting on `partial` is what stops a later phase quietly
+# shipping a half-bound plan that reads like a whole one.
+OUT="$(python3 "$CTL" plan "stop task three" 2>/dev/null)"
+if [ "$(jq -r .partial <<<"$OUT")" = "true" ] \
+    && [ "$(jq -r .intent.intent <<<"$OUT")" = "stop" ] \
+    && [ "$(jq -r '.op // "null"' <<<"$OUT")" = "null" ] \
+    && [ "$(jq -r '.args // "null"' <<<"$OUT")" = "null" ] \
+    && [ "$(jq -r '.candidate_ops | index("job.stop") != null' <<<"$OUT")" = "true" ] \
+    && [ ! -e "${IGNIS_AGENTS_DIR}/focus.json" ] \
+    && [ -z "$(ls "$JOBS_DIR"/job-*.json 2>/dev/null)" ]; then
+    ok "plan-partial-no-side-effects"
+else bad "plan-partial-no-side-effects" "$OUT"; fi
+
+# The intent -> candidate-op map is the only place that correspondence is
+# data rather than a chain of elifs, so it is the only place it can rot. An
+# intent route() can emit with no entry would make `plan` silently claim no
+# op exists; an op name that has been renamed would make it name a ghost.
+R="$(python3 - "$CTL" 2>&1 <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ctl", sys.argv[1])
+ctl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ctl)
+import ignis_ops
+assert set(ctl.INTENT_OPS) == ctl.INTENTS, \
+    "map vs INTENTS: %s" % sorted(set(ctl.INTENT_OPS) ^ ctl.INTENTS)
+for intent, names in ctl.INTENT_OPS.items():
+    for n in names:
+        assert n in ignis_ops.REGISTRY, "%s names a ghost op %r" % (intent, n)
+# chat and confirm reach no op BY DESIGN — chat is the absence of a verb, and
+# nothing spoken may ever reach confirm.redeem (§0.2, §3.4). If either ever
+# grows an entry, that is the thing to notice.
+assert ctl.INTENT_OPS["chat"] == [] and ctl.INTENT_OPS["confirm"] == []
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "plan-intent-map"; else bad "plan-intent-map" "$R"; fi
+
+# EVERY EXISTING VERB STILL WORKS. agentspeak, ignis-job.sh, hush.sh, the
+# Claude hooks, the `ignis` wrapper, ignis-web.py and both validation suites
+# shell out to these by name; §4.1 promises them one release, so a rename is
+# a broken machine rather than a failed refactor. And the help that names
+# them is GENERATED from the same table main() dispatches on, which is drift
+# #1-#10 closed by construction: the docstring cannot omit a verb that
+# exists, or advertise one that does not.
+R="$(python3 - "$CTL" 2>&1 <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ctl", sys.argv[1])
+ctl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ctl)
+import ignis_ops
+
+ALIASES = {"handle", "route", "dispatch", "stop-job", "stop-job-id",
+           "focus-job", "send", "read", "diff", "undo", "confirm-id",
+           "pending-id", "reminders", "parse-when", "jobs", "status",
+           "status-facts", "clarify", "clarify-prompt", "resolve", "ack",
+           "murmur"}
+gone = sorted(ALIASES - set(ctl.VERBS))
+assert not gone, "verbs dropped: %s" % gone
+for new in ("op", "ops", "plan"):
+    assert new in ctl.VERBS, "%s is not registered" % new
+
+text = ctl.usage()
+for name in ctl.VERBS:
+    assert "\n  %s " % name in text, "help omits the verb %r" % name
+for name in ignis_ops.REGISTRY:
+    assert "\n  %s " % name in text, "help omits the op %r" % name
+for intent in ctl.INTENTS:
+    assert intent in text.rsplit("Intents", 1)[-1], intent
+# The docstring must not carry a hand-written verb list again. This exact
+# line is what drift #1 was: a verb advertised as taking an id, which in fact
+# takes a fuzzy target and stops whichever task scores highest.
+doc = ctl.__doc__ or ""
+assert "ignis-ctl.py stop-job <id>" not in doc, "the drifting list is back"
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "cli-verbs-and-help"; else bad "cli-verbs-and-help" "$R"; fi
+
 say "Clarification layer (GLM turbo, cloud)"
 R="$(python3 "$CTL" clarify "status report" 2>/dev/null)"
 if jq -e '.command' <<<"$R" >/dev/null 2>&1 && ! jq -e '.question' <<<"$R" >/dev/null 2>&1; then
