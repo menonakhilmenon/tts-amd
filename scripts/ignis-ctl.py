@@ -1607,48 +1607,31 @@ def do_reminder(intent):
         time.strftime("%H:%M", time.localtime(d["due"])), d["text"])
 
 
-def active_reminders():
-    """Pending reminders: records whose transient timer still exists.
-    The jsonl is append-only (ntfs3); dead entries are simply skipped,
-    and the file is tiny — no compaction needed."""
-    recs = []
-    try:
-        seen = set()
-        for line in open(REMINDERS_FILE):
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            if r.get("unit") and r["unit"] not in seen:
-                seen.add(r["unit"])
-                recs.append(r)
-    except OSError:
-        return []
-    out = []
-    for r in recs:
-        if r.get("due", 0) < time.time() - 5:
-            continue
-        try:
-            st = subprocess.run(
-                ["systemctl", "--user", "is-active", r["unit"] + ".timer"],
-                capture_output=True, text=True, timeout=5)
-            if st.stdout.strip() in ("active", "activating"):
-                out.append(r)
-        except Exception:
-            pass
-    return sorted(out, key=lambda r: r.get("due", 0))
+# Pending reminders, soonest first. It moved to ignis_ops with the ops that
+# depend on it: `reminder.list` IS this list, and `reminder.cancel`'s bind()
+# below needs the same rows to match spoken words against before it can name
+# an exact unit. Aliased rather than re-exported by hand, so there is one
+# definition.
+active_reminders = ignis_ops.active_reminders
 
 
-def do_reminders(intent):
-    """List or cancel pending reminders."""
-    active = active_reminders()
+def do_reminders(intent, caller="voice"):
+    """List or cancel pending reminders — phrase() over `reminder.list` and
+    `reminder.cancel`, with the word matching in between kept here.
+
+    "cancel the stretch reminder" / "cancel all" is bind(): it turns spoken
+    words into exact unit names, and the op takes only those. Same rule as
+    job_id (docs/command-protocol.md §2.19)."""
     if intent.get("setting") != "cancel":
-        if not active:
+        r = ignis_ops.execute("reminder.list", {}, _ctx(caller))
+        rows = r["data"]["reminders"] if r["ok"] else []
+        if not rows:
             return "No reminders pending."
         parts = ["at %s, %s" % (time.strftime(
-            "%H:%M", time.localtime(r["due"])), r["text"]) for r in active]
+            "%H:%M", time.localtime(r["due"])), r["text"]) for r in rows]
         return "%d reminder%s pending: %s." % (
-            len(active), "s" if len(active) != 1 else "", "; ".join(parts))
+            len(rows), "s" if len(rows) != 1 else "", "; ".join(parts))
+    active = active_reminders()
     if not active:
         return "There is nothing to cancel — no reminders pending."
     target = (intent.get("target") or "all").lower()
@@ -2271,7 +2254,8 @@ def main(argv):
     elif cmd == "reminders":
         print(do_reminders({"intent": "reminders",
                             "setting": args[0] if args else None,
-                            "target": args[1] if len(args) > 1 else None}))
+                            "target": args[1] if len(args) > 1 else None},
+                           caller="cli"))
     elif cmd == "send":
         print(do_send({"intent": "send", "target": args[0] if args else None,
                        "instruction": " ".join(args[1:])}))

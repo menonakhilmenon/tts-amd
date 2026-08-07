@@ -274,6 +274,44 @@ def load_projects(skip_private=False):
     return projects
 
 
+def active_reminders():
+    """Pending reminders, soonest first: ledger records whose transient timer
+    still exists.
+
+    The reader half of the reminder ops, and a plain function as well as an
+    op because `reminder.cancel`'s bind() needs the same list to match spoken
+    words against ("cancel the stretch reminder") before it can name a unit.
+
+    The jsonl is append-only (ntfs3, §5.5); dead entries are skipped rather
+    than rewritten, and the file is tiny — no compaction, ever."""
+    recs = []
+    try:
+        seen = set()
+        for line in open(REMINDERS_FILE):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("unit") and r["unit"] not in seen:
+                seen.add(r["unit"])
+                recs.append(r)
+    except OSError:
+        return []
+    out = []
+    for r in recs:
+        if r.get("due", 0) < time.time() - 5:
+            continue
+        try:
+            st = subprocess.run(
+                ["systemctl", "--user", "is-active", r["unit"] + ".timer"],
+                capture_output=True, text=True, timeout=5)
+            if st.stdout.strip() in ("active", "activating"):
+                out.append(r)
+        except Exception:                                        # noqa: BLE001
+            pass
+    return sorted(out, key=lambda r: r.get("due", 0))
+
+
 def find_session(kind, session_id):
     """One registry record by its EXACT identity, or None.
 
@@ -1372,6 +1410,24 @@ def reminder_create(ctx, seconds, text=None):
         pass
     ctx.log("reminder set +%ds (%s): %r" % (seconds, unit, say[:80]))
     return Ok(unit=unit, due=due_ts, seconds=seconds, text=say)
+
+
+@op("reminder.list",
+    args={},
+    mutates=False, confirm="none",
+    speech="Say what reminders are still pending.",
+    cli=True, ui=True, voice=True)
+def reminder_list(ctx):
+    """What is still armed, soonest first.
+
+    A record whose timer is no longer active/activating is SKIPPED, not
+    reported: the ledger is append-only, so it is a history of everything
+    ever set, and systemd is the authority on what will actually ring. That
+    is why this is not a no-op read of a file."""
+    rows = active_reminders()
+    return Ok(reminders=[{"unit": r.get("unit"), "text": r.get("text"),
+                          "due": r.get("due")} for r in rows],
+              count=len(rows))
 
 
 if __name__ == "__main__":
