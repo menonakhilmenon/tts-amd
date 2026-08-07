@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""The command layer: one home for every mutation Ignis can perform.
+
+`ignis_ops.py` is to MUTATION what `ignis_agents.py` is to READING — the
+single home, imported by everyone, copied by no one. The authoritative
+contract is `docs/command-protocol.md`; this module implements it, and where
+the two disagree the document is changed first (the house rule it inherits
+from `docs/web-protocol.md:5`).
+
+    execute(name, args, ctx)    the ONLY entry point. Validates against the
+                                op's schema, checks the caller may invoke it,
+                                logs the invocation, applies the confirm rule,
+                                runs the body, returns the envelope.
+    catalog(for_caller=None)    the registry as JSON — what the router prompt,
+                                the page's capability list and `--help` are
+                                generated from rather than maintained.
+
+Every op returns exactly one shape and nothing else ever crosses the
+boundary:
+
+    {"ok": true,  "op": "job.stop", "data":  {...}}
+    {"ok": false, "op": "job.stop", "error": {"code": ..., "message": ...}}
+
+An op contains no prose, no speech, no LLM call, and never prints. It returns
+facts; the caller decides whether any of them are spoken. Identities are
+exact — an unknown id is an `Err`, never the nearest match, because the
+fallback that helps a spoken "stop the clock task" would mean a button
+labelled "stop task 7" stopping task 4 (`load_job_exact` below).
+
+STDLIB ONLY, and that is load-bearing: `ignis-ctl.py` runs on the system
+python and `ignis-web.py` on the venv python, so both import this file and
+neither can bring a third-party dependency to it.
+
+Standalone check (prints the catalogue):
+
+    python3 scripts/ignis_ops.py
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ignis_agents  # noqa: E402  the one shared reader; ops never re-implement one
+
+REPO = "/var/mnt/hdd/tts-amd"
+VOICE = os.path.join(REPO, ".voice")
+# Resolved here rather than imported from ignis-ctl.py for the same reason
+# ignis_agents.py resolves them itself: this module is imported by BOTH
+# processes, and a hyphenated filename is not importable anyway. The rules are
+# the ones stated at ignis-ctl.py:49-62 — IGNIS_AGENTS_DIR redirects the
+# mutable controller state, IGNIS_REGISTRY_ROOT redirects the machine-wide
+# half, and validate-ignis.sh depends on both.
+AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
+REG_ROOT = os.environ.get("IGNIS_REGISTRY_ROOT", os.path.join(VOICE, "agents"))
+JOBS_DIR = os.path.join(AGENTS_DIR, "jobs")
+FOCUS_FILE = os.path.join(AGENTS_DIR, "focus.json")
+CONFIRM_DIR = os.path.join(AGENTS_DIR, "confirm")
+LOG = os.path.join(VOICE, "ignis.log")
+REGISTRY_SH = os.path.join(REPO, "scripts", "agent-registry.sh")
+# agent-registry.sh remains the SOLE WRITER of the registry. Nothing in this
+# module writes a registry record; the session ops shell out to it exactly as
+# ignis-web.py's _run_agent_op did.
+REGISTRY_TIMEOUT = 60
+
+# Session ids are UUIDs and kinds are `claude`/`opencode`. Nothing reaches a
+# subprocess argument list unvalidated even though there is no shell in the
+# path — a session id with a slash in it would escape the registry's naming
+# convention, which is a correctness problem before it is a security one.
+# Deliberately NOT an enum on `kind`: today's `_agent_target_ok`
+# (ignis-web.py:1299) accepts any matching kind, and narrowing it would be a
+# behaviour change rather than a refactor. See docs/command-protocol.md §2.13.
+AGENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+CALLERS = ("cli", "ui", "voice")
+
+# The closed error vocabulary of docs/command-protocol.md §1.2. Adding a code
+# is a change to that document first.
+ERROR_CODES = frozenset((
+    "bad_args", "no_such_job", "no_such_session", "no_such_project",
+    "project_required", "private_session", "needs_confirm", "not_running",
+    "job_running", "missing_dir", "not_git", "has_commits", "too_broad",
+    "nothing_to_do", "expired", "mismatch", "nothing_pending",
+    "subprocess_failed", "timeout", "io_error",
+))
+
+
+# ------------------------------------------------------------------ plumbing
+
+def _default_log(msg):
+    try:
+        os.makedirs(VOICE, exist_ok=True)
+        try:
+            # Rotate by rename, never truncate (ntfs3).
+            if os.path.getsize(LOG) > 2_000_000:
+                os.replace(LOG, LOG + ".1")
+        except OSError:
+            pass
+        with open(LOG, "a") as f:
+            f.write("[%s] %s\n" % (time.strftime("%F %T"), msg))
+    except Exception:
+        pass
+
+
+def atomic_write_json(path, obj, logger=None):
+    """All shared state goes through here: tmp + os.replace, never
+    open("w") — concurrent O_TRUNC on this ntfs3 disk wedges the inode in
+    unkillable D-state (2026-07-17/-18, and focus.json had two racing
+    truncate-writers until 2026-07-21). Best-effort: state files are
+    conveniences, a failed write logs and degrades, never crashes the handler
+    mid-command.
+
+    `ignis-ctl.py:atomic_write_json` delegates here so there is one
+    implementation of the discipline this disk requires, not two."""
+    logger = logger or _default_log
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        try:
+            with open(tmp, "x") as f:
+                json.dump(obj, f)
+            os.replace(tmp, path)
+        except OSError:
+            # Never strand the tmp: a leftover makes every later open("x")
+            # fail (the 2026-07-20 stt-last.json lesson).
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception as e:
+        logger("state write failed for %s: %s" % (os.path.basename(path), e))
+
+
+def job_path(job_id):
+    return os.path.join(JOBS_DIR, "job-%d.json" % int(job_id))
+
+
+def save_job(job):
+    """One job record, written whole. Raises on failure, deliberately: a
+    caller that has just spawned a process needs to know the record did not
+    land, and `execute()` turns the exception into Err("io_error") rather than
+    letting it cross the boundary.
+
+    Per-process tmp name, same rule as agent-registry.sh: a fixed "<p>.tmp"
+    means two writers for one job open the same path with O_TRUNC, which on
+    this ntfs3 disk is the pattern that leaves a sized-but-empty file behind.
+    Job records have several writers — ignis-job.sh, job.stop, the confirm
+    path."""
+    os.makedirs(JOBS_DIR, exist_ok=True)
+    p = job_path(job["id"])
+    tmp = "%s.%d.tmp" % (p, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(job, f, indent=1)
+    os.replace(tmp, p)
+    return p
+
+
+def load_job_exact(job_id):
+    """One job by its literal id, or None. No fuzzy matching, ever.
+
+    `resolve_job_target()` exists to interpret SPEECH: it takes "the clock
+    task", scores it against project names, and falls through to an arbitrary
+    job when nothing matches, because answering a voice command with the most
+    plausible guess is better than answering it with silence. A CLICK has none
+    of that ambiguity to resolve, and the same fallback that helps a spoken
+    command would mean a button labelled "stop task 7" stopping task 4
+    whenever task 7's record had just been retired.
+
+    This is the general rule of the command layer, not a special case:
+    docs/command-protocol.md §5.3. Fuzzy resolution happens in front of
+    execute(), never inside it."""
+    try:
+        jid = int(job_id)
+    except (TypeError, ValueError):
+        return None
+    try:
+        with open(job_path(jid)) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def set_focus(job_id, logger=None):
+    """Remember which task the conversation is currently about.
+
+    Writes through atomic_write_json (tmp + os.replace, never open("w")):
+    focus.json had two racing truncate-writers until 2026-07-21 and this disk
+    is ntfs3."""
+    try:
+        job_id = int(job_id)
+    except (TypeError, ValueError):
+        return
+    atomic_write_json(FOCUS_FILE, {"job_id": job_id, "ts": int(time.time())},
+                      logger)
+
+
+# ------------------------------------------------------------------- results
+
+class Ok(object):
+    """Facts, never prose. `execute()` stamps the op name on the way out."""
+
+    __slots__ = ("data",)
+
+    def __init__(self, **data):
+        self.data = data
+
+
+class Err(object):
+    """A refusal with a code from the closed vocabulary (§1.2).
+
+    `message` is a short English DIAGNOSTIC for the log and the CLI — the one
+    place prose is tolerated — and `phrase()` must not read it: a spoken reply
+    is composed from `code` and the structured fields, so that changing a
+    diagnostic never changes what Ignis says. Every other keyword becomes a
+    structured detail. Put the fact in a field, not in the sentence."""
+
+    __slots__ = ("code", "message", "fields")
+
+    def __init__(self, code, message=None, **fields):
+        self.code = code
+        self.message = message or code
+        self.fields = fields
+
+
+def _envelope(name, result, extra=None):
+    if isinstance(result, Ok):
+        env = {"ok": True, "op": name, "data": result.data}
+    else:
+        err = {"code": result.code, "message": result.message}
+        err.update(result.fields)
+        env = {"ok": False, "op": name, "error": err}
+    if extra:
+        env.update(extra)
+    return env
+
+
+class Ctx(object):
+    """Who is asking, and how to say so in the log.
+
+    `caller` is one of cli/ui/voice and is checked against the op's caller
+    flags before the body runs. `confirmed` is a TRANSITIONAL escape hatch:
+    it says the caller has already satisfied this op's confirmation
+    requirement through a mechanism outside this module — today that is
+    ignis-web.py's in-memory `hub.agent_confirms`, redeemed in `on_text`
+    before `_run_agent_op` is ever reached (ignis-web.py:1924-1935). Phase 3
+    moves the page onto `{"t":"op"}` with a token from this module's store and
+    DELETES this flag. Nothing else may set it, and no op may ever set it for
+    itself — an op that performs its own confirmation inline instead of arming
+    is exactly what docs/command-protocol.md §3.4 forbids."""
+
+    __slots__ = ("caller", "invocation", "log", "confirmed")
+
+    def __init__(self, caller="cli", invocation=None, logger=None,
+                 confirmed=False):
+        self.caller = caller if caller in CALLERS else "cli"
+        self.invocation = invocation
+        self.log = logger or _default_log
+        self.confirmed = bool(confirmed)
+
+
+# ------------------------------------------------------------------ registry
+
+class _Op(object):
+    __slots__ = ("name", "fn", "args", "mutates", "confirm", "ttl",
+                 "confirm_if", "confirm_when", "prepare", "private_guard",
+                 "speech", "cli", "ui", "voice")
+
+    def __init__(self, **kw):
+        for k in self.__slots__:
+            setattr(self, k, kw.get(k))
+
+    def confirm_class(self, args):
+        """"none" or "token" for THIS invocation.
+
+        Two ops in the catalogue are gated on an argument rather than
+        outright — `session.private` asks only when turning privacy OFF, and
+        `job.dispatch`/`job.send` only when `elevated` — so the class cannot
+        be a bare constant on the registration."""
+        if self.confirm != "token":
+            return "none"
+        if self.confirm_if is not None and not self.confirm_if(args):
+            return "none"
+        return "token"
+
+
+REGISTRY = {}
+
+
+def op(name, args=None, mutates=False, confirm="none", ttl=None,
+       confirm_if=None, confirm_when=None, prepare=None,
+       private_guard=False, speech="", cli=True, ui=True, voice=False):
+    """Declare one op. See docs/command-protocol.md §1.4.
+
+    args          JSON-Schema-shaped, restricted to the types in _coerce().
+                  Validated by the dispatcher BEFORE the body runs, so no op
+                  body checks its own types.
+    confirm       "none" | "token"; `ttl` (seconds) is required iff "token".
+    confirm_if    optional callable(args) -> bool, for ops that are gated on
+                  an argument rather than outright.
+    confirm_when  a short label for the catalogue, e.g. "when `on` is false".
+    prepare       optional callable(ctx, **args) -> Err | {"captured": {...},
+                  "summary": {...}}. Run at ARM time on a confirm="token" op.
+                  This is what makes `job.undo` expressible: it must delete
+                  exactly the untracked files it saw when it armed, so the
+                  record carries captured state and the token covers it
+                  (§3.2). Unused by the ops moved in Phase 1a; it exists so
+                  Phase 1c does not have to invent it under pressure.
+    private_guard declared PER OP, never blanket. is_private() fails closed on
+                  a record it cannot name, and job records carry no `kind` —
+                  so a blanket check in execute() would refuse every `job.*`
+                  op. That trap already emptied the project list once
+                  (ignis-ctl.py:993-996). §5.1.
+    speech        what the router's catalogue tells Ignis this op does.
+    cli/ui/voice  who may invoke it. `voice` is set exactly where an intent
+                  exists today; widening it is a deliberate later decision,
+                  not a side effect of a refactor.
+    """
+    if confirm not in ("none", "token"):
+        raise ValueError("confirm must be none|token, not %r" % confirm)
+    if confirm == "token" and not ttl:
+        raise ValueError("confirm=token needs a ttl (%s)" % name)
+
+    def deco(fn):
+        REGISTRY[name] = _Op(name=name, fn=fn, args=args or {},
+                             mutates=mutates, confirm=confirm, ttl=ttl,
+                             confirm_if=confirm_if, confirm_when=confirm_when,
+                             prepare=prepare, private_guard=private_guard,
+                             speech=speech, cli=cli, ui=ui, voice=voice)
+        return fn
+    return deco
+
+
+def catalog(for_caller=None):
+    """The registry as JSON. Omits every op the given caller may not invoke —
+    which is how `voice=False` on `confirm.redeem` becomes a filter in one
+    function rather than a habit spread over a prompt (§3.4)."""
+    out = {}
+    for name, spec in sorted(REGISTRY.items()):
+        if for_caller and not getattr(spec, for_caller, False):
+            continue
+        out[name] = {"args": spec.args, "mutates": spec.mutates,
+                     "confirm": spec.confirm, "ttl": spec.ttl,
+                     "confirm_when": spec.confirm_when,
+                     "speech": spec.speech,
+                     "callers": [c for c in CALLERS if getattr(spec, c)]}
+    return out
+
+
+# ---------------------------------------------------------- schema validation
+
+def _coerce(key, spec, value):
+    """One argument, coerced to its declared type or an Err.
+
+    Coercion is by the schema and never by guess: an `--arg job_id=7` from a
+    shell caller becomes the integer 7, and `job_id=seven` becomes bad_args
+    rather than anything at all."""
+    typ = spec.get("type", "string")
+    if typ == "integer":
+        if isinstance(value, bool):
+            return Err("bad_args", "%s must be an integer" % key, arg=key)
+        if isinstance(value, int):
+            iv = value
+        else:
+            try:
+                iv = int(str(value).strip())
+            except (TypeError, ValueError):
+                return Err("bad_args", "%s must be an integer" % key, arg=key)
+        lo, hi = spec.get("minimum"), spec.get("maximum")
+        if spec.get("clamp"):
+            if lo is not None:
+                iv = max(lo, iv)
+            if hi is not None:
+                iv = min(hi, iv)
+        elif (lo is not None and iv < lo) or (hi is not None and iv > hi):
+            return Err("bad_args", "%s is out of range" % key, arg=key)
+        return iv
+    if typ == "boolean":
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return bool(value)
+        s = str(value).strip().lower()
+        if s in ("true", "1", "on", "yes"):
+            return True
+        if s in ("false", "0", "off", "no"):
+            return False
+        return Err("bad_args", "%s must be a boolean" % key, arg=key)
+    if typ == "string":
+        if not isinstance(value, str):
+            return Err("bad_args", "%s must be a string" % key, arg=key)
+        if spec.get("enum") and value not in spec["enum"]:
+            return Err("bad_args", "%s is not one of %s"
+                       % (key, "/".join(spec["enum"])), arg=key)
+        if spec.get("minLength") and len(value.strip()) < spec["minLength"]:
+            return Err("bad_args", "%s must not be empty" % key, arg=key)
+        return value
+    if typ == "session":
+        # The exact identity of a session: {"kind": ..., "id": ...}. Both
+        # halves are validated here so no op body checks them and no caller
+        # can forget to.
+        if not isinstance(value, dict):
+            return Err("bad_args", "%s must be {kind, id}" % key, arg=key)
+        kind, ident = value.get("kind"), value.get("id")
+        if not (isinstance(kind, str) and AGENT_ID_RE.match(kind)
+                and isinstance(ident, str) and AGENT_ID_RE.match(ident)):
+            return Err("bad_args", "%s has no usable kind/id" % key, arg=key)
+        return {"kind": kind, "id": ident}
+    if typ == "path":
+        if not isinstance(value, str) or not value:
+            return Err("bad_args", "%s must be a path" % key, arg=key)
+        return value
+    if typ in ("object", "array"):
+        want = dict if typ == "object" else list
+        if not isinstance(value, want):
+            return Err("bad_args", "%s must be a %s" % (key, typ), arg=key)
+        return value
+    return Err("bad_args", "%s has an unknown declared type %r" % (key, typ),
+               arg=key)
+
+
+def _validate(spec, args):
+    args = args or {}
+    if not isinstance(args, dict):
+        return Err("bad_args", "arguments must be an object")
+    unknown = sorted(set(args) - set(spec.args))
+    if unknown:
+        return Err("bad_args", "unknown argument %r" % unknown[0],
+                   arg=unknown[0])
+    out = {}
+    for key, aspec in spec.args.items():
+        if key not in args or args[key] is None:
+            if aspec.get("required"):
+                return Err("bad_args", "missing required argument %r" % key,
+                           arg=key)
+            out[key] = aspec.get("default")
+            continue
+        got = _coerce(key, aspec, args[key])
+        if isinstance(got, Err):
+            return got
+        out[key] = got
+    return out
+
+
+# ---------------------------------------------------- confirmation, one store
+
+def canonical_json(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      default=str)
+
+
+def confirm_id(name, args, captured, expires):
+    """The token, derived from the request itself (§3.3).
+
+    Three properties do the security work and none of them needs a secret:
+
+    * It is not a phrase. STT cannot produce "job.undo:9f2c1a04d3b7e6f1", so
+      the room cannot confirm anything however clean the audio is.
+    * It changes whenever the request does, so a click on a stale button — an
+      expired request, or one superseded by a newer one — cannot confirm the
+      request that replaced it.
+    * It binds the op to the target: a token armed for stop/task 7 cannot
+      execute dismiss/task 7, and that falls out of the derivation rather
+      than being a second compare in a second place.
+    """
+    blob = canonical_json([name, args, captured or {}, expires])
+    return "%s:%s" % (name, hashlib.sha256(blob.encode()).hexdigest()[:16])
+
+
+def _confirm_path(cid):
+    # The id carries a ':' and this disk is ntfs3, where ':' in a filename is
+    # the alternate-data-stream separator. The id keeps its colon; the
+    # FILENAME does not.
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", cid)
+    return os.path.join(CONFIRM_DIR, safe + ".json")
+
+
+def _sweep_confirms(now=None):
+    """Opportunistic, on every read. There are never more than a handful."""
+    now = now or time.time()
+    try:
+        names = os.listdir(CONFIRM_DIR)
+    except OSError:
+        return
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        p = os.path.join(CONFIRM_DIR, n)
+        try:
+            with open(p) as fh:
+                if json.load(fh).get("expires", 0) > now:
+                    continue
+        except (OSError, ValueError):
+            pass
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def arm(name, args, ctx, captured=None, summary=None, ttl=None):
+    """Write one confirm record and return the {id, summary, ttl, expires}
+    block that rides alongside Err("needs_confirm").
+
+    MANY, not one. `set_pending()` overwrites, so arming a second elevation
+    silently discards the first; the board can legitimately have several rows
+    armed at once. Keyed by id, each with its own expiry. On disk rather than
+    in memory so the CLI and the server agree, and so a web-server restart
+    does not silently disarm a confirmation the user is holding."""
+    _sweep_confirms()
+    ttl = int(ttl or REGISTRY[name].ttl or 120)
+    expires = int(time.time()) + ttl
+    cid = confirm_id(name, args, captured, expires)
+    rec = {"id": cid, "op": name, "args": args, "captured": captured or {},
+           "expires": expires, "armed_by": ctx.caller, "ts": int(time.time())}
+    atomic_write_json(_confirm_path(cid), rec, ctx.log)
+    return {"id": cid, "summary": summary if summary is not None else args,
+            "ttl": ttl, "expires": expires}
+
+
+def read_confirm(cid):
+    """The armed record, or None. Never consumes."""
+    if not cid:
+        return None
+    try:
+        with open(_confirm_path(cid)) as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if rec.get("id") != cid:
+        return None
+    return rec
+
+
+def take(cid, name=None, args=None):
+    """Redeem a confirmation. Returns (record, Err).
+
+    Consumed on success or expiry, NEVER on a mismatch. Popping the record
+    first and validating afterwards is the obvious shape and it is wrong: a
+    single malformed message would silently disarm a confirmation the user is
+    holding, and their next — correct — click would come back "that
+    confirmation has expired", with nothing having happened and no way to tell
+    why. Refusing without consuming means the wrong request is rejected and
+    the right one still works; the TTL bounds it either way (§3.5)."""
+    _sweep_confirms()
+    rec = read_confirm(cid)
+    if rec is None:
+        return None, Err("nothing_pending", "no confirmation armed under that id",
+                         id=cid)
+    if name is not None and rec.get("op") != name:
+        return None, Err("mismatch", "that confirmation was for something else",
+                         id=cid, armed_for=rec.get("op"))
+    if args is not None and rec.get("args") != args:
+        return None, Err("mismatch", "that confirmation was for something else",
+                         id=cid, armed_for=rec.get("op"))
+    if rec.get("expires", 0) <= time.time():
+        try:
+            os.unlink(_confirm_path(cid))
+        except OSError:
+            pass
+        return None, Err("expired", "that confirmation has expired", id=cid)
+    try:
+        os.unlink(_confirm_path(cid))
+    except OSError:
+        pass
+    return rec, None
+
+
+def pending_any():
+    """True while any unexpired confirmation awaits its click."""
+    _sweep_confirms()
+    try:
+        names = [n for n in os.listdir(CONFIRM_DIR) if n.endswith(".json")]
+    except OSError:
+        return False
+    return bool(names)
+
+
+# ---------------------------------------------------------------- dispatcher
+
+_CLIP = ("instruction", "text", "prompt", "message")
+
+
+def _loggable(args):
+    out = {}
+    for k, v in (args or {}).items():
+        if k in _CLIP and isinstance(v, str) and len(v) > 120:
+            v = v[:119] + "…"
+        out[k] = v
+    return out
+
+
+def execute(name, args=None, ctx=None, confirm=None):
+    """The only entry point. Returns the §1.1 envelope, never raises.
+
+    Order matters and is fixed: validate the schema -> check the caller may
+    invoke this op -> LOG THE INVOCATION -> apply the confirm rule -> run the
+    body. The log comes before the body because a model's entire output is an
+    op name and an argument dict; that dict is the audit trail, and it has to
+    exist even when the op then crashes (§5.6)."""
+    ctx = ctx or Ctx()
+    spec = REGISTRY.get(name)
+    if spec is None:
+        return _envelope(name, Err("bad_args", "no such op %r" % name,
+                                   op_name=name))
+    try:
+        bound = _validate(spec, args)
+        if isinstance(bound, Err):
+            ctx.log("op %s from %s: %s" % (name, ctx.caller, bound.message))
+            return _envelope(name, bound)
+        if not getattr(spec, ctx.caller, False):
+            return _envelope(name, Err(
+                "bad_args", "%s may not be invoked from %s"
+                % (name, ctx.caller), caller=ctx.caller))
+
+        ctx.log("op %s from %s args=%s%s"
+                % (name, ctx.caller,
+                   canonical_json(_loggable(bound)),
+                   " confirm=%s" % confirm if confirm else ""))
+
+        record = None
+        if spec.confirm_class(bound) == "token" and not ctx.confirmed:
+            if confirm:
+                record, err = take(confirm, name, bound)
+                if err is not None:
+                    return _envelope(name, err)
+            else:
+                captured, summary = {}, None
+                if spec.prepare is not None:
+                    prepared = spec.prepare(ctx, **bound)
+                    if isinstance(prepared, Err):
+                        return _envelope(name, prepared)
+                    captured = prepared.get("captured") or {}
+                    summary = prepared.get("summary")
+                block = arm(name, bound, ctx, captured, summary)
+                return _envelope(
+                    name,
+                    Err("needs_confirm", "%s needs a click" % name),
+                    {"confirm": block})
+
+        if record is not None and record.get("captured"):
+            # Handed to bodies that armed captured state (job.undo). Nothing
+            # in Phase 1a takes it; the kwarg is only passed when there is
+            # something to pass.
+            result = spec.fn(ctx, captured=record["captured"], **bound)
+        else:
+            result = spec.fn(ctx, **bound)
+    except Exception as e:                                   # noqa: BLE001
+        # No exceptions across the boundary: an op that raises is a bug, and
+        # the dispatcher turns it into a refusal so a caller never has to
+        # choose between a crash and a hang (§1.3.5).
+        ctx.log("op %s raised: %r" % (name, e))
+        return _envelope(name, Err("io_error", "%s failed: %s" % (name, e)))
+    if not isinstance(result, (Ok, Err)):
+        ctx.log("op %s returned %r, not Ok/Err" % (name, type(result)))
+        return _envelope(name, Err("io_error", "%s returned nothing usable"
+                                   % name))
+    if isinstance(result, Err) and result.code not in ERROR_CODES:
+        ctx.log("op %s used an undeclared error code %r" % (name, result.code))
+    return _envelope(name, result)
+
+
+# ------------------------------------------------------------ shared guards
+
+def guard_private(session, ctx=None):
+    """Err("private_session") if the session carries the hands-off mark.
+
+    Declared per op via `private_guard=True`, NEVER blanket in execute():
+    is_private() fails closed on a record it cannot name, and job records
+    carry no `kind`, so a blanket check would refuse every `job.*` op — the
+    trap that already emptied the project list once (ignis-ctl.py:993-996).
+
+    `session.private` and `session.dismiss` deliberately do NOT carry this
+    guard: un-marking a private session is the one act that must still work
+    on one, and dismissing a row the board already shows is what the board
+    does today. §5.1 says "every session.* op" and is over-broad on both
+    counts."""
+    if ignis_agents.is_private(session.get("kind"), session.get("id")):
+        return Err("private_session", "that session is private",
+                   session=session)
+    return None
+
+
+def _registry_sh(ctx, *argv):
+    """Shell out to agent-registry.sh, the SOLE WRITER of the registry.
+    Returns None on success, an Err otherwise. Nothing here writes a registry
+    record from Python."""
+    cmd = ["bash", REGISTRY_SH] + [str(a) for a in argv]
+    try:
+        p = subprocess.run(cmd, timeout=REGISTRY_TIMEOUT,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except subprocess.TimeoutExpired:
+        ctx.log("agent-registry.sh %s timed out" % argv[0])
+        return Err("timeout", "agent-registry.sh %s exceeded %ds"
+                   % (argv[0], REGISTRY_TIMEOUT))
+    err = (p.stderr or b"").decode(errors="replace").strip()
+    if err:
+        ctx.log("agent-registry.sh %s stderr: %s" % (argv[0], err[:300]))
+    if p.returncode != 0:
+        return Err("subprocess_failed",
+                   "agent-registry.sh %s exited %d" % (argv[0], p.returncode),
+                   exit_code=p.returncode)
+    return None
+
+
+# --------------------------------------------------------------- the ops
+#
+# Empty by design at this commit: the registry, the schemas, the envelope,
+# the confirm store and the guards land first so that each op that follows is
+# a reviewable diff of its own. docs/command-layer.md:271 — one op per
+# commit, suite green each time.
+
+
+if __name__ == "__main__":
+    which = sys.argv[1] if len(sys.argv) > 1 else None
+    print(json.dumps(catalog(which), indent=1, sort_keys=True))

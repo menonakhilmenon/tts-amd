@@ -43,6 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ignis_agents  # the one shared reader for the registry + job records
 import ignis_memory  # working/long-term/archival memory (see its docstring)
 import ignis_noise   # the one shared media/hallucination heuristic
+import ignis_ops     # the one shared home for MUTATION (see its docstring)
 
 REPO = "/var/mnt/hdd/tts-amd"
 VOICE = os.path.join(REPO, ".voice")
@@ -261,29 +262,16 @@ def log(msg):
 
 
 def atomic_write_json(path, obj):
-    """All shared state goes through here: tmp + os.replace, never
-    open("w") — concurrent O_TRUNC on this ntfs3 disk wedges the inode
-    in unkillable D-state (2026-07-17/-18, and focus.json had two
-    racing truncate-writers until 2026-07-21). Best-effort: state files
-    are conveniences, a failed write logs and degrades, never crashes
-    the handler mid-command."""
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = "%s.%d.tmp" % (path, os.getpid())
-        try:
-            with open(tmp, "x") as f:
-                json.dump(obj, f)
-            os.replace(tmp, path)
-        except OSError:
-            # Never strand the tmp: a leftover makes every later
-            # open("x") fail (the 2026-07-20 stt-last.json lesson).
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except Exception as e:
-        log("state write failed for %s: %s" % (os.path.basename(path), e))
+    """All shared state goes through here: tmp + os.replace, never open("w") —
+    concurrent O_TRUNC on this ntfs3 disk wedges the inode in unkillable
+    D-state (2026-07-17/-18, and focus.json had two racing truncate-writers
+    until 2026-07-21).
+
+    The implementation lives in ignis_ops, which the browser front-end imports
+    too: one home for the write discipline this disk requires, so a second
+    copy cannot drift from it. This wrapper survives only to bind the
+    controller's own logger to it."""
+    ignis_ops.atomic_write_json(path, obj, log)
 
 
 # ---------------------------------------------------------------- LLM helpers
@@ -668,12 +656,11 @@ def append_context(user, reply):
 
 
 def set_focus(jid):
-    """Remember which task the conversation is currently about."""
-    try:
-        jid = int(jid)
-    except (TypeError, ValueError):
-        return
-    atomic_write_json(FOCUS_FILE, {"job_id": jid, "ts": int(time.time())})
+    """Remember which task the conversation is currently about.
+
+    One writer, in ignis_ops: focus.json had two racing truncate-writers
+    until 2026-07-21, and the ops that move focus now live there."""
+    ignis_ops.set_focus(jid, log)
 
 
 def get_focus(max_age=2700):
@@ -937,23 +924,13 @@ def load_jobs():
     return ignis_agents.load_jobs(JOBS_DIR)
 
 
-def job_path(jid):
-    return os.path.join(JOBS_DIR, "job-%d.json" % int(jid))
-
-
-def save_job(job):
-    os.makedirs(JOBS_DIR, exist_ok=True)
-    p = job_path(job["id"])
-    # Per-process tmp name, same rule as agent-registry.sh: a fixed "<p>.tmp"
-    # means two writers for one job open the same path with O_TRUNC, which on
-    # this ntfs3 disk is the pattern that leaves a sized-but-empty file behind
-    # (two of them are sitting in .voice/agents/registry/ from July). Job
-    # records have several writers — ignis-job.sh, do_stop, the confirm path.
-    tmp = "%s.%d.tmp" % (p, os.getpid())
-    with open(tmp, "w") as f:
-        json.dump(job, f, indent=1)
-    os.replace(tmp, p)
-    return p
+# Job records are read here and written in ignis_ops — the same split
+# ignis_agents/ignis_ops draw everywhere else. A job record has several
+# writers (ignis-job.sh, job.stop, the confirm path) and the per-process tmp
+# name that keeps them from colliding on this ntfs3 disk is stated once,
+# there.
+job_path = ignis_ops.job_path
+save_job = ignis_ops.save_job
 
 
 def next_job_id():
@@ -1776,26 +1753,13 @@ def do_diff(intent):
     return "%s: %s." % (label, ". ".join(bits))
 
 
-def load_job_exact(job_id):
-    """One job by its literal id, or None. No fuzzy matching, ever.
-
-    resolve_job_target() exists to interpret SPEECH: it takes "the clock
-    task", scores it against project names, and falls through to
-    `scored[0][1]` — an arbitrary job — when nothing matches, because
-    answering a voice command with the most plausible guess is better than
-    answering it with silence. A CLICK has none of that ambiguity to
-    resolve, and the same fallback that helps a spoken command would mean a
-    button labelled "stop task 7" stopping task 4 whenever task 7's record
-    had just been retired. Callers that came from a UI use this."""
-    try:
-        jid = int(job_id)
-    except (TypeError, ValueError):
-        return None
-    try:
-        with open(job_path(jid)) as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return None
+# One job by its literal id, or None. No fuzzy matching, ever — and since
+# 2026-08-07 that is the general rule of the command layer rather than a
+# habit of the UI verbs, so the function lives with the ops that depend on
+# it. resolve_job_target() below is the opposite thing on purpose: it
+# interprets SPEECH and falls through to an arbitrary job when nothing
+# matches, which is right for a voice command and catastrophic for a button.
+load_job_exact = ignis_ops.load_job_exact
 
 
 def stop_job_record(job):
