@@ -979,6 +979,29 @@ def status_facts(ctx):
     return Ok(facts=facts, count=len(facts))
 
 
+@op("agents.snapshot",
+    args={},
+    mutates=False, confirm="none",
+    speech="",                               # not spoken; status.facts is
+    cli=True, ui=True, voice=False)          # no spoken intent for it today
+def agents_snapshot(ctx):
+    """The board's view of every job and session: the §3.1 payload of
+    docs/web-protocol.md, unchanged.
+
+    A THIN WRAPPER and nothing else. It must not re-implement, re-filter or
+    re-sort anything — privacy tagging, the fold rules, the display windows,
+    the caps and the `invalid` count are all ignis_agents' and stay there.
+
+    `ignis-web.py` deliberately does NOT come through here: it calls
+    ignis_agents.snapshot() in-process on a four-second poll, and routing
+    that through a subprocess would be a process spawn per tick for nothing.
+    This is the one op where the transport bypasses the layer on purpose
+    (docs/command-protocol.md §2.2), and it is safe precisely because the op
+    has no guards of its own to bypass. The op exists so the CLI and the
+    tests can see the same bytes the page sees."""
+    return Ok(**ignis_agents.snapshot())
+
+
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else None
     print(json.dumps(catalog(which), indent=1, sort_keys=True))
