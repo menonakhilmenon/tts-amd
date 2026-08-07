@@ -1,0 +1,961 @@
+# The command layer — interface contract
+
+Single source of truth for `scripts/ignis_ops.py`: every op, its arguments, its
+result shape, its confirm class, who may call it, and the guards it enforces.
+Sibling of `docs/web-protocol.md`, and it inherits that document's house rule
+(`docs/web-protocol.md:5`) verbatim: **change it here first, never in one
+component only.** Rationale and the five-phase plan are in
+`docs/command-layer.md`; this is the thing Phase 1 implements and Phases 2–4
+consume.
+
+Status: **contract, 2026-08-07.** Nothing here is built. Every "is" below
+describes the target; every `file:line` describes the code it is being
+extracted from, at the commit this was written against (`eab5b3d`).
+
+---
+
+## 0. Placement & scope
+
+| Thing | Where |
+| --- | --- |
+| The module | `scripts/ignis_ops.py`, **stdlib only** — it is imported by the controller, which runs on the system python (`docs/web-protocol.md:310`) |
+| Registry | one decorated function per op, in that file, no plugin loading, no dynamic import |
+| Op state | `IGNIS_AGENTS_DIR` (default `.voice/agents/`), same root `ignis-ctl.py:54` resolves. Confirm records: `<agents-dir>/confirm/<id>.json` |
+| Imported by | `scripts/ignis-ctl.py` (voice + CLI), `scripts/ignis-web.py` (WS + row actions), the validation suites |
+| Shells out to | `ignis-job.sh`, `agent-registry.sh`, `ignis-remind.sh`, `voicemode`, `hush.sh`, `git`, `systemd-run`/`systemctl` — the same processes the `do_*` bodies already spawn |
+| Reads through | `scripts/ignis_agents.py` for every registry/job read. Ops never re-implement a reader; that is the rule that module exists to enforce (`ignis_agents.py:2-8`) |
+
+`ignis_ops.py` is to **mutation** what `ignis_agents.py` is to **reading**: the
+single home, imported by everyone, copied by no one. It must stay stdlib-only
+for the same reason `ignis-ctl.py` is — `ignis-web.py` runs on the venv python
+and the controller does not, so the boundary between them is a subprocess and
+will remain one until that is revisited deliberately
+(`docs/command-layer.md:349-355`).
+
+### 0.1 In scope
+
+Anything that (a) a click already knows the arguments for, or (b) changes state
+on disk, or (c) is asserted on by a test. Twenty ops, §2.
+
+### 0.2 Deliberately NOT ops
+
+| Not an op | Lives at | Why |
+| --- | --- | --- |
+| `chat` | `do_chat`, `ignis-ctl.py:2051` | It *is* the absence of a verb — what happens when the router selects nothing. It has no arguments to be exact about, no result to render, and its whole value is that it is stochastic and in character. |
+| the status **prose** | `do_status`, `ignis-ctl.py:1946` | `status.facts` is the op; the three-sentence report is `phrase()`. Keeping the LLM composition out of the op is what lets the digit guard (`:1994-2014`) stay where it is — a guard on *composition*, not on facts. |
+| `clarify()` | `ignis-ctl.py:813` | Upstream of the boundary by definition: it repairs STT damage and asks questions. It guesses on purpose. |
+| the `agentspeak` summarizer | `agentspeak`, reached via `speak(..., summarize=True)` | Speech, not execution. Ops return facts; the caller decides whether any of it is spoken (§1.3). |
+| `bind()` — the fuzzy resolvers | `resolve_job_target` `:1037`, `_match_session` `:1111`, `resolve_project` `:1017`, `parse_when` `:1559`, `get_focus` `:679` | These turn speech into exact identities and **must** keep guessing (`ignis-ctl.py:1780-1789`). They belong to the voice path, in front of `execute()`. Phase 4 gives them a home; until then they stay in `ignis-ctl.py` and the `do_*` wrappers call them before calling an op. |
+| `do_confirm()` | `ignis-ctl.py:1234` | A refusal, not an action. It stays exactly where it is and keeps returning prose that points at the button (§3.4). |
+| the noise gates, the murmur watchdog, barge-in, `--ttl` | `handle()` `:2108-2205`, `hush.sh`, `speak_epoch` `:895` | Speech-path concerns that sit *after* `phrase()`. `speech.cancel` is the one op that touches this and it is a special case — see §2.16 and §4.3. |
+
+---
+
+## 1. The result shape
+
+### 1.1 Envelope
+
+Every op returns exactly this, and nothing else ever crosses the boundary:
+
+```jsonc
+{"ok": true,  "op": "job.stop", "data": {"job_id": 42, "name": "Locke",
+                                         "was": "running", "now": "stopped"}}
+
+{"ok": false, "op": "job.stop", "error": {"code": "no_such_job",
+                                          "job_id": 99,
+                                          "message": "no job 99 on record"}}
+```
+
+- `op` is always present and always the canonical name, on success and failure
+  alike. A result that cannot say which op produced it is unloggable and
+  untestable.
+- `data` is present iff `ok`; `error` is present iff `!ok`. Never both, never
+  neither.
+- `error.code` is from the closed vocabulary in §1.2. `error.message` is a
+  short English *diagnostic* for the log and the CLI — not for the speakers.
+  It is the one place prose is tolerated, and `phrase()` must not read it: a
+  spoken reply is composed from `code` and the structured fields, so that
+  changing a diagnostic never changes what Ignis says.
+- Every other key of `error` is a structured detail (`job_id`, `session`,
+  `expires`, …). Put the fact in a field, not in the sentence.
+- One extra top-level key exists, only on the arming path:
+  `confirm: {"id": …, "summary": …, "ttl": …, "expires": …}` alongside
+  `ok:false, error.code == "needs_confirm"` (§3).
+
+### 1.2 Error vocabulary
+
+Closed set. Adding a code is a change to this document first.
+
+| Code | Means | Raised by |
+| --- | --- | --- |
+| `bad_args` | Schema violation: missing required arg, wrong type, value outside an enum or range | every op, before its body runs |
+| `no_such_job` | No `job-<id>.json` on record. **Never** a fallback to a plausible job | every `job.*` |
+| `no_such_session` | No registry record for `{kind, id}` | every `session.*` |
+| `no_such_project` | `project_dir` is not a directory | `job.dispatch` |
+| `project_required` | A dispatch named no project and no `IGNIS_DISPATCH_DEFAULT` is set (`ignis-ctl.py:1420-1440`) | `job.dispatch` |
+| `private_session` | The target carries the hands-off mark, or cannot be named (`is_private` fails closed, `ignis_agents.py:153-171`) | every `session.*`, `status.facts` filters silently instead |
+| `needs_confirm` | The op is `confirm="token"` and no valid token was supplied. Nothing has happened; a token is armed (§3) | any `confirm="token"` op |
+| `not_running` | The job has no live process to act on (`ignis-ctl.py:1805`) | `job.stop` |
+| `job_running` | The job *is* running and the op refuses to act on a moving target (`:1353`, `:1499`) | `job.send`, `job.undo` |
+| `missing_dir` | The job's project directory is gone (`:1317`, `:1351`, `:1724`) | `job.diff`, `job.undo` |
+| `not_git` | The directory is not a git worktree (`:1366`, `:1736`) | `job.diff`, `job.undo` |
+| `has_commits` | The job committed; reverting commits needs hands, not a voice (`:1368-1377`) | `job.undo` |
+| `too_broad` | More than 50 files would be discarded (`:1386-1388`) | `job.undo` |
+| `nothing_to_do` | Well-formed, correct target, no work: nothing to undo (`:1384`), nothing recorded to read (`:1545`), no reminders to cancel (`:1692`) | several |
+| `expired` | The confirm token was valid and its window closed (`:1287`) | `confirm.redeem` |
+| `mismatch` | The token does not name this op/args pair. **Refused without consuming** (`:1274-1282`, `ignis-web.py:1388-1392`) | `confirm.redeem` |
+| `nothing_pending` | No armed confirmation at all (`:1268-1272`) | `confirm.redeem` |
+| `subprocess_failed` | A shelled-out helper exited non-zero or produced nothing usable | `session.*`, `voicemode.set`, `reminder.*` |
+| `timeout` | A shelled-out helper exceeded its timeout (`ignis-web.py:1332-1334`) | as above |
+| `io_error` | A state write failed (`atomic_write_json` logs and degrades, `ignis-ctl.py:263-286`) | any mutating op |
+
+### 1.3 What an op must not do
+
+1. **No prose.** No sentence intended for a human ever appears in `data`.
+   `do_dispatch` returns `"Very well. Locke takes it — task 4, claude on
+   tts-amd."` today (`ignis-ctl.py:1464`); `job.dispatch` returns
+   `{"job_id":4,"name":"Locke","agent":"claude","project":"tts-amd"}` and the
+   sentence is composed downstream from those four fields.
+2. **No speech.** No `speak()`, no `speak_bg()`, no `agentspeak`. This kills
+   the one existing special case: `do_read` speaks from inside itself
+   (`ignis-ctl.py:1549`) and `handle()` has a bespoke early-return for it
+   (`:2242-2248`). After Phase 1, `job.read`/`session.read` return the message
+   and the *caller* decides — voice speaks it summarized, the page renders it,
+   the CLI prints it.
+3. **No LLM.** No `llm_local`, `llm_smart`, `llm_cloud`, `route`, `clarify`.
+   An op that calls a model is a `do_*` that has not finished moving.
+4. **No guessing.** See §5.3. Every identity that enters an op is exact; an
+   unknown one is an `Err`, never the nearest match.
+5. **No exceptions across the boundary.** An op that raises is a bug; the
+   dispatcher catches, logs, and returns `Err("io_error")` so a caller never
+   has to choose between a crash and a hang.
+
+### 1.4 Registry declaration
+
+The registry is what makes the router catalogue, the page's capability list,
+the CLI's `--help` and §2 of this document *generated* rather than maintained —
+the drift in §6 is the argument for it.
+
+```python
+@op("job.stop",
+    args={"job_id": {"type": "integer", "required": True}},
+    mutates=True,
+    confirm="none",                 # "none" | "token"
+    ttl=None,                       # seconds; required iff confirm == "token"
+    speech="Stop a running task.",  # what the router's catalogue tells Ignis
+    cli=True, ui=True, voice=True)  # who may invoke it
+def job_stop(ctx, job_id):
+    ...
+```
+
+- `args` is JSON Schema, restricted to the types in §5.3. It is validated by
+  the dispatcher **before** the body runs, so no op body checks its own types.
+- `ctx` carries the caller (`"cli"|"ui"|"voice"`), the invocation id, and the
+  logger. It is how an op knows who is asking without taking it as an argument.
+- `ignis_ops.execute(op, args, ctx)` is the only entry point. It: validates
+  against the schema → checks `ctx.caller` against the `cli`/`ui`/`voice`
+  flags (`Err("bad_args")` if the caller may not invoke it) → **logs the
+  invocation before running it** → applies the confirm rule (§3) → runs the
+  body → returns the envelope.
+- `ignis_ops.catalog()` renders the registry to JSON. It **omits every op
+  whose `voice` flag is false** when asked for the router's view — that is
+  §3.3's guarantee, and it is a filter in one function rather than a habit
+  spread over a prompt.
+
+---
+
+## 2. The op catalogue
+
+Twenty ops. Each subsection gives the argument schema, the `data` fields, the
+confirm class, the caller flags, the guards, and — the entry that makes Phase 1
+mechanical — **the exact code it is extracted from**.
+
+`voice=True` is set **exactly where an intent exists today** (`INTENTS`,
+`ignis-ctl.py:176-178`). Widening it is a deliberate later decision, not a side
+effect of the refactor; Phase 1's acceptance criterion is zero behaviour
+change, and making `session.dismiss` speakable would be a behaviour change.
+
+| Op | confirm | cli | ui | voice | mutates |
+| --- | --- | --- | --- | --- | --- |
+| `status.facts` | none | ✓ | ✓ | ✓ | no |
+| `agents.snapshot` | none | ✓ | ✓ | ✗ | no |
+| `projects.list` | none | ✓ | ✓ | ✓ | no |
+| `job.diff` | none | ✓ | ✓ | ✓ | no¹ |
+| `job.read` | none | ✓ | ✓ | ✓ | no¹ |
+| `session.read` | none | ✓ | ✓ | ✓ | no |
+| `job.dispatch` | none / **token** if `elevated` | ✓ | ✓ | ✓ | yes |
+| `job.send` | none / **token** if `elevated` | ✓ | ✓ | ✓ | yes |
+| `job.stop` | none | ✓ | ✓ | ✓ | yes |
+| `job.focus` | none | ✓ | ✓ | ✗ | yes |
+| `job.undo` | **token** | ✓ | ✓ | ✓ | yes |
+| `session.send` | none | ✓ | ✓ | ✓ | yes |
+| `session.private` | none if `on`, **token** if `off` | ✓ | ✓ | ✗ | yes |
+| `session.dismiss` | **token** | ✓ | ✓ | ✗ | yes |
+| `voicemode.set` | none | ✓ | ✓ | ✓ | yes |
+| `speech.cancel` | none | ✓ | ✓ | ✓ | yes |
+| `reminder.create` | none | ✓ | ✓ | ✓ | yes |
+| `reminder.list` | none | ✓ | ✓ | ✓ | no |
+| `reminder.cancel` | none | ✓ | ✓ | ✓ | yes |
+| `confirm.redeem` | none | ✓ | ✓ | **✗** | yes |
+
+¹ `job.diff` and `job.read` are read-only *by intent* but today both call
+`set_focus` (`:1726`, `:1523`). See §2.4.
+
+---
+
+### 2.1 `status.facts`
+
+The facts a spoken status report is composed from — never the report.
+
+| | |
+| --- | --- |
+| **args** | none |
+| **data** | `{"facts": [str], "count": int}` — one plain sentence per fact, exactly the strings the report prompt is fed |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | Private sessions are **omitted silently**, not refused: being told about them is the noise the mark exists to escape (`ignis-ctl.py:1904-1908`). This is the one place `private_session` is not an error. |
+| **extracted from** | `gather_status_facts()` `ignis-ctl.py:1879-1925` — verbatim, including `fuzzy_age`/`fuzzy_span` (`:1851`, `:1866`) and the session aggregation (`:1899-1924`). CLI verb `status-facts` `:2358-2362` becomes `op status.facts`. |
+
+`do_status()` (`:1946-2026`) is **not** part of this op: it stays as `phrase()`,
+keeping the delta-awareness (`last_status`, `:1936`) and the digit guard
+(`:1994-2014`) on the composition side where they belong.
+
+### 2.2 `agents.snapshot`
+
+| | |
+| --- | --- |
+| **args** | none |
+| **data** | the snapshot payload of `docs/web-protocol.md` §3.1, unchanged: `{ts, jobs[], sessions[], counts{}, hidden{}, invalid}` |
+| **confirm** | none |
+| **callers** | cli, ui — **not voice** (there is no intent for it; `status.facts` is the spoken door) |
+| **guards** | Everything `ignis_agents.snapshot()` already enforces: privacy tagging, folding rules, windows, caps, `invalid` counting. |
+| **extracted from** | `ignis_agents.py:308-452`. The op is a **thin wrapper only** — it must not re-implement, re-filter or re-sort anything. |
+
+`ignis-web.py` keeps calling `ignis_agents.snapshot()` in-process
+(`ignis-web.py:1238`) rather than going through the op. Routing a 4 s poll
+through a subprocess would be a pointless regression; the op exists so the CLI
+and the tests can see the same bytes. This is the one op where the transport
+deliberately bypasses the layer, and it is safe precisely because the op is a
+pass-through with no guards of its own.
+
+### 2.3 `projects.list`
+
+| | |
+| --- | --- |
+| **args** | none |
+| **data** | `{"projects": [{"name": str, "dir": str}], "count": int}` |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | `skip_private` is **false** here, deliberately. Filtering it would mean marking a session private silently broke "dispatch to that project" — the reasoning is written out at `ignis-ctl.py:969-981` and must survive the move verbatim. The `skip_private=True` view belongs to `clarify_parts()` (`:708-709`), which is not an op. |
+| **extracted from** | `do_projects()` `:2029-2033`, over `load_projects()` `:969-1014`. The prose (`"I know these projects: …"`) does not move. |
+
+### 2.4 `job.diff`
+
+| | |
+| --- | --- |
+| **args** | `job_id: integer` (required) |
+| **data** | `{"job_id", "name", "dir", "files": [str], "new": [str], "added": int, "removed": int, "commits": [str], "since": int}` |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | `no_such_job` · `missing_dir` (`:1724`) · `not_git` (`:1736`). Every number comes from `git`; nothing is inferred. |
+| **extracted from** | `do_diff()` `:1714-1758` (the `git()` helper `:1728-1734`, numstat `:1740-1746`, untracked `:1749-1752`, commits `:1753-1758`). Lines `:1759-1776` are the prose assembly and become `phrase()` — which stays **templated, no LLM** (`docs/command-layer.md:227`). |
+
+**Side effect to decide, not to inherit silently:** `do_diff` calls
+`set_focus` (`:1726`) and so does `do_read` (`:1523`). Focus is a
+*conversational* notion — "the task we are talking about" — and a page that
+renders a diff panel has not started a conversation about it. Phase 1 keeps
+the call (zero behaviour change) but moves it behind `ctx.caller == "voice"`;
+record the change here if that is ever widened.
+
+### 2.5 `job.read`
+
+| | |
+| --- | --- |
+| **args** | `job_id: integer` (required) |
+| **data** | `{"job_id", "name", "message": str, "updated": int}` |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | `no_such_job` · `nothing_to_do` when the job has no `last_message` (`:1545`) |
+| **extracted from** | `do_read()`'s job branch, `:1518-1523` and `:1545-1550` |
+
+**The `speak()` at `:1549` does not move into the op.** It is the single
+clearest violation of §1.3 in the codebase and the reason `handle()` needs a
+bespoke branch for `read` (`:2242-2248`). After Phase 1, the voice caller does
+`speak("%s reports the following. %s" % (label, msg), summarize=True)` in
+`phrase()`, the page renders the string, and `handle()`'s early return goes.
+
+### 2.6 `session.read`
+
+| | |
+| --- | --- |
+| **args** | `session: {"kind": "claude"\|"opencode", "id": str}` (required, exact) |
+| **data** | `{"session": {...}, "project", "dir", "status", "message", "updated"}` |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | `no_such_session` · **`private_session`** — the mark means "I have kept no record of what it said" (`:1528-1530`). The message is `last_reply` first, `last_message` second: the Stop hook writes the full reply to `last_reply` and notifications clobber `last_message` (`:1531-1533`, `ignis_agents.py:385-392`). |
+| **extracted from** | `do_read()`'s session branch, `:1524-1544` |
+
+The "no target → newest session that said anything" fallback (`:1535-1541`) is
+**bind()**, not the op. An op given no session id is `bad_args`.
+
+### 2.7 `job.dispatch`
+
+| | |
+| --- | --- |
+| **args** | `agent: "claude"\|"opencode"` (optional, default `"claude"`) · `project_dir: path` (**required**) · `instruction: string` (required, non-empty) · `elevated: boolean` (optional, default `false`) |
+| **data** | `{"job_id", "name", "agent", "project", "dir", "perm": "edits"\|"full", "status"}` |
+| **confirm** | `none` when `elevated` is false; **`token`, ttl 120 s** when true |
+| **callers** | cli, ui, voice |
+| **guards** | `bad_args` on an empty instruction (`:1412`) · **`project_required`** when `project_dir` is absent, see §5.2 · `no_such_project` when it is not a directory · permission policy: `perm` is always `"edits"` unless the elevation was confirmed by a click (§5.4) |
+| **extracted from** | `do_dispatch()` `:1410-1465`; `assign_name()` `:462`; `next_job_id()` `:959`; `save_job()` `:944`; `spawn_job()` `:1398-1405`; the elevated arming at `:1453-1460` via `set_pending()` `:1186`; **and the elevated execution half, which today lives in `do_confirm_id()` `:1302-1308`** |
+
+Note that the op takes `project_dir`, a path — not a project *name*.
+`resolve_project()` (`:1017`) is fuzzy and belongs to `bind()`. The name in
+`data["project"]` is derived from the directory, for display only.
+
+Two things Phase 1 must carry across without "improving" them:
+
+- **Arming already writes the job record.** `:1454-1455` sets
+  `status:"pending"` and calls `save_job` *before* the confirmation, so an
+  unconfirmed elevation leaves a real `job-N.json` on disk and on the board
+  (`ignis_agents.py:332` counts `pending` as active, `docs/web-protocol.md`
+  §3.1 renders it). That is deliberate — the board shows what is waiting on
+  you — but it means arming is not side-effect-free, which §3.1's "arming
+  changes nothing" phrasing does not cover. Keep the behaviour; the
+  reservation is the point.
+- The elevated path **never** grants `bypassPermissions` from the routed
+  utterance itself (`:1443-1446`). Two utterances cannot do it either. Only
+  §3's redeem can.
+
+### 2.8 `job.send`
+
+| | |
+| --- | --- |
+| **args** | `job_id: integer` (required) · `instruction: string` (required, non-empty) · `elevated: boolean` (default `false`) |
+| **data** | `{"job_id", "name", "status": "starting", "continued": true}` |
+| **confirm** | `none`; **`token`, ttl 120 s** when `elevated` |
+| **callers** | cli, ui, voice |
+| **guards** | `bad_args` on empty instruction (`:1470`) · `no_such_job` · **`job_running`** — a running task is not interruptible; stop it first (`:1499-1501`) |
+| **extracted from** | `do_send()` `:1494-1512`; elevated arming `:1503-1509`; execution of the elevated case again in `do_confirm_id` `:1302-1308` (it re-spawns with `continue_text`) |
+
+`do_send`'s first half (`:1472-1493`) is the job-or-session decision — the
+`"session" in target` heuristic, the private-name check, the fuzzy session
+fallback. **All of it is `bind()`.** The op layer has two ops, `job.send` and
+`session.send`, and the caller has already decided which.
+
+### 2.9 `job.stop`
+
+| | |
+| --- | --- |
+| **args** | `job_id: integer` (required) |
+| **data** | `{"job_id", "name", "was": str, "now": "stopped"}` |
+| **confirm** | none at the op layer — see below |
+| **callers** | cli, ui, voice |
+| **guards** | `no_such_job` (exact, `load_job_exact` `:1779`) · `not_running` when the record is not `running` or carries no pid (`:1805-1806`) |
+| **extracted from** | `stop_job_record()` `:1801-1821` (SIGTERM → 1 s → SIGKILL on the **process group**) and `do_stop_id()` `:1824-1830` |
+
+`confirm="none"` looks like a regression against `docs/web-protocol.md` §3.2,
+where the board's `stop` is gated. It is not: that gate is a **UI** property
+("the row leaves the board either way"), and the row keeps it by arming the
+token itself in Phase 3. Making it an op-level `token` would mean a spoken
+"stop task three" also needed a click, which is a behaviour change nobody
+asked for. **Where a confirm class differs between callers, the op holds the
+weaker one and the UI arms explicitly.** `session.dismiss` and
+`session.private off` are the opposite case — they have no voice caller at
+all, so the gate lives on the op.
+
+### 2.10 `job.focus`
+
+| | |
+| --- | --- |
+| **args** | `job_id: integer` (required) |
+| **data** | `{"job_id", "name"}` |
+| **confirm** | none |
+| **callers** | cli, ui — not voice (no intent today) |
+| **guards** | `no_such_job` |
+| **extracted from** | `do_focus_id()` `:1833-1839` over `set_focus()` `:670-676` |
+
+`set_focus` writes through `atomic_write_json` (`:263`) — tmp + `os.replace`,
+never `open("w")`. `focus.json` had two racing truncate-writers until
+2026-07-21 and this disk is ntfs3 (§5.5).
+
+### 2.11 `job.undo`
+
+| | |
+| --- | --- |
+| **args** | `job_id: integer` (required) |
+| **confirm** | **`token`, ttl 120 s** — always |
+| **callers** | cli, ui, voice (voice may **arm**; only a click redeems) |
+| **arming data** (inside `confirm.summary` fields) | `{"job_id", "name", "modified": [str], "untracked": [str], "total": int}` |
+| **redeem data** | `{"job_id", "name", "restored": int, "removed": int, "now": "undone"}` |
+| **guards** | `no_such_job` · `missing_dir` (`:1351`) · **`job_running`** (`:1353`) · `not_git` (`:1366`) · **`has_commits`** — committed work needs hands (`:1368-1377`) · **`too_broad`** at >50 files (`:1386-1388`) · `nothing_to_do` at 0 files (`:1384`) |
+| **extracted from** | arming: `do_undo()` `:1340-1395`. Execution: `_confirm_undo()` `:1311-1337`, reached from `do_confirm_id` `:1300-1301` |
+
+**The hard part, and it is not mechanical.** `_confirm_undo` deletes exactly
+the untracked paths **recorded at arm time** (`:1322-1326`), never a blind
+`git clean` — a file the user created in the two-minute window must survive.
+So the confirm record has to carry *captured state*, not just `(op, args)`.
+See §3.2: the record's `captured` blob is what makes this expressible, and
+`job.undo` is the op that forces its existence.
+
+The realpath containment check at `:1323-1325` (a path must resolve inside the
+job's own directory) moves with the code and is not optional.
+
+### 2.12 `session.send`
+
+| | |
+| --- | --- |
+| **args** | `session: {"kind", "id"}` (required, exact) · `instruction: string` (required) |
+| **data** | `{"session", "queued": true, "status": str, "coalesced": bool}` |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | `no_such_session` · **`private_session`** — refuse *before* writing anything; writing the inbox file at all is the thing to avoid (`:1153-1165`). This is the third lock on that door (the caller filters, the Stop hook drops, this refuses) and all three stay. |
+| **extracted from** | `send_to_session()` `:1153-1183` — the inbox path convention `:1168-1169`, the coalescing append `:1171-1175` (`"<prev>; also: <new>"`), and the tmp+rename write `:1176-1178` |
+
+The two different return sentences for `running` vs `idle` (`:1180-1183`) are
+`phrase()`; the op returns `status` and lets the caller say what that means.
+
+### 2.13 `session.private`
+
+| | |
+| --- | --- |
+| **args** | `session: {"kind", "id"}` (required) · `on: boolean` (required) |
+| **data** | `{"session", "private": bool}` |
+| **confirm** | `none` when `on` is true; **`token`, ttl 20 s** when false |
+| **callers** | cli, ui — not voice |
+| **guards** | `bad_args` unless `kind` and `id` both match `^[A-Za-z0-9._:-]{1,128}$` (`ignis-web.py:1296-1300`) — a session id with a slash escapes the registry's naming convention, which is a correctness problem before it is a security one |
+| **extracted from** | `AGENT_OPS["private-on"/"private-off"]` `ignis-web.py:1284-1290`, executed at `_run_agent_op` `:1306-1310` → `agent-registry.sh private <kind> <id> on\|off` (`scripts/agent-registry.sh:363`) |
+
+Note which direction is gated, and why (`docs/web-protocol.md:197-201`):
+turning privacy **on** only ever removes Ignis's reach, so it happens on the
+first click; turning it **off** removes a protection the user deliberately
+placed, so it asks. Idempotent in both directions.
+
+### 2.14 `session.dismiss`
+
+| | |
+| --- | --- |
+| **args** | `session: {"kind", "id"}` (required) |
+| **data** | `{"session", "retired": true}` |
+| **confirm** | **`token`, ttl 20 s** |
+| **callers** | cli, ui — not voice |
+| **guards** | same id validation as §2.13; `no_such_session` is **not** an error — `agent-registry.sh retire` exits 0 when the record is already gone (`agent-registry.sh:246`), and the op reports `retired:true` because the postcondition holds |
+| **extracted from** | `AGENT_OPS["dismiss"]`, `_run_agent_op` `ignis-web.py:1311-1313` → `agent-registry.sh retire` (`agent-registry.sh:240-253`) |
+
+Gated even though it is reversible — the record moves to
+`.voice/agents/retired/`, it is never deleted — because the row leaves the
+board either way. Self-healing: the session's next hook writes the record
+straight back.
+
+### 2.15 `voicemode.set`
+
+| | |
+| --- | --- |
+| **args** | `on: boolean` (required) |
+| **data** | `{"on": bool}` |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | `bad_args` on anything but a boolean. Today `do_voicemode` takes a free string and passes it straight to the `voicemode` script (`:2036-2038`), while `ROUTER_SCHEMA`'s `setting` enum also admits `"cancel"` (`:190-191`) — so a mis-routed `voicemode`/`cancel` runs `voicemode cancel`, which exits 1 with a usage error, and Ignis then says "Very well — the agents are muted" (`:2039-2040`) because the reply is chosen by `setting != "on"` and the exit status is never read. **The op fixes both:** a boolean arg, and `subprocess_failed` on a non-zero exit. |
+| **extracted from** | `do_voicemode()` `:2036-2040` → `<repo>/voicemode on\|off` |
+
+**Known collision, not introduced here:** `voicemode` toggles
+`~/.config/voicemode/enabled`, which is the same flag the web server now owns
+as its *presence* flag (`docs/web-protocol.md:326-345`). `voicemode.set
+{"on":false}` with a tab open therefore removes a flag the server believes it
+owns, silencing every producer until the next connect re-creates it. That is
+today's behaviour and this contract does not change it; it is written down
+here because the op is the first place both meanings of the flag are visible
+at once, and because "the machine went quiet" has already cost an evening
+(`docs/web-protocol.md:348-351`).
+
+### 2.16 `speech.cancel`
+
+| | |
+| --- | --- |
+| **args** | none |
+| **data** | `{"epoch": str}` — the new barge-in epoch |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | none |
+| **extracted from** | `do_silence()` `:2043-2048` → `scripts/hush.sh` (bumps `.voice/speak-epoch`, kills `speak.py --text` and `paplay`; never the SNAC daemon) |
+
+**This op is not sufficient for the browser transport, and that is not a
+defect it can fix.** `hush.sh` silences the *local* speech path; the web
+server's speech lives in its own `asyncio.Queue` and SNAC connection, cancelled
+in-process by `cancel_speech()` (`ignis-web.py:1109-1130`), which already bumps
+the epoch itself (`:500-509`). So: `{"t":"cancel"}` keeps calling
+`cancel_speech` directly and **must not** be re-routed through the op, and the
+op is what the CLI and the voice path use. When a voice "be quiet" reaches the
+controller as a subprocess of the server, the epoch bump is what the server's
+queued producers observe — the same indirection that exists today. Do not
+"unify" these in Phase 1 without re-reading `docs/web-protocol.md` §7.
+
+### 2.17 `reminder.create`
+
+| | |
+| --- | --- |
+| **args** | `seconds: integer` (required, 10–86400; values outside are **clamped**, `:1617`) · `text: string\|null` (optional; null means a bare timer) |
+| **data** | `{"unit": str, "due": int, "seconds": int, "text": str}` |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | `bad_args` when `seconds` is not an integer · `subprocess_failed` when `systemd-run` declines (`:1634-1636`) |
+| **extracted from** | `do_reminder()` `:1617-1647`: the transient unit name `:1621`, the `systemd-run --user --collect --unit … --on-active=…` invocation `:1627-1633` (argv straight through, no shell layer, no quoting seam), and the append-only ledger write `:1637-1642` |
+
+`parse_when()` (`:1559-1603`) is **bind()**, not the op: it turns "in twenty
+five minutes" into an integer and returns `None` — a question, not a guess —
+when it cannot (`:1562`). The op takes seconds. `ignis-ctl.py parse-when`
+(`:2346`) survives as the test surface for the resolver, which Phase 2's `plan`
+verb generalizes.
+
+The ledger is `reminders.jsonl`, append-only *because* this disk is ntfs3
+(`:1651-1653`). Never compact it in place.
+
+### 2.18 `reminder.list`
+
+| | |
+| --- | --- |
+| **args** | none |
+| **data** | `{"reminders": [{"unit", "text", "due"}], "count": int}`, soonest first |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | none. A record whose timer is no longer `active`/`activating` is skipped, not reported (`:1668-1678`) |
+| **extracted from** | `active_reminders()` `:1650-1679` and `do_reminders()`'s list branch `:1685-1691` |
+
+### 2.19 `reminder.cancel`
+
+| | |
+| --- | --- |
+| **args** | `units: [string]` (required, exact unit names; `[]` is `bad_args`) |
+| **data** | `{"cancelled": [{"unit", "text"}], "count": int}` |
+| **confirm** | none |
+| **callers** | cli, ui, voice |
+| **guards** | `nothing_to_do` when nothing is pending (`:1692-1693`). A unit that is not pending is silently absent from `cancelled` — `systemctl stop` on a dead unit is a no-op and the postcondition holds either way |
+| **extracted from** | `do_reminders()`'s cancel branch `:1694-1711` (stops both `.timer` and `.service`, `:1704-1707`) |
+
+"cancel the stretch reminder" / "cancel all" — the word matching at
+`:1694-1702` — is **bind()**. The op takes a list of exact unit names, which
+is the same rule as `job_id`: identities are exact, resolution happens
+upstream.
+
+### 2.20 `confirm.redeem`
+
+| | |
+| --- | --- |
+| **args** | `id: string` (required) · `op: string` (optional) · `args: object` (optional) |
+| **data** | the **inner op's** `data`, plus `{"op": "<the op that ran>"}` |
+| **confirm** | none (it *is* the redeem route) |
+| **callers** | cli, ui — **`voice=False`, and this is load-bearing** (§3.3) |
+| **guards** | `nothing_pending` · `expired` · **`mismatch`, refused without consuming** |
+| **extracted from** | `do_confirm_id()` `:1256-1308`; `pending_token()` `:1202-1219`; `agent_confirm_take()` `ignis-web.py:1371-1394`; the stale-id refusal in `read_pending`'s caller `ignis-web.py:1889-1896` |
+
+If `op`/`args` are supplied they must match the armed record exactly;
+mismatch is `Err("mismatch")` **without consuming the token**. Supplying them
+is how the board's row buttons keep today's `(op, kind, id)` binding
+(`ignis-web.py:1388`) after the token itself became content-derived; supplying
+only `id` is how the elevation button works today
+(`{"t":"confirm","id":…}`, `ignis-web.py:1883-1904`). Both remain valid.
+
+---
+
+## 3. Confirmation, unified
+
+Today there are **two** mechanisms and **one** refusal:
+
+| | Elevation / undo | Row actions |
+| --- | --- | --- |
+| Store | `pending.json` on disk, singleton (`ignis-ctl.py:1186`) | `hub.agent_confirms`, in memory (`ignis-web.py:1363`) |
+| Id | content-derived `kind:job_id:expires` (`:1202-1219`) | random `uuid4().hex[:12]` (`ignis-web.py:1362`) |
+| Binding | the id changes with the record, so a stale click cannot confirm a newer request | explicit `(op, kind, id)` tuple compare |
+| TTL | 120 s | 20 s |
+| Survives a server restart | yes | **no** |
+| Redeem route | `ignis-ctl.py confirm-id <id>` | `{"t":"agent-op", …, "confirm": …}` |
+
+They collapse into one property on the op plus one store.
+
+### 3.1 Arming
+
+`execute()` on a `confirm="token"` op with no valid token **does not run the
+body**. It writes a confirm record and returns:
+
+```jsonc
+{"ok": false, "op": "job.undo",
+ "error": {"code": "needs_confirm", "message": "job.undo needs a click"},
+ "confirm": {"id": "…", "summary": {…}, "ttl": 120, "expires": 1786106429}}
+```
+
+`summary` is **structured** — the fields the UI and `phrase()` need to say what
+is about to happen (`{"job_id":3,"name":"Rydia","total":7,"modified":5,
+"untracked":2}`), not a sentence. `docs/web-protocol.md:83`'s `agent-confirm`
+sends a rendered `summary` string today; Phase 3 renders it from these fields
+instead, so the same record can be phrased by the page in English and by the
+voice path in Ignis's voice.
+
+Arming is otherwise side-effect free, with the one documented exception in
+§2.7: an elevated `job.dispatch` reserves its job id and writes the record.
+
+### 3.2 The record
+
+One file per armed confirmation, `<agents-dir>/confirm/<id>.json`, written
+tmp + `os.replace` (§5.5), swept opportunistically on every read:
+
+```jsonc
+{"id": "job.undo:9f2c1a04d3b7e6f1",
+ "op": "job.undo",
+ "args": {"job_id": 3},
+ "captured": {"untracked": ["notes.md", "tmp/x.py"], "modified": 5},
+ "expires": 1786106429,
+ "armed_by": "voice",
+ "ts": 1786106309}
+```
+
+- **`captured` is why this is a record and not just a token.** `job.undo`
+  deletes exactly the untracked files it saw at arm time (`:1322-1326`); a
+  redeem that re-scanned the tree would delete files the user created while
+  deciding. The token derivation covers it (below), so a tampered `captured`
+  cannot be redeemed.
+- On disk, not in memory, so the CLI and the server agree and so a web-server
+  restart does not silently disarm a confirmation the user is holding —
+  today's `hub.agent_confirms` loses them all.
+- **Many, not one.** `set_pending()` overwrites (`:1186-1189`), so arming a
+  second elevation silently discards the first; the board can legitimately
+  have several rows armed at once. Keyed by id, each with its own expiry.
+  `pending_elevation()` (`:1192`) becomes "any unexpired record exists" and
+  keeps feeding `do_confirm`'s refusal.
+
+### 3.3 The token
+
+```
+id = "<op>:" + sha256(canonical_json([op, args, captured, expires]))[:16]
+```
+
+`canonical_json` = `json.dumps(…, sort_keys=True, separators=(",",":"))`.
+
+The derivation is what does the security work, and none of it depends on a
+secret:
+
+1. **It is not a phrase.** STT cannot produce
+   `job.undo:9f2c1a04d3b7e6f1`, so the room cannot confirm anything however
+   clean the audio is. This is `pending_token()`'s first property
+   (`:1204-1209`), preserved.
+2. **It changes whenever the request does.** A click on a stale button — an
+   expired request, or one superseded by a newer elevation — cannot confirm
+   the request that replaced it. `pending_token()`'s second property
+   (`:1210-1213`), preserved, and now covering `args` and `captured` too
+   rather than only `job_id` and `expires`.
+3. **It binds the op to the target.** A token armed for `stop`/task 7 cannot
+   execute `dismiss`/task 7 — `agent_confirm_take()`'s `(op, kind, id)` tuple
+   (`ignis-web.py:1388`), now falling out of the derivation for free rather
+   than being a second compare in a second place.
+
+Because the id is derived, `read_pending()`'s hand-rolled re-derivation
+(`ignis-web.py:1183-1184`) — which exists only so the server can label a button
+and which `validate-ignis.sh`'s `pending-id-agrees` exists to keep in step —
+**goes away entirely**: the server reads the record and uses its `id` field.
+One derivation, in `ignis_ops.py`, imported by both.
+
+### 3.4 Redeeming, and why voice may arm but never redeem
+
+`confirm.redeem` is declared `voice=False`. That flag is not decoration: the
+router's catalogue is *generated* from the registry with `voice=False` ops
+filtered out (§1.4), so the model is never told the op exists and cannot emit
+its name. That is strictly stronger than today's guarantee, which is that
+`route()` happens not to produce a verb nobody wired into `INTENTS`.
+
+**Read `ignis-ctl.py:101-116` before touching any of this.** `CONFIRMISH` and
+`CONFIRM_CONF` were a confidence floor on the subset of `FAST_PATH` that could
+clear a pending elevation, and they are deliberately gone: a threshold narrows
+the window in which an overheard TV "go ahead" can start a `bypassPermissions`
+job, but it cannot close it, because the attack surface is *confirming by voice
+at all*. Nothing in this contract may reintroduce:
+
+- a confidence gate on confirm-shaped utterances,
+- an intent, alias or fallback that reaches `confirm.redeem`,
+- an op that performs its own confirmation inline instead of arming.
+
+`do_confirm()` (`:1234-1253`) stays exactly as it is — a spoken "confirm"
+reaches a dead end that *says so out loud*, and leaves the record untouched so
+the utterance cannot consume the window the button still needs. It is
+phrase-layer, not an op. `validate-ignis.sh` asserts the refusal at both high
+and low confidence; Phase 2 adds the assertion that `ops --for=voice` does not
+contain `confirm.redeem`.
+
+### 3.5 Mismatch refuses without consuming
+
+Popping the record first and validating afterwards is the obvious shape and it
+is wrong. A single malformed message would silently disarm a confirmation the
+user is holding, and their next — correct — click would come back "that
+confirmation has expired", with nothing having happened and no way to tell why
+(`ignis-web.py:1374-1381`, `ignis-ctl.py:1274-1282`). So:
+
+| Outcome | Record |
+| --- | --- |
+| Redeemed | consumed |
+| Expired | consumed (`:1287-1292` runs *after* removal, deliberately) |
+| Mismatch / unknown id | **left armed** |
+
+The TTL bounds the mismatch case either way.
+
+---
+
+## 4. Transports
+
+### 4.1 CLI — `ignis-ctl.py`
+
+| Verb | Behaviour |
+| --- | --- |
+| `op <name> --json '{…}'` | Execute. Prints the §1.1 envelope as one line of JSON on **stdout**, nothing else. Exit **0** when `ok`, **2** when `!ok`, **1** on usage/parse error. Reads `--json -` from stdin. |
+| `op <name> --arg k=v …` | Convenience form for shell callers; values are coerced by the schema (integer, boolean, string), never guessed |
+| `ops [--for=cli\|ui\|voice]` | The catalogue as JSON: name, args schema, confirm class, caller flags, `speech`. `--for=voice` is what the router prompt is generated from, and it omits `confirm.redeem` |
+| `plan "<utterance>"` | **bind, do not execute**: `{"op":"job.stop","args":{"job_id":42}}`, or `{"question":"…"}`, or `{"error":…}`. Pure, no side effects, no LLM beyond the routing call it already makes |
+
+`op` prints the envelope even on failure — a test that has to distinguish
+"refused" from "crashed" needs the code, and an empty stdout with exit 2 gives
+it nothing. This is the specific improvement over asserting on prose.
+
+Every existing verb (`handle`, `route`, `dispatch`, `stop-job`, `stop-job-id`,
+`focus-job`, `send`, `read`, `diff`, `undo`, `confirm-id`, `pending-id`,
+`reminders`, `parse-when`, `status-facts`, `jobs`, `status`, `clarify`,
+`clarify-prompt`, `resolve`, `ack`, `murmur`) stays as a thin alias for one
+release: `agentspeak`, `ignis-job.sh`, `hush.sh`, the hooks, `ignis`, and both
+validation suites shell out to them.
+
+### 4.2 WebSocket — `ignis-web.py`
+
+Added to `docs/web-protocol.md` §3 in Phase 3. Client → server:
+
+```jsonc
+{"t": "op", "rid": "c17", "op": "job.stop", "args": {"job_id": 42},
+ "confirm": "job.stop:1f0c…"}          // omitted on the first click
+```
+
+Server → client:
+
+```jsonc
+{"t": "op-result", "rid": "c17", "ok": true, "op": "job.stop",
+ "data": {"job_id": 42, "name": "Locke", "was": "running", "now": "stopped"}}
+
+{"t": "op-result", "rid": "c17", "ok": false, "op": "session.dismiss",
+ "error": {"code": "needs_confirm"},
+ "confirm": {"id": "session.dismiss:8ab3…", "ttl": 20,
+             "summary": {"kind": "claude", "id": "…", "project": "tts-amd"}}}
+```
+
+- **`rid` is new and required.** `agent-op` has no correlation id because
+  there were five ops and one at a time; with twenty ops and a page that can
+  fire several, a result has to say which request it answers. The server
+  echoes it verbatim and never interprets it.
+- The result goes to the **requesting session**; the `{"t":"log"}` broadcast
+  and the `wake_agents()` nudge that every row action does today
+  (`ignis-web.py:1342-1345`) stay, so other tabs still see that the board
+  moved.
+- `{"t":"agent-op"}` and `{"t":"confirm"}` remain as aliases for one release
+  (`docs/web-protocol.md` §3.2 keeps its table until Phase 5).
+- Ops run in a thread pool, never on the event loop
+  (`docs/web-protocol.md:310-313`). Note that row actions today run in
+  `AUX_POOL` (`ignis-web.py:1339`) despite the docstring claiming `CTL_POOL`
+  (`:1304`), and — unlike `run_command`/`run_confirm` — take **no**
+  `cmd_lock`. Phase 3 decides that deliberately: an op that mutates should
+  share `cmd_lock` with the controller so a stop cannot interleave with a
+  dispatch that is still routing; a read-only op should not, or the board's
+  refresh would queue behind a four-second model call.
+
+### 4.3 `POST /op` — deferred
+
+Recommended in `docs/command-layer.md:200-201` and declined there: nothing
+needs it, and every new authenticated mutation route is surface area. When it
+lands it takes the existing `X-Ignis-Token` and the same Host/Origin rules
+(`docs/web-protocol.md:48-52`), and it must be documented **here first**.
+
+---
+
+## 5. Guards, stated once
+
+The whole point of the layer. Each of these is currently enforced in several
+places; after Phase 1 each is enforced in exactly one.
+
+### 5.1 Privacy fails closed — and applies to sessions only
+
+`ignis_agents.is_private(kind, session_id)` (`ignis_agents.py:153-171`) returns
+**True** for a record it cannot name, because everything gated on the answer is
+an act *on* that session: quote it, read it aloud, put its project name in a
+cloud prompt, relay an instruction into it.
+
+Every `session.*` op checks it and returns `Err("private_session")`.
+`status.facts` filters silently instead (§2.1). It is checked in seven places
+today — `do_send` `:1484`, `do_read` `:1528`, `send_to_session` `:1161`,
+`gather_status_facts` `:1907`, `clarify_parts` `:709`+`:732`, `load_projects`
+`:1005`, plus the registry writer and the Stop hook — and 2026-08-07 found two
+leaks in exactly the places nobody was looking. One guard on one boundary is
+auditable; seven are not. The three that stay outside the op layer stay for
+stated reasons: `clarify_parts` and `load_projects(skip_private=True)` guard
+what leaves the machine for a *cloud model*, and the writer/hook guards are
+belt-and-braces on a different process.
+
+**A job is not a session.** Job records carry no `kind`, so asking `is_private`
+about one answers "yes" for every job (`ignis-ctl.py:993-996` documents exactly
+this trap, which already emptied the project list once). No `job.*` op calls
+`is_private`. Do not add a blanket privacy check to `execute()`.
+
+### 5.2 Never silently default the dispatch project
+
+`job.dispatch` without `project_dir` is `Err("project_required")`. Full stop.
+
+On 2026-07-20 three dispatches about work living in *other* repos landed in the
+main repo, all failed, and one agent invented an entire feature in the repo
+root rather than admit the mismatch (`ignis-ctl.py:1420-1427`). `bind()` turns
+the error into the clarifying question the voice path asks today, via the
+clarify-pending merge flow (`:1432-1440`). `IGNIS_DISPATCH_DEFAULT` still
+restores the old behaviour, and it is resolved in **bind**, not in the op — the
+op's contract is "a path or nothing", and an environment variable is a
+resolution policy.
+
+### 5.3 Exact identities, no guessing
+
+Generalizing `load_job_exact()` (`ignis-ctl.py:1779-1798`) to every op:
+
+| Identity | Type at the boundary |
+| --- | --- |
+| a job | `job_id: integer` |
+| a session | `session: {"kind": "claude"\|"opencode", "id": str}` |
+| a project | `project_dir: path` (a directory that exists) |
+| a reminder | `unit: string` (the transient systemd unit name) |
+| an armed confirmation | `id: string` (the derived token, §3.3) |
+
+No free-text target ever crosses the boundary. An unknown identity is an
+`Err`, never the nearest match — `resolve_job_target("99")` with no task 99 on
+record returns whichever job scores highest (`:1076`), which is right for a
+voice command and catastrophic for a button labelled "stop task 99".
+
+This also closes a real gap in today's row actions: `on_text` validates the op
+name and the *shape* of `kind`/`id`, but never that the op matches the target
+**type** (`ignis-web.py:1913-1923`), so `{"op":"private-on","kind":"job",
+"id":"42"}` cheerfully writes a privacy mark named `job-42`. Typed args make
+that `bad_args` before anything runs.
+
+### 5.4 Permission policy
+
+akhil's policy, unchanged (`ignis-ctl.py:1443-1446`, `AGENTS.md:388-392`):
+
+- A dispatched job runs `--permission-mode acceptEdits` — edits autonomous,
+  commands denied. That is the default and the only thing an unconfirmed path
+  can produce.
+- `perm: "full"` requires **both** `elevated: true` in the args **and** a
+  redeemed token (§3). Never one routed utterance; never two.
+- The window is 120 s, and it lapses rather than persisting.
+- Only `confirm.redeem` may set `perm: "full"` (`:1302-1303`). No op writes it
+  directly.
+
+### 5.5 ntfs3 write discipline
+
+Non-negotiable on this disk. Concurrent `O_TRUNC` wedges the inode in
+unkillable D-state (2026-07-17/-18; `focus.json` had two racing truncate
+writers until 2026-07-21; two all-NUL files still sit in the registry from
+July).
+
+- Every state write is tmp + `os.replace`, with a **per-process** tmp name
+  (`"%s.%d.tmp" % (path, os.getpid())`) — a fixed `<path>.tmp` is the exact
+  hazard (`ignis-ctl.py:263-286`, `:947-955`).
+- Never strand a tmp file: unlink it on failure, or the next `open("x")` fails
+  forever (the 2026-07-20 `stt-last.json` lesson, `:277-283`).
+- Append-only ledgers (`reminders.jsonl`, `context.jsonl`, `ignis.log`) are
+  appended to and rotated **by rename**, never truncated (`:251-260`,
+  `:1651-1653`).
+- Lock files are opened in append mode, and the lock goes on a sidecar in
+  `locks/`, never on the record — flock binds to the inode and every write
+  replaces it (`ignis_agents.py:266-303`).
+
+### 5.6 Logging
+
+`execute()` logs the invocation **before** running the body: caller, op, args
+(with `instruction`/`text` clipped), and the confirm id if any. A model's
+entire output is an op name and an argument dict; that dict is the audit trail,
+and it has to exist even when the op then crashes.
+
+---
+
+## 6. Drift ledger
+
+Every disagreement found between the module docstring (`ignis-ctl.py:1-32`),
+`main()`'s real verbs (`:2283-2372`), `INTENTS` (`:176`), `AGENT_OPS`
+(`ignis-web.py:1284`), and the docs. The generated catalogue (§1.4) is what
+stops the ones marked ✓ from recurring: `ops` renders from the registry, and
+the docstring, `docs/scripts-reference.md`'s subcommand table and this file's
+§2 are regenerated from it in Phase 5.
+
+| # | Drift | Where | Fixed by the catalogue? |
+| --- | --- | --- | --- |
+| 1 | Docstring advertises `stop-job <id>`; the verb is real but takes a **fuzzy target**, not an id. `ignis-ctl.py stop-job 7` with no task 7 stops whichever job scores highest (`:1076`, `:2320-2321`) | `:12` vs `:1842-1848` | ✓ — and the op makes it `Err("no_such_job")` |
+| 2 | Docstring omits `stop-job-id` | `:8-19` vs `:2322` | ✓ |
+| 3 | Docstring omits `focus-job` | vs `:2326` | ✓ |
+| 4 | Docstring omits `diff` | vs `:2328` | ✓ |
+| 5 | Docstring omits `undo` | vs `:2330` | ✓ |
+| 6 | Docstring omits `pending-id` | vs `:2340` | ✓ |
+| 7 | Docstring omits `reminders` | vs `:2349` | ✓ |
+| 8 | Docstring omits `parse-when` | vs `:2346` | ✓ |
+| 9 | Docstring omits `clarify`, `clarify-prompt`, `resolve`, `ack`, `murmur` — five debug/internal verbs with no listing anywhere in the file | vs `:2292`, `:2294`, `:2300`, `:2303`, `:2309` | partly — they are bind/phrase helpers, not ops; they get a `--help` section, not a catalogue entry |
+| 10 | Docstring's intent list names 9 of the 14 in `INTENTS`: `diff`, `reminder`, `reminders`, `undo`, `confirm` are missing | `:21` vs `:176-178` | ✓ — the router schema is generated |
+| 11 | `ignis-ctl.py dispatch` accepts `--elevated` into `opts` and **never reads it** (`:2311-2319`), so the CLI cannot arm an elevation at all — the one path a test would want for the confirm flow | `:2317-2319` | ✓ — `op job.dispatch --json '{"elevated":true}'` |
+| 12 | `docs/scripts-reference.md`'s subcommand table omits `stop-job-id`, `focus-job`, `confirm-id`, `pending-id`, `send`, `read`, `status-facts`, `clarify-prompt` — 8 of 22 verbs | `docs/scripts-reference.md:101-116` | ✓ |
+| 13 | `docs/scripts-reference.md` documents `IGNIS_CONFIRM_CONF` (default −0.6) as live. It was **deleted** on 2026-08-07 with `CONFIRMISH`, and re-adding it is explicitly forbidden | `docs/scripts-reference.md:126` vs `ignis-ctl.py:101-116` | ✗ — doc fix, and the most dangerous row here: it documents a door that was welded shut |
+| 14 | `docs/scripts-reference.md` describes `stop-job <id>` as "Stop a running job", repeating drift #1's id/target confusion | `docs/scripts-reference.md:110` | ✓ |
+| 15 | `docs/scripts-reference.md`'s env table omits `IGNIS_REGISTRY_ROOT`, and its note says the registry "is deliberately not redirected by `IGNIS_AGENTS_DIR`" without mentioning the variable that *does* redirect it — the one the validation suite needs | `docs/scripts-reference.md:118-132`, `:152-156` vs `ignis-ctl.py:55-62` | ✗ — doc fix |
+| 16 | `docs/scripts-reference.md` lists what the controller shells out to and omits `git`, `systemd-run` and `systemctl` — the three that `job.diff`, `job.undo` and `reminder.*` are built on | `docs/scripts-reference.md:142-144` | ✗ — doc fix |
+| 17 | `AGENTS.md` contradicts itself on confirmation: `:127-136` says button-only (correct), `:388-392` still says "answering a **spoken** confirmation within two minutes" | `AGENTS.md:390-392` | ✗ — doc fix, and it is the invariant of §3.4 |
+| 18 | `AGENTS.md` says of the board "Clicking a row addresses it in the composer … the panel never acts on its own" — five row actions shipped the same day (`AGENT_OPS`) | `AGENTS.md:171-172` vs `ignis-web.py:1284-1290` | ✗ — doc fix |
+| 19 | `AGENTS.md`'s voice-command table has no row for `confirm`, `focus`, or the board's private/dismiss actions | `AGENTS.md:107-121` | ✓ — the table is generatable from `speech=` |
+| 20 | `docs/web-protocol.md` cites `ignis-ctl.py:852` as the `--force` speaker; `speak()` is at `:904-921` (`--force` at `:912`) and `speak_bg()` at `:615-627`. Stale line reference | `docs/web-protocol.md:361` | ✗ — doc fix |
+| 21 | `_run_agent_op`'s docstring says "Runs in CTL_POOL"; it is submitted to `AUX_POOL`, and unlike `run_command`/`run_confirm` it takes no `cmd_lock` — so a row action can execute while a command is still routing | `ignis-web.py:1304` vs `:1339`, `:1405`, `:1437` | ✓ — §4.2 makes the pool and the lock a stated property of the op |
+| 22 | `ROUTER_SCHEMA`'s `setting` enum admits `"cancel"`, which `do_voicemode` will happily pass to the `voicemode` script; the exit status is never checked and the reply is chosen by `setting != "on"`, so a failed call reports "the agents are muted" | `ignis-ctl.py:190-191`, `:2036-2040` | ✓ — §2.15 |
+| 23 | `on_text` validates the op name and the shape of `kind`/`id` but never that the op suits the target **type**: `private-on` on `kind:"job"` writes a mark named `job-42` | `ignis-web.py:1913-1923` | ✓ — §5.3 |
+| 24 | The confirm-token derivation exists twice, by hand: `pending_token()` and `read_pending()`. `validate-ignis.sh` (`pending-id-agrees`) exists solely to catch them drifting | `ignis-ctl.py:1202-1219` vs `ignis-web.py:1183-1184` | ✓ — §3.3 leaves one derivation and deletes the test's reason to exist |
+
+**24 items.** Seventeen are mechanically fixed by generating the catalogue
+(#9 only partly — those five verbs are bind/phrase helpers and get a `--help`
+section rather than an entry); six are documentation edits that Phase 5 makes.
+#13 and #17 should not wait for Phase 5: both describe safety behaviour that no
+longer exists, and #13 documents a confidence gate whose deliberate absence is
+the whole of §3.4.
+
+---
+
+## 7. Where this contract disagrees with the strategy
+
+`docs/command-layer.md` was written from a read of the same code. Five things
+in it do not survive contact, and Phase 1 needs them settled first.
+
+1. **"Guards live here … privacy, failing closed" as a blanket op guard is
+   wrong for jobs.** `is_private` returns True for any record without a
+   `kind`, and job records have none, so a blanket check in `execute()` would
+   refuse every `job.*` op. §5.1. This is the single most likely Phase 1 bug.
+
+2. **`confirm="token"` cannot be expressed as `(op, args, expires)` alone.**
+   `job.undo` must delete exactly the untracked files it saw at arm time; a
+   redeem that re-derives them from the tree deletes files created during the
+   two-minute window. The record needs a `captured` blob and the token must
+   cover it. §3.2.
+
+3. **Arming is not side-effect free.** An elevated `job.dispatch` already
+   writes `job-N.json` with `status:"pending"` before the confirmation, and
+   the board renders it. §2.7. The strategy's "arms and returns" phrasing
+   implies otherwise.
+
+4. **`speech.cancel` cannot be a plain op for the browser.** The server's
+   speech queue and SNAC connection are cancelled in-process
+   (`ignis-web.py:1109`); `hush.sh` only bumps the epoch and kills the local
+   `paplay` path. The strategy says barge-in "belongs to the speech path …
+   never inside an op", which is right, and then §2.2 lists `speech.cancel` as
+   an op, which is also right — but only if §2.16's split is respected.
+
+5. **`agents.snapshot` must not become a subprocess for the page.** The
+   server already calls `ignis_agents.snapshot()` in-process on a 4 s poll;
+   routing that through the op layer would add a process spawn per tick for no
+   gain. §2.2 states the exception explicitly so it is not "fixed" later.
+
+Two smaller ones. `docs/command-layer.md:86` says the docstring "omits
+`stop-job-id`, `focus-job`, `diff`, `undo`, `pending-id`, `reminders`" — it
+also omits `parse-when`, and it *advertises* `stop-job` in a way that is worse
+than an omission (drift #1). And §2.2's op count of "~20" is exactly 20 only if
+`reminder.list` and `reminder.cancel` stay separate ops, which they should:
+they share `do_reminders` today (`:1682`) but nothing else, and one op with a
+`setting: "cancel"|null` argument is precisely the string-typed shape this
+layer exists to delete.

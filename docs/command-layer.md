@@ -1,0 +1,357 @@
+# The command layer — making the deterministic path the real one
+
+Status: **proposal**, 2026-08-07. Rationale, target architecture and execution
+plan for extracting one deterministic command surface that the browser UI
+drives directly and Ignis-the-LLM drives as a tool. Nothing here is built yet.
+Companion to `docs/web-migration.md` (why the browser) and
+`docs/web-protocol.md` (the wire contract, which this changes).
+
+---
+
+## 1. What is actually wrong
+
+Not "the LLM is involved" — the LLM is the point. What is wrong is *where the
+boundary sits*. Today a model does not merely decide what the user **meant**;
+it is in the path that decides what **happens**, and it is in that path even
+when the caller already knew the answer exactly.
+
+### 1.1 The board writes English to itself
+
+`web/app.js:727` is the clearest case. Clicking a job row does this:
+
+```js
+function jobAddress(j) { return 'tell ' + jobTitle(j) + ' to '; }
+```
+
+The page holds `j.id === 42`. It throws that away, composes the sentence
+`tell Locke to …`, ships it as `{"t":"text"}`, and the server runs
+`ignis-ctl.py handle` on it (`scripts/ignis-web.py:918`). That text then goes
+through the noise gates, the clarifier (LLM #1, `clarify()`), the router (LLM
+#2, `route()`), and lands in `do_send()` — which calls `resolve_job_target()`
+(`scripts/ignis-ctl.py:1037`), a **fuzzy** resolver that scores the word
+"Locke" against project names and, if nothing matches, returns
+`scored[0][1]` — an arbitrary job. Two model calls and a guess to recover an
+integer the clicker already had.
+
+### 1.2 There is no execution surface, only prose functions
+
+Every `do_*` interleaves three jobs that want different determinism:
+
+| Concern | Wants | Today |
+| --- | --- | --- |
+| **resolve** "the clock task" → job 42 | fuzzy, speech-only | inside `do_*` |
+| **execute** stop/dispatch/send/undo | exact, auditable | inside `do_*` |
+| **phrase** the outcome in Ignis's voice | stochastic, disposable | inside `do_*` |
+
+`do_dispatch` returns `"Very well. Locke takes it — task 4, claude on
+tts-amd."` — a sentence. Not a job id, not an ok flag. So the page cannot
+render the new task, the CLI cannot be scripted against it, and the validation
+suite has to assert on prose. `do_read` (`ignis-ctl.py:1549`) goes further and
+*speaks from inside the op*, then returns text the caller also prints.
+
+### 1.3 The five ops that already got this right
+
+The board's row actions (`scripts/ignis-web.py:1284`, `docs/web-protocol.md`
+§3.2) are the counter-example, and they were built two months ago by working
+out exactly the right rule:
+
+> **A click carries an exact identity.** Row actions use `stop-job-id` and
+> `focus-job`, not the spoken `stop-job`. The fuzzy resolvers exist to
+> interpret *speech* and deliberately guess when unsure — which is right for a
+> voice command and catastrophic for a button labelled "stop task 99".
+
+`load_job_exact()` (`ignis-ctl.py:1779`) exists solely to be the non-guessing
+sibling of `resolve_job_target()`. `confirm-id` is keyed on a content-derived
+token STT cannot utter. `agent_confirm_take()` binds a confirmation to
+(op, kind, id).
+
+That work is already the command layer — for five ops out of roughly twenty,
+reached by one bespoke message type, with prose return values, and duplicated
+confirmation machinery (`pending.json` for elevation/undo, `hub.agent_confirms`
+for row ops). **The proposal is to finish it, not to invent it.**
+
+### 1.4 What the current shape costs
+
+- **Capability is capped by the composer.** The page has no dispatch form, no
+  reminder list, no diff view, no project list, no voicemode toggle — because
+  every one of those would have to be expressed as an English sentence and
+  re-parsed. The UI can only do what someone thought to add a button for *and*
+  a phrasing for.
+- **Latency on the click path** is ~2–5 s of model time for an operation whose
+  arguments were already known (bench: status ~2 s, dispatch ~4 s).
+- **Every new capability is a six-file change**: `INTENTS`, `ROUTER_SCHEMA`,
+  `ROUTER_PROMPT`, the `handle()` if-chain, a `do_*`, plus docs and the
+  validation suite. Nothing generates anything else, so they drift (the
+  module docstring at `ignis-ctl.py:9` still advertises `stop-job` and omits
+  `stop-job-id`, `focus-job`, `diff`, `undo`, `pending-id`, `reminders`).
+- **Tests assert on sentences.** `validate-ignis.sh` is 57 KB largely because
+  prose is the only observable.
+- **Safety rules are scattered.** `is_private` is checked in `do_send`,
+  `do_read`, `gather_status_facts`, `clarify`, `load_projects`, the registry
+  writer and the Stop hook — seven places, and 2026-08-07 found two leaks in
+  it. One guard on one op boundary is auditable; seven are not.
+
+---
+
+## 2. Target architecture
+
+One module — **`scripts/ignis_ops.py`** — is to mutation what
+`scripts/ignis_agents.py` is to reading: the single home, imported by everyone,
+copied by no one.
+
+```
+ STOCHASTIC (decides what you meant)          DETERMINISTIC (decides nothing)
+┌───────────────────────────────────┐        ┌──────────────────────────────┐
+│ mic → STT → noise gates → clarify │        │                              │
+│      → route(LLM) → bind(fuzzy)   │───────►│   ignis_ops.execute(op,args) │
+└───────────────────────────────────┘        │                              │
+┌───────────────────────────────────┐        │   exact ids · schema-checked │
+│ UI click / CLI / hook             │───────►│   privacy + confirm guards   │
+└───────────────────────────────────┘        │   returns FACTS, never prose │
+                                             └──────────────┬───────────────┘
+                                                            │ result (JSON)
+                                    ┌───────────────────────┼──────────────┐
+                                    ▼                       ▼              ▼
+                              phrase()+speak            render row      print JSON
+                              (voice path)              (page)          (CLI/tests)
+```
+
+**The boundary rule, in one line:** everything upstream of `execute()` may
+guess; nothing downstream of it may. A model's entire output is an op name and
+an argument dict, and that invocation is logged before it runs.
+
+### 2.1 An op
+
+```python
+@op("job.stop",
+    args={"job_id": {"type": "integer"}},
+    mutates=True, confirm="token",      # none | token
+    speech="Stop a running task.",      # what Ignis is told it can do
+    ui=True)                            # exposed to the page
+def job_stop(job_id, ctx):
+    job = load_job_exact(job_id)
+    if job is None:
+        return Err("no_such_job", job_id=job_id)
+    ...
+    return Ok(job_id=job.id, name=job.name, was="running", now="stopped")
+```
+
+Five properties, each of which fixes something above:
+
+1. **Exact identities only.** `job_id: int`, `session: {kind, id}`,
+   `project_dir: path`. No free-text targets cross the boundary. Unknown id →
+   `Err`, never a fallback (generalizing `load_job_exact`'s contract).
+2. **Structured result.** `{"ok":bool,"op":str,"data":{…},"error":{"code":…}}`.
+   The page renders it, the CLI prints it, tests assert on it, the phrasing
+   layer speaks it.
+3. **No prose, no speech, no LLM inside an op.** Speaking is the *caller's*
+   decision — voice speaks, UI renders, CLI prints. This kills the
+   `do_read`-speaks-internally special case.
+4. **Guards live here.** Privacy (`is_private`, failing closed), permission
+   class, the "never silently default the project" rule. One place, applying
+   to voice and click alike.
+5. **Introspectable.** The registry renders to JSON Schema. The router prompt's
+   op catalog, the page's capability list, `docs/command-protocol.md` and the
+   CLI's `--help` are all *generated from it*, so they cannot drift.
+
+### 2.2 The op set (~20)
+
+| Group | Ops |
+| --- | --- |
+| Read | `status.facts`, `agents.snapshot`, `projects.list`, `job.diff`, `job.read`, `session.read` |
+| Jobs | `job.dispatch`, `job.send`, `job.stop`, `job.focus`, `job.undo` |
+| Sessions | `session.send`, `session.private`, `session.dismiss` |
+| System | `voicemode.set`, `speech.cancel`, `reminder.create`, `reminder.list`, `reminder.cancel` |
+| Confirm | `confirm.redeem` (the only executing confirm route — today's `confirm-id`) |
+
+**`chat` is deliberately not an op.** It is what happens when the router
+selects nothing — conversation, recollection, character. Same for the status
+*prose* (`do_status`), the clarifier and the `agentspeak` summarizer: those
+stay stochastic on purpose. The goal is not to remove the model. It is that
+**the model chooses the verb and the arguments, and never performs the verb.**
+
+### 2.3 Confirmation, unified
+
+There are two confirm mechanisms and one refusal today. They collapse into one
+property on the op:
+
+- `confirm="token"` → `execute()` **arms** and returns
+  `{"ok":false,"error":{"code":"needs_confirm"},"confirm":{"id":…,"summary":…,"ttl":…}}`.
+  The id is derived from `(op, args, expires)` — generalizing `pending_token()`
+  (`ignis-ctl.py:1202`) and `agent_confirm_take()`'s op+target binding in one
+  rule.
+- `confirm.redeem(id)` executes. **The voice path may arm and may never
+  redeem** — this rule is load-bearing (see the CONFIRMISH note at
+  `ignis-ctl.py:101`) and survives verbatim: `confirm.redeem` is marked
+  `voice=False` in the registry, so the router's generated catalog cannot even
+  name it, which is a stronger guarantee than today's "route() happens not to
+  emit it".
+- A mismatch refuses **without consuming** the token (today's rule at
+  `ignis-web.py:1371`), so a stale click cannot disarm a live confirmation.
+
+### 2.4 Transports
+
+| Caller | Surface |
+| --- | --- |
+| CLI / tests / hooks | `ignis-ctl.py op <name> --json '{…}'` → JSON on stdout; `ignis-ctl.py ops` → the catalog |
+| Browser | WS `{"t":"op","op":…,"args":{…},"confirm":…}` → `{"t":"op-result",…}` |
+| Voice | `handle()` → `route()` → `bind()` → `execute()` → `phrase()` |
+
+One optional extra: `POST /op` with the existing token, for phone shortcuts and
+`systemd` timers. Cheap once the layer exists; not required by anything today.
+
+---
+
+## 3. What changes in the voice path
+
+`handle()` keeps its shape and every gate. Only the middle changes:
+
+```
+today:  gates → clarify → route(intent) → do_*(intent)        → speak
+after:  gates → clarify → route(op,args) → bind(args) → execute() → phrase() → speak
+```
+
+- **`route()`** already emits schema-constrained JSON (`ROUTER_SCHEMA`,
+  `ignis-ctl.py:182`). It becomes an op-selection call whose schema is
+  *generated* from the registry. Adding an op exposes it to Ignis for free —
+  that is the "same commands" half of the goal.
+- **`bind()`** is new, and it is where all remaining fuzziness is quarantined:
+  `resolve_job_target`, `resolve_session_target`, `resolve_project`,
+  focus/codename resolution, `parse_when`. It turns `"the clock task"` into
+  `{"job_id": 42}` — or asks a clarifying question, or refuses. It is the
+  *only* thing that guesses, it is pure (no side effects), and its output is
+  loggable, diffable and testable without executing anything:
+  `ignis-ctl.py plan "stop the clock task"` → `{"op":"job.stop","args":{"job_id":42}}`.
+- **`phrase()`** takes the op result. Where truth matters it stays templated
+  (`job.diff` is already "truthful template, no LLM" —
+  `ignis-ctl.py:1714`); where warmth matters the smart model composes from
+  facts, exactly as `gather_status_facts` → `do_status` does now, with the
+  digit guard intact.
+
+Net effect on the click path: **zero LLM calls**. Net effect on the voice path:
+one fewer failure mode (a router that mis-shapes an argument now fails schema
+validation and asks, rather than fuzzily hitting the wrong job).
+
+---
+
+## 4. Execution plan
+
+Five phases. Each is independently shippable and independently revertible;
+after each, `scripts/validate-ignis.sh` and `scripts/validate-web.sh` must be
+green.
+
+### Phase 0 — the contract (docs only)
+
+Write `docs/command-protocol.md`: every op, its args, its result shape, its
+confirm class, which callers may invoke it, and the guards it enforces. Follow
+the house rule from `docs/web-protocol.md:5` — *change it here first, never in
+one component only*. Cross-check the op list against `INTENTS`, `main()`'s
+verbs, `AGENT_OPS` and the CLI docstring, and record the drift found (there is
+some) as the first thing the generated catalog fixes.
+
+*Output:* one doc. No code. Reviewable in isolation, which is the point.
+
+### Phase 1 — `scripts/ignis_ops.py` (the refactor with an oracle)
+
+Registry, arg schemas, `Ok`/`Err`, confirm tokens, guards. Implement each op by
+**moving the mutation body out of its `do_*`**, leaving `do_*` as
+resolve → `execute()` → phrase. Zero behaviour change is the acceptance
+criterion, and the existing suites are the oracle — they assert on prose, and
+the prose does not move in this phase.
+
+Order (safest first, so the pattern is proven before it touches the dangerous
+ops): `job.focus`, `job.stop`, `session.private`, `session.dismiss` (all four
+already have exact-id verbs) → `projects.list`, `voicemode.set`,
+`speech.cancel`, `status.facts`, `agents.snapshot` → `job.diff`, `job.read`,
+`session.read` → `job.send`, `session.send`, `reminder.*` → `job.dispatch`,
+`job.undo`, `confirm.redeem` last, because those three are the ones that can
+spawn a `bypassPermissions` process or delete files.
+
+*Risk:* this is the phase that touches ~1500 lines of the most hardened code in
+the repo. Mitigation: no behaviour change, one op per commit, suite green each
+time. **Do not** change the confirm rules and the privacy guards in the same
+commit that moves them.
+
+### Phase 2 — CLI surface + introspection
+
+`ignis-ctl.py op <name> --json '{…}'`, `ignis-ctl.py ops` (the catalog),
+`ignis-ctl.py plan "<utterance>"` (bind, don't execute). Keep every existing
+verb as a thin alias for one release — `agentspeak`, `ignis-job.sh`,
+`hush.sh`, the hooks and both validation suites all shell out to them.
+
+Add op-level assertions to `validate-ignis.sh`: `job.stop` on a nonexistent id
+must `Err`, never guess; a `confirm="token"` op must arm and not execute; the
+generated catalog must not contain `confirm.redeem`; every op's schema must
+round-trip. These are stable in a way prose assertions are not, and they are
+where the suite starts *shrinking*.
+
+### Phase 3 — the page onto ops
+
+`{"t":"op"}` / `{"t":"op-result"}`; migrate the five `agent-op` actions onto it
+(keep `agent-op` as an alias for one release); update `docs/web-protocol.md`
+§3.2. Then the UI gets what it could not have before: per-row **send / read /
+diff / stop / undo**, a dispatch form (agent · project · instruction ·
+elevated), a reminders panel, a voicemode toggle, a projects list. The
+composer stays — for chat and for anything not worth a button — but the
+row-prefill hack (`jobAddress`) goes: a row now carries an id into an op.
+
+Confirmations render from the op result (`summary`, `ttl`) instead of from two
+bespoke message types.
+
+### Phase 4 — the voice path onto ops
+
+Generated router schema, `bind()`, `phrase()`. `handle()`'s if-chain over
+`INTENTS` becomes a table lookup. `chat` stays the fallback. `plan` from
+Phase 2 becomes the primary test surface: utterance → bound invocation,
+asserted without executing anything, which is both faster and safer than
+today's dispatch-a-real-job tests.
+
+Verify with `scripts/bench-voice.sh` that route+bind is no slower than
+route alone, and re-run the STT-driven suites in `scripts/web-eval.py`.
+
+### Phase 5 — cleanup
+
+Remove the aliases, delete the duplicated confirm machinery, regenerate the
+docstring/catalog/protocol from the registry, update `AGENTS.md` (a "Command
+layer" bullet under *Infrastructure*, and the Key Files table), and prune the
+prose assertions the op assertions replaced.
+
+---
+
+## 5. Decisions worth making before Phase 1
+
+1. **Ops module vs. more CLI verbs.** Recommend the module. The verbs already
+   exist in ad-hoc form and are already drifting; the value is in the registry
+   (one schema generating the router catalog, the UI capability list, the docs
+   and the tests), which a pile of `elif`s in `main()` cannot give.
+2. **Phase 4 scope.** Either the router keeps emitting today's intents and a
+   table maps intent → op (small, reversible, keeps the tuned `ROUTER_PROMPT`
+   untouched), or it emits ops directly (one fewer mapping, and new ops become
+   speakable for free). Recommend **intents-first, ops-later**: ship Phases
+   1–3, live with them, then cut the router over once the op set has settled.
+   The UI determinism — the actual ask — lands in Phase 3 either way.
+3. **`POST /op`.** Recommend deferring. Nothing needs it yet, and every new
+   authenticated mutation route is surface area.
+
+## 6. Invariants this must not break
+
+- **Confirmation stays click-only.** Voice arms, never redeems
+  (`ignis-ctl.py:101`, `:1234`). Phase 1 must not touch the rule while moving
+  it; Phase 2 adds the assertion that the generated catalog omits it.
+- **`is_private` fails closed.** A session that cannot be named is treated as
+  private, because every caller is about to act on it.
+- **Never silently default the dispatch project** (`ignis-ctl.py:1420`). This
+  moves into `job.dispatch` as an `Err("project_required")`; `bind()` turns
+  that into the clarifying question the voice path asks today.
+- **Never guess from a click.** `load_job_exact` semantics become the default
+  for every op.
+- **No O_TRUNC from concurrent processes on this disk** (ntfs3). Op state
+  writes stay tmp + `os.replace`; lock opens stay append-mode.
+- **The controller subprocess must never be awaited on the event loop**
+  (`docs/web-protocol.md:310`) — it speaks by POSTing back to this server.
+  In-process op execution would sidestep that deadlock entirely, but
+  `ignis-web.py` runs on the venv python and the controller is stdlib-only by
+  design; keep the subprocess boundary and the thread pool unless that
+  constraint is revisited deliberately.
+- **Barge-in epoch and `--ttl` semantics** survive untouched: they belong to
+  the speech path, which sits *after* `phrase()` and never inside an op.
