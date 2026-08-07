@@ -708,10 +708,28 @@ def _registry_sh(ctx, *argv):
 
 # --------------------------------------------------------------- the ops
 #
-# Empty by design at this commit: the registry, the schemas, the envelope,
-# the confirm store and the guards land first so that each op that follows is
-# a reviewable diff of its own. docs/command-layer.md:271 — one op per
-# commit, suite green each time.
+# Phase 1a moves four. Each one already had an exact-id verb, which is why
+# they went first: the pattern is proven on ops that already have the right
+# semantics before it reaches the ones that can spawn a bypassPermissions
+# process or delete files.
+
+
+@op("job.focus",
+    args={"job_id": {"type": "integer", "required": True}},
+    mutates=True, confirm="none",
+    speech="Make a task the one that vague references resolve to.",
+    cli=True, ui=True, voice=False)          # no spoken intent for it today
+def job_focus(ctx, job_id):
+    """Focus is a CONVERSATIONAL notion — "the task we are talking about" —
+    which is why this op exists at all: `focus-job` is a click, and a click
+    naming task 7 must never land on task 4 because task 7 was just retired.
+    Hence load_job_exact and no fallback."""
+    job = load_job_exact(job_id)
+    if job is None:
+        return Err("no_such_job", "no job %s on record" % job_id,
+                   job_id=job_id)
+    set_focus(job["id"], ctx.log)
+    return Ok(job_id=job["id"], name=job.get("name"))
 
 
 if __name__ == "__main__":

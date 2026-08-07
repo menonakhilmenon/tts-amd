@@ -274,6 +274,16 @@ def atomic_write_json(path, obj):
     ignis_ops.atomic_write_json(path, obj, log)
 
 
+def _ctx(caller="cli"):
+    """How this process introduces itself to the command layer.
+
+    "cli" is the honest answer for the exact-id verbs even though the board
+    is usually what pressed them: ctx.caller names the TRANSPORT, and the
+    board reaches them by spawning this process. It becomes "ui" in Phase 3,
+    when the page calls execute() in its own process instead."""
+    return ignis_ops.Ctx(caller=caller, logger=log)
+
+
 # ---------------------------------------------------------------- LLM helpers
 
 def _llm_body(system, user, schema, temperature, num_predict, model, num_gpu):
@@ -1795,12 +1805,20 @@ def do_stop_id(job_id):
 
 
 def do_focus_id(job_id):
-    """`focus-job <n>` — what vague references resolve to from here on."""
-    job = load_job_exact(job_id)
-    if job is None:
+    """`focus-job <n>` — what vague references resolve to from here on.
+
+    A phrase() wrapper now: the mutation is ignis_ops' job.focus and this
+    turns its envelope into the one sentence it has always returned. A
+    job_id that is not an integer at all comes back as bad_args rather than
+    no_such_job, and reads the same out loud — which is exactly what
+    load_job_exact did with it before (int("") raised, and the answer was
+    "There is no task  on record.")."""
+    r = ignis_ops.execute("job.focus", {"job_id": job_id}, _ctx("cli"))
+    if not r["ok"]:
         return "There is no task %s on record." % job_id
-    set_focus(job["id"])
-    return "Focus is on %s." % job_label(job)
+    d = r["data"]
+    return "Focus is on %s." % job_label({"id": d["job_id"],
+                                          "name": d.get("name")})
 
 
 def do_stop(intent):
