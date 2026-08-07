@@ -1772,36 +1772,38 @@ def do_diff(intent):
 load_job_exact = ignis_ops.load_job_exact
 
 
-def stop_job_record(job):
-    """Kill one job's process group and record the outcome. Shared by the
-    spoken `do_stop` and the panel's exact-id verb so there is one place
-    that knows how a task is stopped."""
-    if job.get("status") != "running" or not job.get("pid"):
-        return "%s is not running — nothing to stop." % job_label(job)
-    try:
-        os.killpg(int(job["pid"]), 15)
-        time.sleep(1)
-        try:
-            os.killpg(int(job["pid"]), 9)
-        except ProcessLookupError:
-            pass
-    except ProcessLookupError:
-        pass
-    except Exception as e:
-        return "I could not stop task %d: %s" % (job["id"], e)
-    job["status"] = "stopped"
-    job["updated"] = int(time.time())
-    save_job(job)
-    return "Done. %s has been stopped." % job_label(job)
+def phrase_stop(r, asked):
+    """One job.stop envelope, as the sentence Ignis says. Shared by the
+    spoken `do_stop` and the panel's exact-id verb so there is still one
+    place that knows how a stop is REPORTED, now that ignis_ops is the one
+    place that knows how a task is stopped.
+
+    `asked` is what the caller named, verbatim, so a refusal can quote it
+    back — the op only ever sees the coerced value."""
+    if r["ok"]:
+        d = r["data"]
+        return "Done. %s has been stopped." % job_label(
+            {"id": d["job_id"], "name": d.get("name")})
+    e = r["error"]
+    if e["code"] == "not_running":
+        return "%s is not running — nothing to stop." % job_label(
+            {"id": e["job_id"], "name": e.get("name")})
+    if e["code"] in ("no_such_job", "bad_args"):
+        # bad_args means the id was not an integer at all, which is what
+        # load_job_exact used to turn into None: same sentence, same reason.
+        return "There is no task %s on record." % asked
+    # io_error, and anything execute() catches on the way out. This used to
+    # be a traceback out of save_job; a sentence is strictly better, and no
+    # exception may cross the op boundary (docs/command-protocol.md §1.3.5).
+    return "I could not stop task %s: %s" % (e.get("job_id", asked),
+                                             e.get("detail") or e["message"])
 
 
 def do_stop_id(job_id):
     """`stop-job-id <n>` — the panel's stop button. Exact, or nothing."""
-    job = load_job_exact(job_id)
-    if job is None:
-        return "There is no task %s on record." % job_id
-    set_focus(job["id"])
-    return stop_job_record(job)
+    return phrase_stop(
+        ignis_ops.execute("job.stop", {"job_id": job_id}, _ctx("cli")),
+        job_id)
 
 
 def do_focus_id(job_id):
@@ -1821,13 +1823,16 @@ def do_focus_id(job_id):
                                           "name": d.get("name")})
 
 
-def do_stop(intent):
+def do_stop(intent, caller="voice"):
+    # resolve_job_target is bind(), and it keeps guessing on purpose: it is
+    # interpreting speech. What it hands the op is an exact id.
     job = resolve_job_target(intent.get("target"))
     if job is None:
         return canned("I have no tasks on record.",
                       "My books are empty — no tasks to speak of.")
-    set_focus(job["id"])
-    return stop_job_record(job)
+    return phrase_stop(
+        ignis_ops.execute("job.stop", {"job_id": job["id"]}, _ctx(caller)),
+        job["id"])
 
 
 def fuzzy_age(seconds):
@@ -2300,7 +2305,8 @@ def main(argv):
                            "project": opts.get("project"),
                            "instruction": opts.get("instruction")}))
     elif cmd == "stop-job":
-        print(do_stop({"intent": "stop", "target": args[0] if args else None}))
+        print(do_stop({"intent": "stop", "target": args[0] if args else None},
+                      caller="cli"))
     elif cmd == "stop-job-id":
         # The panel's stop button. Exact id, never the fuzzy resolver — see
         # load_job_exact. Not an intent, so route() can never produce it.

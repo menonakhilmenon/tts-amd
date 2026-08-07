@@ -732,6 +732,57 @@ def job_focus(ctx, job_id):
     return Ok(job_id=job["id"], name=job.get("name"))
 
 
+@op("job.stop",
+    args={"job_id": {"type": "integer", "required": True}},
+    mutates=True, confirm="none",
+    speech="Stop a running task.",
+    cli=True, ui=True, voice=True)
+def job_stop(ctx, job_id):
+    """SIGTERM -> 1 s -> SIGKILL on the process GROUP, not the pid: the job
+    runner spawns a shell that spawns the agent, and signalling only the
+    leader leaves the agent running with no record that says so.
+
+    `confirm="none"` is not a regression against the board's gated stop
+    button. That gate is a UI property — the row leaves the board either way
+    — and the row keeps it by arming the token itself. An op-level token
+    would mean a spoken "stop task three" also needed a click, which is a
+    behaviour change nobody asked for. Where a confirm class differs between
+    callers, the op holds the weaker one and the UI arms explicitly
+    (docs/command-protocol.md §2.9)."""
+    job = load_job_exact(job_id)
+    if job is None:
+        return Err("no_such_job", "no job %s on record" % job_id,
+                   job_id=job_id)
+    # Focus moves to whatever was named, running or not. That is today's
+    # order and it is deliberate: the user has just told us which task they
+    # are talking about, and "it wasn't running" is an answer about that
+    # task, not a reason to forget which one it was.
+    set_focus(job["id"], ctx.log)
+    was = job.get("status")
+    name = job.get("name")
+    if was != "running" or not job.get("pid"):
+        return Err("not_running", "task %s is not running" % job["id"],
+                   job_id=job["id"], name=name, was=was)
+    try:
+        os.killpg(int(job["pid"]), 15)
+        time.sleep(1)
+        try:
+            os.killpg(int(job["pid"]), 9)
+        except ProcessLookupError:
+            pass
+    except ProcessLookupError:
+        pass                 # already gone; the record still needs updating
+    except Exception as e:                                   # noqa: BLE001
+        # `detail` carries the OS error so the caller can say what went
+        # wrong without reading error.message, which phrase() may not.
+        return Err("io_error", "could not signal task %s: %s" % (job["id"], e),
+                   job_id=job["id"], name=name, detail=str(e))
+    job["status"] = "stopped"
+    job["updated"] = int(time.time())
+    save_job(job)
+    return Ok(job_id=job["id"], name=name, was=was, now="stopped")
+
+
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else None
     print(json.dumps(catalog(which), indent=1, sort_keys=True))
