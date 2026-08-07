@@ -102,6 +102,61 @@ AGENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 CALLERS = ("cli", "ui", "voice")
 
+# ------------------------------------------------------- the spoken vocabulary
+#
+# THE ROUTER IS NEVER ASKED TO PRODUCE AN EXACT IDENTITY, and Phase 4 makes
+# that structural rather than a matter of prompt discipline.
+#
+# A model cannot know that "the clock task" is job 42, and one asked for a
+# `job_id` will INVENT one — this codebase has scar tissue for exactly that
+# (do_status' digit guard exists because the smart model padded one vague fact
+# out to three invented task numbers). So the router's JSON schema is
+# GENERATED, by `voice_schema()`, out of `voice_args` declarations below — and
+# it is built from SPOKEN_SLOTS only, never from `args`. Every slot is a
+# DESCRIPTION the model can honestly produce from the utterance; the exact
+# argument it becomes is bind()'s to resolve.
+#
+# EXACT_TYPES names the argument types that identify a thing rather than
+# describe one. `op()` refuses at import to let a spoken slot share a name with
+# an argument of one of these types, so `job_id`, `session`, `project_dir`,
+# `seconds`, `units` and `id` can never appear as a property of the router's
+# schema — which is the guarantee, stated as a check rather than as a habit.
+
+EXACT_TYPES = frozenset(("integer", "session", "path", "array", "object"))
+
+SPOKEN_SLOTS = {
+    "target": {
+        "type": ["string", "null"],
+        "help": "the words identifying WHICH task or session, verbatim from "
+                "the user (\"task three\", \"the clock task\", \"Prompto\", "
+                "\"the claude session in tts amd\", \"all\"); null when the "
+                "user named none"},
+    "project": {
+        "type": ["string", "null"],
+        "help": "the project or directory name as the user said it; null if "
+                "none was named"},
+    "instruction": {
+        "type": ["string", "null"],
+        "help": "what the agent is to do, imperative"},
+    "text": {
+        "type": ["string", "null"],
+        "help": "free text the user supplied — a reminder's words, or their "
+                "own remark copied VERBATIM (never your answer to it)"},
+    "when": {
+        "type": ["string", "null"],
+        "help": "the time phrase VERBATIM (\"in 20 minutes\", \"at 6 pm\")"},
+    "agent": {
+        "type": ["string", "null"],
+        "help": "which agent, when the user named one"},
+    "setting": {
+        "type": ["string", "null"], "enum": ["on", "off"],
+        "help": "on or off"},
+    "elevated": {
+        "type": ["boolean", "null"],
+        "help": "true ONLY if the user explicitly grants full or all "
+                "permissions"},
+}
+
 # The closed error vocabulary of docs/command-protocol.md §1.2. Adding a code
 # is a change to that document first.
 ERROR_CODES = frozenset((
@@ -523,7 +578,7 @@ class Ctx(object):
 class _Op(object):
     __slots__ = ("name", "fn", "args", "mutates", "confirm", "ttl",
                  "confirm_if", "confirm_when", "prepare", "private_guard",
-                 "speech", "cli", "ui", "voice")
+                 "speech", "voice_args", "cli", "ui", "voice")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -548,7 +603,8 @@ REGISTRY = {}
 
 def op(name, args=None, mutates=False, confirm="none", ttl=None,
        confirm_if=None, confirm_when=None, prepare=None,
-       private_guard=False, speech="", cli=True, ui=True, voice=False):
+       private_guard=False, speech="", voice_args=None,
+       cli=True, ui=True, voice=False):
     """Declare one op. See docs/command-protocol.md §1.4.
 
     args          JSON-Schema-shaped, restricted to the types in _coerce().
@@ -571,6 +627,15 @@ def op(name, args=None, mutates=False, confirm="none", ttl=None,
                   op. That trap already emptied the project list once
                   (ignis-ctl.py:993-996). §5.1.
     speech        what the router's catalogue tells Ignis this op does.
+    voice_args    {spoken slot -> the exact argument bind() resolves it into}.
+                  This is what the router's schema is GENERATED from, and the
+                  slot names come from SPOKEN_SLOTS — a closed vocabulary of
+                  DESCRIPTIONS. A slot may share a name with a describable
+                  argument (`instruction`, `agent`, `elevated`, `text`) and
+                  may NEVER share one with an argument of an EXACT type; that
+                  is checked here, at import, so no `job_id`, `session`,
+                  `project_dir`, `seconds` or `units` can reach the schema a
+                  model answers.
     cli/ui/voice  who may invoke it. `voice` is set exactly where an intent
                   exists today; widening it is a deliberate later decision,
                   not a side effect of a refactor.
@@ -579,6 +644,31 @@ def op(name, args=None, mutates=False, confirm="none", ttl=None,
         raise ValueError("confirm must be none|token, not %r" % confirm)
     if confirm == "token" and not ttl:
         raise ValueError("confirm=token needs a ttl (%s)" % name)
+    voice_args = dict(voice_args or {})
+    if voice_args and not voice:
+        raise ValueError("%s declares voice_args but is not speakable" % name)
+    for slot, arg in voice_args.items():
+        if slot not in SPOKEN_SLOTS:
+            raise ValueError("%s: %r is not a spoken slot" % (name, slot))
+        if arg not in (args or {}):
+            raise ValueError("%s: slot %r binds to no argument %r"
+                             % (name, slot, arg))
+        # THE STRUCTURAL RULE. A slot whose name is also an exact argument's
+        # would put that argument's name in front of the model, which is the
+        # one thing the generated schema exists to make impossible.
+        declared = (args or {}).get(slot)
+        if declared and declared.get("type", "string") in EXACT_TYPES:
+            raise ValueError("%s: spoken slot %r names an exact argument"
+                             % (name, slot))
+    if voice:
+        # A speakable op whose required argument nothing binds is unreachable
+        # by voice: bind() would have to invent it, which is the failure this
+        # whole layer exists to prevent. Caught at import, not at the mic.
+        bound = set(voice_args.values())
+        for key, aspec in (args or {}).items():
+            if aspec.get("required") and key not in bound:
+                raise ValueError("%s is speakable but nothing binds its "
+                                 "required argument %r" % (name, key))
     # The guard acts on a SESSION and there is nothing else it could ask
     # about: is_private() fails closed on anything it cannot name, so an op
     # that declared the flag without a `session` argument would refuse every
@@ -591,7 +681,8 @@ def op(name, args=None, mutates=False, confirm="none", ttl=None,
                              mutates=mutates, confirm=confirm, ttl=ttl,
                              confirm_if=confirm_if, confirm_when=confirm_when,
                              prepare=prepare, private_guard=private_guard,
-                             speech=speech, cli=cli, ui=ui, voice=voice)
+                             speech=speech, voice_args=voice_args,
+                             cli=cli, ui=ui, voice=voice)
         return fn
     return deco
 
@@ -607,9 +698,51 @@ def catalog(for_caller=None):
         out[name] = {"args": spec.args, "mutates": spec.mutates,
                      "confirm": spec.confirm, "ttl": spec.ttl,
                      "confirm_when": spec.confirm_when,
-                     "speech": spec.speech,
+                     "speech": spec.speech, "voice_args": spec.voice_args,
                      "callers": [c for c in CALLERS if getattr(spec, c)]}
     return out
+
+
+def voice_schema(extra_ops=()):
+    """The router's JSON schema, GENERATED from catalog("voice").
+
+    Adding an op makes it speakable without touching a prompt, an enum and an
+    if-chain — that is the "same commands" half of the command layer's goal.
+    What it must never do is let the model name a thing:
+
+    * `op` is an enum of the voice catalogue, so a `voice=False` op cannot be
+      emitted. `confirm.redeem` is the one that matters and it is stronger
+      than "route() happens not to produce it" (§3.4).
+    * every other property comes from SPOKEN_SLOTS via `voice_args`, never
+      from `args`, and `op()` has already refused at import to let a slot
+      share a name with an argument of an EXACT type. So the schema a model
+      answers has no `job_id` in it to invent.
+    * enums are inherited from the bound argument where it declares one, so
+      the agent list is `job.dispatch`'s and cannot drift from it.
+
+    `extra_ops` are the verbs the voice path answers that are deliberately NOT
+    ops — `chat` and `confirm` (§0.2, §3.4). They are the caller's to name;
+    this module has no opinion about them beyond putting them in the enum."""
+    props = {"op": {"type": "string",
+                    "enum": sorted(catalog("voice")) + sorted(extra_ops)}}
+    for name in sorted(REGISTRY):
+        spec = REGISTRY[name]
+        if not spec.voice:
+            continue
+        for slot, arg in sorted((spec.voice_args or {}).items()):
+            shape = {k: v for k, v in SPOKEN_SLOTS[slot].items()
+                     if k != "help"}
+            declared = spec.args.get(arg) or {}
+            if declared.get("type") == "string" and declared.get("enum"):
+                shape["enum"] = list(declared["enum"])
+            prev = props.get(slot)
+            if prev is not None and prev.get("enum") and shape.get("enum"):
+                shape["enum"] = sorted(set(prev["enum"]) | set(shape["enum"]))
+            if shape.get("enum"):
+                shape["enum"] = [v for v in shape["enum"] if v is not None]
+                shape["enum"].append(None)
+            props[slot] = shape
+    return {"type": "object", "properties": props, "required": ["op"]}
 
 
 # ---------------------------------------------------------- schema validation
@@ -1117,6 +1250,7 @@ def job_focus(ctx, job_id):
     args={"job_id": {"type": "integer", "required": True}},
     mutates=True, confirm="none",
     speech="Stop a running task.",
+    voice_args={"target": "job_id"},
     cli=True, ui=True, voice=True)
 def job_stop(ctx, job_id):
     """SIGTERM -> 1 s -> SIGKILL on the process GROUP, not the pid: the job
@@ -1223,6 +1357,7 @@ def session_dismiss(ctx, session):
     args={},
     mutates=False, confirm="none",
     speech="Report what every task and session is currently doing.",
+    voice_args={},
     cli=True, ui=True, voice=True)
 def status_facts(ctx):
     """The facts a spoken status report is composed from — never the report.
@@ -1291,6 +1426,7 @@ def status_facts(ctx):
     args={},
     mutates=False, confirm="none",
     speech="List the projects Ignis knows how to dispatch work to.",
+    voice_args={},
     cli=True, ui=True, voice=True)
 def projects_list(ctx):
     """Every project, unfiltered — see load_projects' docstring for why the
@@ -1308,6 +1444,7 @@ def projects_list(ctx):
     args={"job_id": {"type": "integer", "required": True}},
     mutates=False, confirm="none",
     speech="Say what a task actually changed on disk.",
+    voice_args={"target": "job_id"},
     cli=True, ui=True, voice=True)
 def job_diff(ctx, job_id):
     """What a task actually changed on disk — the thing job.read cannot
@@ -1379,6 +1516,7 @@ def job_diff(ctx, job_id):
     args={"job_id": {"type": "integer", "required": True}},
     mutates=False, confirm="none",
     speech="Read back what a task last reported.",
+    voice_args={"target": "job_id"},
     cli=True, ui=True, voice=True)
 def job_read(ctx, job_id):
     """What a task last said, as data.
@@ -1416,6 +1554,7 @@ def job_read(ctx, job_id):
     args={"session": {"type": "session", "required": True}},
     mutates=False, confirm="none", private_guard=True,
     speech="Read back what an agent session last said.",
+    voice_args={"target": "session"},
     cli=True, ui=True, voice=True)
 def session_read(ctx, session):
     """What one session last said, by its EXACT identity.
@@ -1477,6 +1616,7 @@ def agents_snapshot(ctx):
     args={"on": {"type": "boolean", "required": True}},
     mutates=True, confirm="none",
     speech="Turn spoken agent replies on or off.",
+    voice_args={"setting": "on"},
     cli=True, ui=True, voice=True)
 def voicemode_set(ctx, on):
     """Toggle the global "the agents may speak" flag, by shelling out to the
@@ -1515,6 +1655,7 @@ def voicemode_set(ctx, on):
     args={},
     mutates=True, confirm="none",
     speech="Stop speaking at once and discard whatever was queued.",
+    voice_args={},
     cli=True, ui=True, voice=True)
 def speech_cancel(ctx):
     """Barge-in: silence Ignis now and flush what he was going to say.
@@ -1553,6 +1694,7 @@ def speech_cancel(ctx):
           "text": {"type": "string"}},
     mutates=True, confirm="none",
     speech="Set a reminder to be spoken after a given delay.",
+    voice_args={"when": "seconds", "text": "text"},
     cli=True, ui=True, voice=True)
 def reminder_create(ctx, seconds, text=None):
     """One transient systemd timer, one line in the ledger.
@@ -1606,6 +1748,7 @@ def reminder_create(ctx, seconds, text=None):
     args={},
     mutates=False, confirm="none",
     speech="Say what reminders are still pending.",
+    voice_args={},
     cli=True, ui=True, voice=True)
 def reminder_list(ctx):
     """What is still armed, soonest first.
@@ -1625,6 +1768,7 @@ def reminder_list(ctx):
                     "items": {"type": "string", "minLength": 1}}},
     mutates=True, confirm="none",
     speech="Cancel reminders that are still pending.",
+    voice_args={"target": "units"},
     cli=True, ui=True, voice=True)
 def reminder_cancel(ctx, units):
     """Stop named transient timers. EXACT unit names, never words.
@@ -1721,6 +1865,8 @@ def _send_prepare(ctx, job_id, instruction, elevated):
     confirm_when="when the follow-up asks for full permissions",
     prepare=_send_prepare,
     speech="Give a finished task a follow-up instruction.",
+    voice_args={"target": "job_id", "instruction": "instruction",
+                "elevated": "elevated"},
     cli=True, ui=True, voice=True)
 def job_send(ctx, job_id, instruction, elevated, captured=None):
     """Re-run a task with a follow-up, continuing its own session.
@@ -1765,6 +1911,7 @@ def job_send(ctx, job_id, instruction, elevated, captured=None):
           "instruction": {"type": "string", "required": True, "minLength": 1}},
     mutates=True, confirm="none", private_guard=True,
     speech="Relay an instruction into a live agent session.",
+    voice_args={"target": "session", "instruction": "instruction"},
     cli=True, ui=True, voice=True)
 def session_send(ctx, session, instruction):
     """Queue an instruction in a session's inbox. The global Stop hook
@@ -1910,6 +2057,8 @@ def _dispatch_prepare(ctx, agent, project_dir, instruction, elevated):
     confirm_when="when the task asks for full permissions",
     prepare=_dispatch_prepare,
     speech="Start a new coding task in a project.",
+    voice_args={"agent": "agent", "project": "project_dir",
+                "instruction": "instruction", "elevated": "elevated"},
     cli=True, ui=True, voice=True)
 def job_dispatch(ctx, agent, project_dir, instruction, elevated,
                  captured=None):
@@ -2056,6 +2205,7 @@ def _undo_prepare(ctx, job_id):
     mutates=True, confirm="token", ttl=120,
     prepare=_undo_prepare,
     speech="Throw away the working-tree changes a task made.",
+    voice_args={"target": "job_id"},
     cli=True, ui=True, voice=True)          # voice may ARM; only a click fires
 def job_undo(ctx, job_id, captured=None):
     """Discard a task's working-tree changes. The redeem half — the guards
