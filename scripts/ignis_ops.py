@@ -810,9 +810,18 @@ def take(cid, name=None, args=None):
     holding, and their next — correct — click would come back "that
     confirmation has expired", with nothing having happened and no way to tell
     why. Refusing without consuming means the wrong request is rejected and
-    the right one still works; the TTL bounds it either way (§3.5)."""
-    _sweep_confirms()
+    the right one still works; the TTL bounds it either way (§3.5).
+
+    THE RECORD IS READ BEFORE THE SWEEP, and the order is the whole reason
+    `expired` is distinguishable from `nothing_pending`. Sweeping first
+    deletes the very record the caller is asking about and then answers
+    "nothing was armed" — which is true afterwards and useless to the person
+    holding the button, who needs to be told the window closed so they know
+    to say it again. `do_confirm_id` has always drawn that distinction
+    (ignis-ctl.py:1252) and `validate-ignis.sh` (confirm-lapse) asserts it;
+    §1.2 and §3.5 require the same of this store."""
     rec = read_confirm(cid)
+    _sweep_confirms()
     if rec is None:
         return None, Err("nothing_pending", "no confirmation armed under that id",
                          id=cid)

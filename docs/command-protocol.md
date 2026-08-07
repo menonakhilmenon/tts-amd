@@ -782,6 +782,15 @@ confirmation has expired", with nothing having happened and no way to tell why
 
 The TTL bounds the mismatch case either way.
 
+**The record must be read before the store is swept.** `take()` sweeps
+expired records opportunistically, and Phase 1c found it doing so *first* —
+which deleted the very record the caller was asking about and then answered
+`nothing_pending`, making `expired` unreachable. The two are not
+interchangeable: "that lapsed, say it again" tells the person holding the
+button what to do next and "nothing was armed" does not. `do_confirm_id` has
+always drawn the distinction (`ignis-ctl.py:1252`) and `validate-ignis.sh`
+(`confirm-lapse`) asserts it on the legacy path.
+
 ---
 
 ## 4. Transports
