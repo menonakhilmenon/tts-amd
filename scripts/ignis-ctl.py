@@ -18,6 +18,17 @@ whole argument for having a registry at all, so this one is derived from the
 same table `main()` dispatches on — a verb appears in the help because it
 works, not because someone remembered.
 
+The command layer's own three verbs (docs/command-protocol.md §4.1):
+
+  op <name> --json '{…}'    execute one op; prints the §1.1 result envelope as
+                            ONE line of JSON on stdout. Exit 0 when ok, 2 when
+                            the op refused, 1 on a usage/parse error.
+  ops [--for=voice]         the generated catalogue as JSON, filtered to what
+                            that caller may invoke
+  plan "<utterance>"        route WITHOUT executing. PARTIAL: bind() is Phase
+                            4, so no identity is resolved and no argument is
+                            bound — it reports the intent and stops there.
+
 Confirmation is click-only (2026-08-07). Arming an elevated dispatch or an
 undo by voice is unchanged, but NOTHING spoken or typed can clear it: the
 `confirm` intent now returns a refusal that points at the button. The only
@@ -175,6 +186,42 @@ INTENTS = {"status", "dispatch", "send", "read", "stop", "diff",
            "reminder", "reminders", "undo",
            "projects", "voicemode", "silence", "chat", "confirm"}
 
+# Which ops an intent can reach. This is the ONLY place the correspondence is
+# written down as data — `handle()` expresses it as a chain of `elif`s that
+# also do the phrasing and the speaking, and nothing can read that back out.
+#
+# It is NOT bind(). Note the entries with two ops and the entries with none:
+# `send` becomes job.send or session.send depending on what the target turns
+# out to name, `reminders` becomes list or cancel depending on the words, and
+# `chat`/`confirm` reach no op at all by design (docs/command-protocol.md
+# §0.2, §3.4). Choosing between them, and turning "task three" into an exact
+# id, is exactly the work bind() does and Phase 4 owns — which is why `plan`
+# prints these as CANDIDATES and reports `op: null`. A table that guessed one
+# would be the fake `plan` this phase was told not to build.
+#
+# `validate-ignis.sh` (plan-intent-map) pins it against INTENTS and against
+# the registry, so an intent added without an op — or an op renamed — fails a
+# test instead of quietly making `plan` lie.
+INTENT_OPS = {
+    "status": ["status.facts"],
+    "dispatch": ["job.dispatch"],
+    "send": ["job.send", "session.send"],
+    "read": ["job.read", "session.read"],
+    "stop": ["job.stop"],
+    "diff": ["job.diff"],
+    "undo": ["job.undo"],
+    "reminder": ["reminder.create"],
+    "reminders": ["reminder.list", "reminder.cancel"],
+    "projects": ["projects.list"],
+    "voicemode": ["voicemode.set"],
+    "silence": ["speech.cancel"],
+    "chat": [],
+    "confirm": [],
+}
+# The reminder ledger moved to ignis_ops with reminder.create/list/cancel.
+# Aliased rather than re-derived: two `os.path.join(AGENTS_DIR, ...)` for one
+# file is how a path drifts, and this one is append-only for ntfs3 reasons
+# that only hold if everybody agrees which file it is.
 REMINDERS_FILE = ignis_ops.REMINDERS_FILE
 PENDING = os.path.join(AGENTS_DIR, "pending.json")
 
@@ -2248,6 +2295,216 @@ def handle(text, do_speak=True):
     return full
 
 
+# --------------------------------------------------- the command-layer CLI
+#
+# docs/command-protocol.md §4.1. The op layer's transport onto this process:
+# `op` executes one, `ops` renders the catalogue, `plan` routes without
+# executing. Everything below prints and nothing below decides — the ops
+# themselves contain no prose, no speech and no printing, and this is the
+# half of that bargain the CLI keeps.
+
+
+class _Usage(Exception):
+    """A malformed command line: exit 1, and deliberately distinct from an op
+    that refused, which is exit 2.
+
+    A test that cannot tell "you typed it wrong" from "the machine said no"
+    can assert on neither, and asserting on prose instead is the thing this
+    whole layer exists to stop."""
+
+
+def _op_arguments(name, argv):
+    """(args, confirm, caller, speak) for one `op` invocation, or _Usage.
+
+    Two argument forms, both from docs/command-protocol.md §4.1:
+
+        --json '{"job_id": 42}'    the whole object; `--json -` reads stdin
+        --arg job_id=42            one at a time, for shell callers
+
+    `--arg` values are coerced BY THE SCHEMA and never by guess: "42" becomes
+    the integer 42 because `job_id` is declared one, and "seven" becomes
+    `bad_args` rather than anything at all (ignis_ops._coerce). That is also
+    why the registry is consulted HERE rather than after parsing — a key
+    declared `array` collects every repetition of `--arg units=…`, so
+    `reminder.cancel` is reachable from a shell without inventing a
+    separator to split on. A dotted key builds the one nested shape the layer
+    has: `--arg session.kind=claude --arg session.id=abc` is the {kind, id}
+    of §5.3. Anything deeper takes --json, because guessing a shape is how a
+    "convenience form" starts meaning something different from the schema.
+
+    `--caller` is validated against ignis_ops.CALLERS rather than passed
+    through: `Ctx` silently coerces an unknown caller to "cli", so a typo'd
+    `--caller voise` would quietly test nothing. It exists so the caller-flag
+    refusal is assertable from a shell (`confirm.redeem` from voice), and it
+    can never widen anything — voice is a strict subset of cli and ui."""
+    spec = ignis_ops.REGISTRY.get(name)
+    raw, args, confirm, caller, say = {}, None, None, "cli", False
+    it = iter(argv)
+    for a in it:
+        if a == "--json":
+            blob = next(it, "")
+            if blob == "-":
+                blob = sys.stdin.read()
+            try:
+                args = json.loads(blob)
+            except ValueError as e:
+                raise _Usage("--json is not JSON: %s" % e)
+        elif a == "--arg":
+            pair = next(it, "")
+            if "=" not in pair:
+                raise _Usage("--arg takes key=value, not %r" % pair)
+            k, v = pair.split("=", 1)
+            raw.setdefault(k, []).append(v)
+        elif a == "--confirm":
+            confirm = next(it, "")
+        elif a.startswith("--confirm="):
+            confirm = a.split("=", 1)[1]
+        elif a == "--caller":
+            caller = next(it, "")
+        elif a.startswith("--caller="):
+            caller = a.split("=", 1)[1]
+        elif a == "--speak":
+            say = True
+        else:
+            raise _Usage("unknown option %r for `op`" % a)
+    if caller not in ignis_ops.CALLERS:
+        raise _Usage("--caller must be one of %s"
+                     % "|".join(ignis_ops.CALLERS))
+    if raw:
+        if args is None:
+            args = {}
+        for key, values in raw.items():
+            head, _, tail = key.partition(".")
+            declared = (spec.args.get(head) or {}) if spec else {}
+            if tail:
+                args.setdefault(head, {})[tail] = values[-1]
+            elif declared.get("type") == "array":
+                args[head] = values
+            else:
+                args[head] = values[-1]
+    return args, confirm, caller, say
+
+
+_OP_PHRASE = {
+    "job.stop": lambda env, args: phrase_stop(env, (args or {}).get("job_id")),
+    "job.diff": lambda env, args: phrase_diff(env),
+}
+
+
+def op_line(env, args):
+    """The least that is true about one envelope, for `--speak`.
+
+    THERE IS NO PHRASE LAYER FOR OPS UNTIL PHASE 4, and this does not pretend
+    to be one. `phrase_stop` and `phrase_diff` are the only two that exist
+    today, so they are reused rather than reinvented; everything else gets a
+    flat line naming the op and, on a refusal, its error CODE. Composing from
+    the code and the structured fields is the rule — `error.message` is a
+    diagnostic for the log and the CLI and must never reach the speakers, so
+    that changing a diagnostic can never change what Ignis says (§1.2).
+
+    `--speak` is opt-in and stays opt-in: an op result is data, and the
+    caller decides whether any of it is said out loud (§1.3.2)."""
+    phrase = _OP_PHRASE.get(env["op"])
+    if phrase:
+        return phrase(env, args)
+    if env["ok"]:
+        return "%s: done." % env["op"]
+    return "%s: refused — %s." % (env["op"],
+                                  env["error"]["code"].replace("_", " "))
+
+
+def do_op(argv):
+    """`op <name> …` — execute one op and print its envelope.
+
+    ONE LINE OF JSON ON STDOUT AND NOTHING ELSE, on success and on refusal
+    alike. `op` printing the envelope even when the op said no is the
+    specific improvement over asserting on prose: a test that has to tell
+    "refused" from "crashed" needs the code, and an empty stdout with a
+    non-zero exit gives it nothing (§4.1).
+
+    Exit 0 when `ok`, 2 when the op refused, 1 on a usage or parse error —
+    including an op name that does not exist, which comes back as a
+    `bad_args` ENVELOPE from execute() and therefore exits 2, not 1. That is
+    deliberate: the command line was well formed, and the layer answered."""
+    if not argv or argv[0].startswith("-"):
+        raise _Usage("op <name> [--json '{…}'|--arg k=v …] [--confirm <id>] "
+                     "[--caller cli|ui|voice] [--speak]")
+    name = argv[0]
+    args, confirm, caller, say = _op_arguments(name, argv[1:])
+    env = ignis_ops.execute(name, args, _ctx(caller), confirm=confirm)
+    print(json.dumps(env))
+    if say:
+        line = op_line(env, args)
+        if line:
+            speak(line)
+    return 0 if env["ok"] else 2
+
+
+def do_ops(argv):
+    """`ops [--for=cli|ui|voice]` — the catalogue, generated.
+
+    `--for=voice` is what the router prompt is generated from, and the one
+    thing it must not contain is `confirm.redeem`: the model is never told
+    that op exists and so cannot emit its name, which is strictly stronger
+    than yesterday's guarantee that `route()` happened not to produce a verb
+    nobody had wired into INTENTS (§3.4). `catalog()` does the filtering;
+    this verb exists so the filter is observable from a shell, and
+    `validate-ignis.sh` (ops-voice-omits-redeem) is what keeps it that way."""
+    which = None
+    it = iter(argv)
+    for a in it:
+        if a.startswith("--for="):
+            which = a.split("=", 1)[1]
+        elif a == "--for":
+            which = next(it, "")
+        else:
+            raise _Usage("ops [--for=cli|ui|voice]")
+    if which and which not in ignis_ops.CALLERS:
+        raise _Usage("--for must be one of %s" % "|".join(ignis_ops.CALLERS))
+    print(json.dumps(ignis_ops.catalog(which or None), indent=1,
+                     sort_keys=True))
+    return 0
+
+
+def do_plan(argv):
+    """`plan "<utterance>"` — route WITHOUT executing. Partial, and says so.
+
+    docs/command-protocol.md §4.1 specifies `plan` as "bind, do not execute",
+    printing `{"op": …, "args": {…}}`. HALF OF THAT DOES NOT EXIST YET.
+    bind() is Phase 4: the resolvers it will be assembled from
+    (`resolve_job_target`, `_match_session`, `resolve_project`, `parse_when`,
+    `get_focus`) are still scattered through this file and still called from
+    inside the `do_*` wrappers, so there is no function that turns an
+    utterance into an exact (op, args) pair, and writing one here would BE
+    Phase 4 rather than report on it.
+
+    So this prints what honestly exists — the routed intent, and the ops that
+    intent can reach — with `op: null`, `args: null` and `partial: true`
+    stating the rest plainly. The target shape's keys are present and
+    truthfully empty rather than absent, so a Phase 4 caller can fill them in
+    without the output changing shape underneath it.
+
+    PURE: `route()` calls a model and writes a log line, and nothing else
+    here touches state. No focus moves, no record is written, nothing is
+    armed and nothing is spawned — which `plan-no-side-effects` asserts."""
+    text = " ".join(argv).strip()
+    if not text:
+        raise _Usage('plan "<utterance>"')
+    intent = route(text)
+    print(json.dumps({
+        "utterance": text,
+        "partial": True,
+        "stage": "route",
+        "intent": intent,
+        "op": None,
+        "args": None,
+        "candidate_ops": INTENT_OPS.get(intent.get("intent"), []),
+        "note": "route only — bind() lands in Phase 4, so no identity has "
+                "been resolved, no argument is bound, and nothing ran",
+    }, indent=1, sort_keys=True))
+    return 0
+
+
 # ------------------------------------------------------------- the verb table
 #
 # Every verb in one place, with the one-line help that used to live in the
@@ -2296,6 +2553,24 @@ def _v_handle(args):
 @verb("route", "<command>", "print the routed intent as JSON (no execution)")
 def _v_route(args):
     print(json.dumps(route(" ".join(args))))
+
+
+@verb("op", "<name> [--json '{…}'|--arg k=v] [--confirm <id>] [--speak]",
+      "execute one op; prints the envelope. Exit 0 ok / 2 refused / 1 usage")
+def _v_op(args):
+    return do_op(args)
+
+
+@verb("ops", "[--for=cli|ui|voice]",
+      "the op catalogue as JSON, filtered to one caller's view")
+def _v_ops(args):
+    return do_ops(args)
+
+
+@verb("plan", "<utterance>",
+      "route without executing (PARTIAL — bind() is Phase 4)")
+def _v_plan(args):
+    return do_plan(args)
 
 
 @verb("dispatch", "--agent A --project P --instruction I",
@@ -2493,8 +2768,9 @@ def main(argv):
     disagree — and so a verb someone still shells out to cannot be dropped by
     accident, which is the whole of §4.1's one-release alias promise.
 
-    Exit status: whatever the handler returns, 0 for None — today only
-    `pending-id` uses it, and an unknown verb."""
+    Exit status: whatever the handler returns, 0 for None. `op` is the only
+    verb that uses the distinction — 0 ok, 2 refused — and `_Usage` is the
+    only thing that produces 1 other than an unknown verb."""
     if not argv:
         print(usage())
         return 1
@@ -2506,7 +2782,11 @@ def main(argv):
     if handler is None:
         print(usage())
         return 1
-    return handler.fn(args) or 0
+    try:
+        return handler.fn(args) or 0
+    except _Usage as e:
+        sys.stderr.write("usage: ignis-ctl.py %s\n" % e)
+        return 1
 
 
 if __name__ == "__main__":

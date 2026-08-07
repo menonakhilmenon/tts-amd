@@ -279,18 +279,36 @@ the repo. Mitigation: no behaviour change, one op per commit, suite green each
 time. **Do not** change the confirm rules and the privacy guards in the same
 commit that moves them.
 
-### Phase 2 — CLI surface + introspection
+### Phase 2 — CLI surface + introspection — **built 2026-08-07**
 
 `ignis-ctl.py op <name> --json '{…}'`, `ignis-ctl.py ops` (the catalog),
-`ignis-ctl.py plan "<utterance>"` (bind, don't execute). Keep every existing
-verb as a thin alias for one release — `agentspeak`, `ignis-job.sh`,
-`hush.sh`, the hooks and both validation suites all shell out to them.
+`ignis-ctl.py plan "<utterance>"`. Every existing verb kept as a thin alias
+for one release — `agentspeak`, `ignis-job.sh`, `hush.sh`, the hooks,
+`ignis-web.py` and both validation suites all shell out to them, and
+`cli-verbs-and-help` now asserts all twenty-two are still registered.
+`docs/command-protocol.md` §4.1 is the built surface; two things it says are
+worth carrying here because this section implies otherwise:
 
-Add op-level assertions to `validate-ignis.sh`: `job.stop` on a nonexistent id
-must `Err`, never guess; a `confirm="token"` op must arm and not execute; the
-generated catalog must not contain `confirm.redeem`; every op's schema must
-round-trip. These are stable in a way prose assertions are not, and they are
-where the suite starts *shrinking*.
+- **`plan` does NOT bind, and could not.** "bind, don't execute" needs
+  `bind()`, which is Phase 4 — the resolvers are still inside the `do_*`
+  wrappers. `plan` routes, names the ops that intent can reach, and reports
+  `op: null, args: null, partial: true`. Building the resolver here to make
+  the sentence above true would have been Phase 4 done quietly and badly.
+- The op verbs needed three options this plan did not mention, and one of
+  them is load-bearing: `--confirm <id>`, without which the CLI can arm an
+  elevation and never redeem one, and the redeem-by-re-execute route is where
+  `perm: "full"` is granted (§5.4). Also `--caller` (so the `confirm.redeem`
+  voice refusal is assertable) and `--speak` (opt-in, never default).
+
+Op-level assertions added to `validate-ignis.sh` — fifteen, and the suite went
+89 → 104 with nothing removed: `job.stop` on a nonexistent id `Err`s and the
+fuzzy verb beside it still guesses (the contrast is the guarantee); a
+`confirm="token"` op arms and does not execute; a mismatched token refuses
+*without consuming*; the generated catalog omits `confirm.redeem` from the
+voice view; every op's schema round-trips. These are stable in a way prose
+assertions are not. Phase 5 is where the suite starts *shrinking* — nothing
+was deleted here, deliberately, because a test that has not yet been
+superseded by a better one is just a test.
 
 ### Phase 3 — the page onto ops
 

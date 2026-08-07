@@ -8,17 +8,20 @@ component only.** Rationale and the five-phase plan are in
 `docs/command-layer.md`; this is the thing Phase 1 implements and Phases 2–4
 consume.
 
-Status: **Phase 1 complete, 2026-08-07.** All twenty ops in §2 are implemented
-in `scripts/ignis_ops.py` and the `do_*` functions are wrappers over them; the
-`file:line` references describe the code each op was extracted from, at the
-commit this was written against (`eab5b3d`), and are history rather than
-navigation wherever a phase has since moved the body.
+Status: **Phases 1 and 2 complete, 2026-08-07.** All twenty ops in §2 are
+implemented in `scripts/ignis_ops.py` and the `do_*` functions are wrappers
+over them; the `file:line` references describe the code each op was extracted
+from, at the commit this was written against (`eab5b3d`), and are history
+rather than navigation wherever a phase has since moved the body. Phase 2
+added the CLI transport — `op`, `ops` and `plan` on `ignis-ctl.py` (§4.1) —
+so `confirm.redeem` now has a caller, and `ignis-ctl.py`'s help is generated
+from the registry rather than written down (§6).
 
-**Not yet built:** the transports. There is no `op`/`ops`/`plan` CLI verb
-(Phase 2), no `{"t":"op"}` WebSocket message (Phase 3), and no `bind()` layer
-(Phase 4) — so `confirm.redeem` currently has no caller at all, and the page
-still redeems through the legacy `pending.json` singleton. Where §4 describes a
-transport, it describes the target.
+**Not yet built:** the other two transports and the resolver layer. There is
+no `{"t":"op"}` WebSocket message (Phase 3), so the page still redeems through
+the legacy `pending.json` singleton, and no `bind()` (Phase 4), which is why
+`plan` is honestly partial (§4.1). Where §4.2 describes a transport, it
+describes the target.
 
 ---
 
@@ -151,6 +154,8 @@ the drift in §6 is the argument for it.
     confirm="none",                 # "none" | "token"
     ttl=None,                       # seconds; required iff confirm == "token"
     confirm_if=None,                # predicate(args) -> bool; see below
+    confirm_when=None,              # a label for the catalogue, e.g.
+                                    # "when turning privacy off"
     private_guard=False,            # §5.1 — session-touching ops only
     prepare=None,                   # arm-time capture; see §3.2
     speech="Stop a running task.",  # what the router's catalogue tells Ignis
@@ -805,16 +810,60 @@ always drawn the distinction (`ignis-ctl.py:1252`) and `validate-ignis.sh`
 
 ### 4.1 CLI — `ignis-ctl.py`
 
+**Built in Phase 2, 2026-08-07.** Three verbs and four options, and the
+options are where this section was thinner than the thing it specified.
+
 | Verb | Behaviour |
 | --- | --- |
 | `op <name> --json '{…}'` | Execute. Prints the §1.1 envelope as one line of JSON on **stdout**, nothing else. Exit **0** when `ok`, **2** when `!ok`, **1** on usage/parse error. Reads `--json -` from stdin. |
-| `op <name> --arg k=v …` | Convenience form for shell callers; values are coerced by the schema (integer, boolean, string), never guessed |
-| `ops [--for=cli\|ui\|voice]` | The catalogue as JSON: name, args schema, confirm class, caller flags, `speech`. `--for=voice` is what the router prompt is generated from, and it omits `confirm.redeem` |
-| `plan "<utterance>"` | **bind, do not execute**: `{"op":"job.stop","args":{"job_id":42}}`, or `{"question":"…"}`, or `{"error":…}`. Pure, no side effects, no LLM beyond the routing call it already makes |
+| `op <name> --arg k=v …` | Convenience form for shell callers; values are coerced by the schema (integer, boolean, string), never guessed. `--arg session.kind=claude --arg session.id=…` builds the one nested shape the layer has; a key declared `array` collects every repetition, so `reminder.cancel` needs no separator to split on. Anything deeper takes `--json`. |
+| `op … --confirm <id>` | Redeem by **re-executing the op with the token** — the same route §4.2's `{"t":"op", …, "confirm": …}` takes, and the branch §5.4 requires for `perm: "full"`. Without it the CLI could arm an elevation and never redeem one. |
+| `op … --caller cli\|ui\|voice` | Which caller flag `execute()` checks. Defaults to `cli`, validated against `CALLERS` rather than passed through (`Ctx` silently coerces an unknown caller to `cli`, so a typo would quietly assert nothing). It can never widen anything — no op is voice-only — and it is what makes the `confirm.redeem`/voice refusal assertable from a shell. |
+| `op … --speak` | Opt-in, never the default: **an op result is data**. Reuses `phrase_stop`/`phrase_diff` where they exist and otherwise says the least that is true, composed from `error.code` and never from `error.message` (§1.2). It is not a phrase layer and does not pretend to be one; that is Phase 4. |
+| `ops [--for=cli\|ui\|voice]` | The catalogue as JSON: name, args schema, confirm class, `ttl`, `confirm_when`, caller flags, `speech`. `--for=voice` is what the router prompt is generated from, and it omits `confirm.redeem`. An unrecognised `--for` is exit 1, not an empty catalogue. |
+| `plan "<utterance>"` | Route **without executing**, and **partial** — see below. |
 
 `op` prints the envelope even on failure — a test that has to distinguish
 "refused" from "crashed" needs the code, and an empty stdout with exit 2 gives
 it nothing. This is the specific improvement over asserting on prose.
+
+Note which exit an **arming** call gets: `needs_confirm` is `ok: false`, so
+`op job.undo --json '{"job_id":3}'` exits **2** while having successfully
+armed a token, and the `confirm` block is on stdout beside the error. That is
+the envelope being consistent rather than the exit status being wrong — "the
+op did not run" is exactly what happened — but a shell caller that treats
+non-zero as failure will mis-read it, so read `error.code`.
+
+**`plan` is partial, and this section over-promised it.** It specified "bind,
+do not execute", printing `{"op":"job.stop","args":{"job_id":42}}`. Half of
+that cannot exist yet: `bind()` is Phase 4, the resolvers it will be assembled
+from are still scattered through `ignis-ctl.py` and still called from inside
+the `do_*` wrappers, and there is no function that turns an utterance into an
+exact `(op, args)` pair. Writing one inside `plan` would *be* Phase 4 rather
+than report on it — and a `plan` that guessed an id would be exactly the fake
+this layer exists to delete. So Phase 2 built the honest half:
+
+```jsonc
+{"utterance": "stop task three", "partial": true, "stage": "route",
+ "intent": {"intent": "stop", "target": "task three"},
+ "op": null, "args": null, "candidate_ops": ["job.stop"],
+ "note": "route only — bind() lands in Phase 4, …"}
+```
+
+`op` and `args` are present and truthfully null rather than absent, so Phase 4
+fills them in without the shape changing underneath a caller. `candidate_ops`
+comes from `INTENT_OPS` in `ignis-ctl.py` — the only place the intent → op
+correspondence is *data* rather than a chain of `elif`s — and it is a list
+precisely because `send`, `read` and `reminders` each reach two ops and the
+choice between them is bind()'s work. `chat` and `confirm` reach none, by
+design (§0.2, §3.4). Pure: `route()` calls a model and writes a log line;
+nothing else touches state.
+
+**The help is generated.** `ignis-ctl.py` with no arguments (or `help`) renders
+every verb from its own `VERBS` table, every op from `ignis_ops.catalog()` and
+every intent from `INTENTS`. The hand-written list in the module docstring is
+gone — it is what drift #1-#10 of §6 measured, and a list that cannot drift is
+the whole argument for a registry.
 
 Every existing verb (`handle`, `route`, `dispatch`, `stop-job`, `stop-job-id`,
 `focus-job`, `send`, `read`, `diff`, `undo`, `confirm-id`, `pending-id`,
@@ -1041,17 +1090,17 @@ the docstring, `docs/scripts-reference.md`'s subcommand table and this file's
 
 | # | Drift | Where | Fixed by the catalogue? |
 | --- | --- | --- | --- |
-| 1 | Docstring advertises `stop-job <id>`; the verb is real but takes a **fuzzy target**, not an id. `ignis-ctl.py stop-job 7` with no task 7 stops whichever job scores highest (`:1076`, `:2320-2321`) | `:12` vs `:1842-1848` | ✓ — and the op makes it `Err("no_such_job")` |
-| 2 | Docstring omits `stop-job-id` | `:8-19` vs `:2322` | ✓ |
-| 3 | Docstring omits `focus-job` | vs `:2326` | ✓ |
-| 4 | Docstring omits `diff` | vs `:2328` | ✓ |
-| 5 | Docstring omits `undo` | vs `:2330` | ✓ |
-| 6 | Docstring omits `pending-id` | vs `:2340` | ✓ |
-| 7 | Docstring omits `reminders` | vs `:2349` | ✓ |
-| 8 | Docstring omits `parse-when` | vs `:2346` | ✓ |
-| 9 | Docstring omits `clarify`, `clarify-prompt`, `resolve`, `ack`, `murmur` — five debug/internal verbs with no listing anywhere in the file | vs `:2292`, `:2294`, `:2300`, `:2303`, `:2309` | partly — they are bind/phrase helpers, not ops; they get a `--help` section, not a catalogue entry |
-| 10 | Docstring's intent list names 9 of the 14 in `INTENTS`: `diff`, `reminder`, `reminders`, `undo`, `confirm` are missing | `:21` vs `:176-178` | ✓ — the router schema is generated |
-| 11 | `ignis-ctl.py dispatch` accepts `--elevated` into `opts` and **never reads it** (`:2311-2319`), so the CLI cannot arm an elevation at all — the one path a test would want for the confirm flow | `:2317-2319` | ✓ — `op job.dispatch --json '{"elevated":true}'` |
+| 1 | Docstring advertises `stop-job <id>`; the verb is real but takes a **fuzzy target**, not an id. `ignis-ctl.py stop-job 7` with no task 7 stops whichever job scores highest (`:1076`, `:2320-2321`) | `:12` vs `:1842-1848` | **closed (Phase 2)** — `op job.stop` answers `no_such_job`; `stop-job-fuzzy-still-guesses` pins that the spoken verb is unchanged |
+| 2 | Docstring omits `stop-job-id` | `:8-19` vs `:2322` | **closed (Phase 2)** — the docstring no longer lists verbs; `usage()` renders `VERBS` |
+| 3 | Docstring omits `focus-job` | vs `:2326` | **closed (Phase 2)** |
+| 4 | Docstring omits `diff` | vs `:2328` | **closed (Phase 2)** |
+| 5 | Docstring omits `undo` | vs `:2330` | **closed (Phase 2)** |
+| 6 | Docstring omits `pending-id` | vs `:2340` | **closed (Phase 2)** |
+| 7 | Docstring omits `reminders` | vs `:2349` | **closed (Phase 2)** |
+| 8 | Docstring omits `parse-when` | vs `:2346` | **closed (Phase 2)** |
+| 9 | Docstring omits `clarify`, `clarify-prompt`, `resolve`, `ack`, `murmur` — five debug/internal verbs with no listing anywhere in the file | vs `:2292`, `:2294`, `:2300`, `:2303`, `:2309` | **closed (Phase 2)** — they are bind/phrase helpers, not ops, so they got exactly what this row predicted: a `group="debug"` section in the generated help, not a catalogue entry |
+| 10 | Docstring's intent list names 9 of the 14 in `INTENTS`: `diff`, `reminder`, `reminders`, `undo`, `confirm` are missing | `:21` vs `:176-178` | **closed (Phase 2)** — `usage()` renders `INTENTS`, and `INTENT_OPS` is pinned against it by `plan-intent-map` |
+| 11 | `ignis-ctl.py dispatch` accepts `--elevated` into `opts` and **never reads it** (`:2311-2319`), so the CLI cannot arm an elevation at all — the one path a test would want for the confirm flow | `:2317-2319` | **closed (Phase 2)** — `op job.dispatch --json '{"elevated":true}'` arms; `op-dispatch-elevated-arms` asserts the reservation and that nothing spawned. The `dispatch` verb keeps ignoring `--elevated` for one release, which its help line now says out loud |
 | 12 | `docs/scripts-reference.md`'s subcommand table omits `stop-job-id`, `focus-job`, `confirm-id`, `pending-id`, `send`, `read`, `status-facts`, `clarify-prompt` — 8 of 22 verbs | `docs/scripts-reference.md:101-116` | ✓ |
 | 13 | `docs/scripts-reference.md` documents `IGNIS_CONFIRM_CONF` (default −0.6) as live. It was **deleted** on 2026-08-07 with `CONFIRMISH`, and re-adding it is explicitly forbidden | `docs/scripts-reference.md:126` vs `ignis-ctl.py:101-116` | ✗ — doc fix, and the most dangerous row here: it documents a door that was welded shut |
 | 14 | `docs/scripts-reference.md` describes `stop-job <id>` as "Stop a running job", repeating drift #1's id/target confusion | `docs/scripts-reference.md:110` | ✓ |
@@ -1066,9 +1115,17 @@ the docstring, `docs/scripts-reference.md`'s subcommand table and this file's
 | 23 | `on_text` validates the op name and the shape of `kind`/`id` but never that the op suits the target **type**: `private-on` on `kind:"job"` writes a mark named `job-42` | `ignis-web.py:1913-1923` | ✓ — §5.3 |
 | 24 | The confirm-token derivation exists twice, by hand: `pending_token()` and `read_pending()`. `validate-ignis.sh` (`pending-id-agrees`) exists solely to catch them drifting | `ignis-ctl.py:1202-1219` vs `ignis-web.py:1183-1184` | ✓ — §3.3 leaves one derivation and deletes the test's reason to exist |
 
-**24 items.** Seventeen are mechanically fixed by generating the catalogue
-(#9 only partly — those five verbs are bind/phrase helpers and get a `--help`
-section rather than an entry); six are documentation edits that Phase 5 makes.
+**24 items.** Seventeen are mechanically fixed by generating the catalogue;
+six are documentation edits that Phase 5 makes.
+
+**Phase 2 closed ten of them** — #1 through #11 except #10's sibling rows, i.e.
+every row whose fix was "the help stops being written by hand": #1-#9 (the
+docstring), #10 (the intent list) and #11 (the unreadable `--elevated`).
+`cli-verbs-and-help` asserts the generated help names every verb, every op and
+every intent, and that the drifting line is not back; `ops-catalog-roundtrips`
+asserts the catalogue those lists come from. Seven remain for the catalogue to
+fix — #12, #14, #19, #21, #22, #23, #24 — and all seven are Phase 3's or Phase
+5's, not this file's.
 #13 and #17 should not wait for Phase 5: both describe safety behaviour that no
 longer exists, and #13 documents a confidence gate whose deliberate absence is
 the whole of §3.4.
