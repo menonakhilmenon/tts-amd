@@ -162,7 +162,7 @@ Five properties, each of which fixes something above:
 | Jobs | `job.dispatch`, `job.send`, `job.stop`, `job.focus`, `job.undo` |
 | Sessions | `session.send`, `session.private`, `session.dismiss` |
 | System | `voicemode.set`, `speech.cancel`, `reminder.create`, `reminder.list`, `reminder.cancel` |
-| Confirm | `confirm.redeem` (the only executing confirm route — today's `confirm-id`) |
+| Confirm | `confirm.redeem` (the generic redeem route — today's `confirm-id`) |
 
 **`chat` is deliberately not an op.** It is what happens when the router
 selects nothing — conversation, recollection, character. Same for the status
@@ -177,10 +177,17 @@ property on the op:
 
 - `confirm="token"` → `execute()` **arms** and returns
   `{"ok":false,"error":{"code":"needs_confirm"},"confirm":{"id":…,"summary":…,"ttl":…}}`.
-  The id is derived from `(op, args, expires)` — generalizing `pending_token()`
-  (`ignis-ctl.py:1202`) and `agent_confirm_take()`'s op+target binding in one
-  rule.
-- `confirm.redeem(id)` executes. **The voice path may arm and may never
+  The id is derived from `(op, args, captured, expires)` — generalizing
+  `pending_token()` (`ignis-ctl.py:1202`) and `agent_confirm_take()`'s op+target
+  binding in one rule. **`captured` is in the derivation** because `job.undo`
+  must delete exactly the untracked files seen at arm time; see
+  `docs/command-protocol.md` §3.2-3.3 for what that buys and what it does not.
+- Redeeming is **re-executing the op with its token** —
+  `execute(op, args, confirm=id)`. `confirm.redeem(id)` is the generic route
+  that looks the record up and delegates to exactly that, for a caller holding
+  only an id. Two routes, one code path; a grant that lived only in
+  `confirm.redeem` would be skipped by the other, which is precisely the bug
+  that shipped in Phase 1b-ii. **The voice path may arm and may never
   redeem** — this rule is load-bearing (see the CONFIRMISH note at
   `ignis-ctl.py:101`) and survives verbatim: `confirm.redeem` is marked
   `voice=False` in the registry, so the router's generated catalog cannot even

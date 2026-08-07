@@ -8,9 +8,17 @@ component only.** Rationale and the five-phase plan are in
 `docs/command-layer.md`; this is the thing Phase 1 implements and Phases 2–4
 consume.
 
-Status: **contract, 2026-08-07.** Nothing here is built. Every "is" below
-describes the target; every `file:line` describes the code it is being
-extracted from, at the commit this was written against (`eab5b3d`).
+Status: **Phase 1 complete, 2026-08-07.** All twenty ops in §2 are implemented
+in `scripts/ignis_ops.py` and the `do_*` functions are wrappers over them; the
+`file:line` references describe the code each op was extracted from, at the
+commit this was written against (`eab5b3d`), and are history rather than
+navigation wherever a phase has since moved the body.
+
+**Not yet built:** the transports. There is no `op`/`ops`/`plan` CLI verb
+(Phase 2), no `{"t":"op"}` WebSocket message (Phase 3), and no `bind()` layer
+(Phase 4) — so `confirm.redeem` currently has no caller at all, and the page
+still redeems through the legacy `pending.json` singleton. Where §4 describes a
+transport, it describes the target.
 
 ---
 
