@@ -66,6 +66,10 @@ REGISTRY_SH = os.path.join(REPO, "scripts", "agent-registry.sh")
 VOICEMODE_SH = os.path.join(REPO, "voicemode")
 HUSH_SH = os.path.join(REPO, "scripts", "hush.sh")
 EPOCH_FILE = os.path.join(VOICE, "speak-epoch")
+REMIND_SH = os.path.join(REPO, "scripts", "ignis-remind.sh")
+# Append-only, and never compacted in place: this disk is ntfs3 and the file
+# is tiny. Dead entries are skipped on read, not rewritten (§5.5).
+REMINDERS_FILE = os.path.join(AGENTS_DIR, "reminders.jsonl")
 # agent-registry.sh remains the SOLE WRITER of the registry. Nothing in this
 # module writes a registry record; the session ops shell out to it exactly as
 # ignis-web.py's _run_agent_op did.
@@ -1313,6 +1317,61 @@ def speech_cancel(ctx):
     except OSError:
         epoch = "0"
     return Ok(epoch=epoch)
+
+
+@op("reminder.create",
+    args={"seconds": {"type": "integer", "required": True,
+                      "minimum": 10, "maximum": 86400, "clamp": True},
+          "text": {"type": "string"}},
+    mutates=True, confirm="none",
+    speech="Set a reminder to be spoken after a given delay.",
+    cli=True, ui=True, voice=True)
+def reminder_create(ctx, seconds, text=None):
+    """One transient systemd timer, one line in the ledger.
+
+    THE OP TAKES SECONDS, not a spoken phrase. `parse_when()` — "in twenty
+    five minutes", "at six pm", and the None it returns rather than guess —
+    is bind(), and it stays in front of execute() with the rest of the
+    resolvers (docs/command-protocol.md §2.17). The 10 s–24 h clamp is
+    declared on the schema instead of coded in the body, so it is one
+    `clamp: True` rather than a `max(10, min(...))` nobody can find.
+
+    `systemd-run` gets its argv straight through — no shell layer, no
+    quoting seam (the _speak_raw lesson). `--collect` reaps the transient
+    units so they never accumulate, and the explicit `--unit` name is what
+    makes reminder.list and reminder.cancel possible at all.
+
+    The default text is the op's because §2.17 says `text` is nullable on
+    the way in and a plain string on the way out: null means a bare timer,
+    and a bare timer still has to say something when it fires. It is the
+    reminder's own payload, not a sentence about the reminder — the phrase
+    layer's business starts with the envelope."""
+    say = (text or "").strip() or "this is the reminder you asked for."
+    due_ts = int(time.time() + seconds)
+    unit = "ignis-reminder-%d" % int(time.time() * 1000 % 10**9)
+    try:
+        subprocess.run(
+            ["systemd-run", "--user", "--collect", "--quiet",
+             "--unit", unit,
+             "--on-active=%d" % seconds,
+             "--timer-property=AccuracySec=1s",
+             REMIND_SH, say],
+            capture_output=True, timeout=10, check=True)
+    except Exception as e:                                       # noqa: BLE001
+        ctx.log("reminder scheduling failed: %s" % e)
+        return Err("subprocess_failed", "systemd declined the timer: %s" % e,
+                   unit=unit)
+    try:
+        os.makedirs(os.path.dirname(REMINDERS_FILE), exist_ok=True)
+        with open(REMINDERS_FILE, "a") as f:
+            f.write(json.dumps({"unit": unit, "text": say,
+                                "due": due_ts}) + "\n")
+    except OSError:
+        # The timer is armed either way; a lost ledger line costs it its
+        # listing, not its ring. Never fatal, exactly as before.
+        pass
+    ctx.log("reminder set +%ds (%s): %r" % (seconds, unit, say[:80]))
+    return Ok(unit=unit, due=due_ts, seconds=seconds, text=say)
 
 
 if __name__ == "__main__":

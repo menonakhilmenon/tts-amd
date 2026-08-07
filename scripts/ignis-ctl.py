@@ -1577,6 +1577,13 @@ def parse_when(s):
 
 
 def do_reminder(intent):
+    """phrase() over `reminder.create`, with parse_when as its bind().
+
+    The resolver stays on this side of the boundary and keeps its right to
+    say nothing: "in twenty five minutes" becomes an integer, and anything
+    it cannot read becomes a question rather than a guess. The op takes
+    seconds and clamps them on its schema, so the `max(10, min(...))` that
+    used to live here is now declared rather than coded."""
     when = intent.get("when") or ""
     text = (intent.get("text") or intent.get("instruction") or "").strip()
     secs = parse_when(when)
@@ -1587,37 +1594,17 @@ def do_reminder(intent):
     if secs is None:
         return ("When shall I remind you? Say something like 'in twenty "
                 "minutes' or 'at six pm'.")
-    secs = max(10, min(secs, 86400))
-    say = text or "this is the reminder you asked for."
-    due_ts = int(time.time() + secs)
-    due = time.strftime("%H:%M", time.localtime(due_ts))
-    unit = "ignis-reminder-%d" % int(time.time() * 1000 % 10**9)
-    try:
-        # systemd-run passes argv straight through — no shell layer, no
-        # quoting seam (the _speak_raw lesson). --collect reaps the
-        # transient units so they never accumulate; the explicit unit
-        # name makes list/cancel possible.
-        subprocess.run(
-            ["systemd-run", "--user", "--collect", "--quiet",
-             "--unit", unit,
-             "--on-active=%d" % secs,
-             "--timer-property=AccuracySec=1s",
-             os.path.join(REPO, "scripts", "ignis-remind.sh"), say],
-            capture_output=True, timeout=10, check=True)
-    except Exception as e:
-        log("reminder scheduling failed: %s" % e)
+    r = ignis_ops.execute("reminder.create",
+                          {"seconds": secs, "text": text or None},
+                          _ctx("voice"))
+    if not r["ok"]:
         return "I could not schedule that — systemd declined the timer."
-    try:
-        with open(REMINDERS_FILE, "a") as f:
-            f.write(json.dumps({"unit": unit, "text": say,
-                                "due": due_ts}) + "\n")
-    except OSError:
-        pass
-    log("reminder set +%ds (%s): %r" % (secs, unit, say[:80]))
-    if secs < 3600:
+    d = r["data"]
+    if d["seconds"] < 3600:
         return "Very good — %d minutes from now: %s" % (
-            max(1, round(secs / 60)), say)
-    return "Very good — at %s: %s" % (due, say)
+            max(1, round(d["seconds"] / 60)), d["text"])
+    return "Very good — at %s: %s" % (
+        time.strftime("%H:%M", time.localtime(d["due"])), d["text"])
 
 
 def active_reminders():
