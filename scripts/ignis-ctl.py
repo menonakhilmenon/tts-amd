@@ -1,9 +1,20 @@
 #!/usr/bin/env python3
 """Ignis — master controller for coding agents on this machine.
 
-Routes a spoken/typed command to an intent (local LLM first, cloud fallback),
-executes it against the agent registry and job manager, and speaks the reply
-in Ignis's voice.
+Routes a spoken/typed command to an OP (local LLM first, cloud fallback),
+binds its arguments, executes it against the command layer, and speaks the
+reply in Ignis's voice:
+
+    gates -> clarify -> route(op, spoken) -> bind(args) -> execute() -> phrase()
+
+route() is the only stochastic step and its entire output is an op name and a
+handful of DESCRIPTIONS ("task three", "in twenty minutes", "tts amd"). It is
+never asked for an exact identity and cannot express one: the schema it
+answers is GENERATED from ignis_ops.catalog("voice"), its properties are
+ignis_ops.SPOKEN_SLOTS, and the registry refuses at import to let a slot share
+a name with an argument of an EXACT type. Turning "task three" into
+{"job_id": 42} is bind()'s, and bind() is the only thing in this file that
+guesses. See docs/command-protocol.md §4.4.
 
 THE VERB LIST IS NOT WRITTEN HERE ANY MORE — it is GENERATED. Run the script
 with no arguments, or `ignis-ctl.py help`, and `usage()` renders every verb in
@@ -25,9 +36,10 @@ The command layer's own three verbs (docs/command-protocol.md §4.1):
                             the op refused, 1 on a usage/parse error.
   ops [--for=voice]         the generated catalogue as JSON, filtered to what
                             that caller may invoke
-  plan "<utterance>"        route WITHOUT executing. PARTIAL: bind() is Phase
-                            4, so no identity is resolved and no argument is
-                            bound — it reports the intent and stops there.
+  plan "<utterance>"        route AND BIND without executing: prints the exact
+                            {op, args} the utterance would run, or the
+                            question/refusal bind() answered with instead.
+                            Pure — nothing is armed, spawned or written.
 
 Confirmation is click-only (2026-08-07). Arming an elevated dispatch or an
 undo by voice is unchanged, but NOTHING spoken or typed can clear it: the
@@ -292,22 +304,35 @@ def _router_prompt():
         "Choose exactly one \"op\" and fill only the fields it lists:",
     ]
     cat = ignis_ops.catalog("voice")
+    # EACH FIELD IS EXPLAINED ONCE. `target` is carried by eight ops, so its
+    # parenthetical would otherwise be paid for eight times in a prompt the
+    # router reads on every single command — and it measured: the first cut of
+    # this, with every field explained every time, added 1 kB and 0.15 s to
+    # `route`. The model reads top-down, so the first op that carries a field
+    # is where it is described and the rest name it bare.
+    explained = set()
     for name in ROUTER_OPS:
         if name in NON_OPS:
             desc, fields = NON_OPS[name]
         else:
             desc = cat[name]["speech"]
-            fields = ", ".join(
-                "%s (%s)" % (slot, ignis_ops.SPOKEN_SLOTS[slot]["help"])
-                for slot, _ in ignis_ops.voice_fields(name))
+            bits = []
+            for slot, _ in ignis_ops.voice_fields(name):
+                if slot in explained:
+                    bits.append(slot)
+                else:
+                    explained.add(slot)
+                    bits.append("%s (%s)"
+                                % (slot,
+                                   ignis_ops.SPOKEN_SLOTS[slot]["help"]))
+            fields = ", ".join(bits)
         lines.append('- "%s": %s%s' % (
             name, desc, (" Fields: %s." % fields) if fields else ""))
     lines += [
         "",
-        "NEVER invent a task number, a session id, a file path or a count. "
-        "You do not know which task \"the clock task\" is and you are not "
-        "being asked: copy the user's own words into \"target\" and they "
-        "will be resolved for you.",
+        "NEVER invent a task number, a session id or a count. You cannot "
+        "know which task the user means and are not being asked: copy their "
+        "own words into \"target\".",
         "",
         "Examples:",
         '"what are you all working on" -> {"op":"status.facts"}',
@@ -317,7 +342,6 @@ def _router_prompt():
         '"tell task two to also update the docs" -> {"op":"job.send","target":"task two","instruction":"also update the docs"}',
         '"tell the claude session in tts amd to run the tests" -> {"op":"session.send","target":"the claude session in tts amd","instruction":"run the tests"}',
         '"what did the claude task say" -> {"op":"job.read","target":"claude"}',
-        '"what did the session in the blog project say" -> {"op":"session.read","target":"the session in the blog project"}',
         '"what did task three change" -> {"op":"job.diff","target":"task three"}',
         '"what files did the opencode task touch" -> {"op":"job.diff","target":"opencode"}',
         '"undo what task two did" -> {"op":"job.undo","target":"task two"}',

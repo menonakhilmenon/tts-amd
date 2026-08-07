@@ -1,12 +1,12 @@
 # The command layer — making the deterministic path the real one
 
-Status: **Phases 0–3 built, 2026-08-07.** Rationale, target architecture and
+Status: **Phases 0–4 built, 2026-08-07.** Rationale, target architecture and
 execution plan for extracting one deterministic command surface that the
 browser UI drives directly and Ignis-the-LLM drives as a tool. All twenty ops
-live in `scripts/ignis_ops.py` with a CLI transport (`op`, `ops`, `plan`) and a
-WebSocket one, and **the page drives them directly** — so §1.1 below is history
-rather than a description of the code. What remains is the voice path (Phase 4)
-and the cleanup (Phase 5). The contract is `docs/command-protocol.md`, and it wins over
+live in `scripts/ignis_ops.py` with a CLI transport (`op`, `ops`, `plan`), a
+WebSocket one and a voice one; **the page drives them directly** and **the
+router now selects one and its arguments**, so §1.1 below is history rather
+than a description of the code. What remains is the cleanup (Phase 5). The contract is `docs/command-protocol.md`, and it wins over
 this document wherever the two disagree. Companion to `docs/web-migration.md`
 (why the browser) and `docs/web-protocol.md` (the wire contract, which this
 changes).
@@ -217,29 +217,40 @@ One optional extra: `POST /op` with the existing token, for phone shortcuts and
 
 ## 3. What changes in the voice path
 
-`handle()` keeps its shape and every gate. Only the middle changes:
+**Built in Phase 4, 2026-08-07; `docs/command-protocol.md` §4.4 is the
+contract and wins over this section.** `handle()` keeps its shape and every
+gate. Only the middle changed:
 
 ```
 today:  gates → clarify → route(intent) → do_*(intent)        → speak
 after:  gates → clarify → route(op,args) → bind(args) → execute() → phrase() → speak
 ```
 
-- **`route()`** already emits schema-constrained JSON (`ROUTER_SCHEMA`,
-  `ignis-ctl.py:182`). It becomes an op-selection call whose schema is
-  *generated* from the registry. Adding an op exposes it to Ignis for free —
-  that is the "same commands" half of the goal.
-- **`bind()`** is new, and it is where all remaining fuzziness is quarantined:
+- **`route()`** emits an op and a set of *spoken* descriptions, against a
+  schema **generated** from `catalog("voice")`. Adding a `voice=True` op
+  exposes it to Ignis for free — that is the "same commands" half of the goal.
+  One thing this section did not say and should have: the generated schema is
+  also what makes the identity separation *structural*. Its properties are
+  `SPOKEN_SLOTS` and never an op's `args`, and the registry refuses at import
+  to let a slot share a name with an exact-typed argument — so there is no
+  `job_id` in the schema for a model to invent one into.
+- **`bind()`** is where all remaining fuzziness is quarantined:
   `resolve_job_target`, `resolve_session_target`, `resolve_project`,
-  focus/codename resolution, `parse_when`. It turns `"the clock task"` into
-  `{"job_id": 42}` — or asks a clarifying question, or refuses. It is the
-  *only* thing that guesses, it is pure (no side effects), and its output is
-  loggable, diffable and testable without executing anything:
-  `ignis-ctl.py plan "stop the clock task"` → `{"op":"job.stop","args":{"job_id":42}}`.
+  focus/codename resolution, `parse_when`, the job-vs-session preference, the
+  named-private refusal, `IGNIS_DISPATCH_DEFAULT`. It turns `"the clock task"`
+  into `{"job_id": 42}` — or asks a clarifying question, or refuses with a
+  *code*. It is the only thing that guesses, it is pure, and
+  `ignis-ctl.py plan "stop task 42"` prints exactly
+  `{"op":"job.stop","args":{"job_id":42}}` without executing it. The purity
+  had one consequence worth recording: the clarify-pending write that the
+  dispatch question needs is the *caller's*, not bind's, or `plan` would arm
+  a pending question every time it reported one.
 - **`phrase()`** takes the op result. Where truth matters it stays templated
-  (`job.diff` is already "truthful template, no LLM" —
-  `ignis-ctl.py:1714`); where warmth matters the smart model composes from
-  facts, exactly as `gather_status_facts` → `do_status` does now, with the
-  digit guard intact.
+  (`phrase_diff`: every number from git); where warmth matters the smart model
+  composes from facts, with the digit guard, the delta-awareness and the
+  streaming intact. The **speech decision** turned out to belong here too —
+  `speak` / `spoken` / `silent` as a column of the phrase table — which is
+  what let `handle()`'s two bespoke branches (`read` and `silence`) go.
 
 Net effect on the click path: **zero LLM calls**. Net effect on the voice path:
 one fewer failure mode (a router that mis-shapes an argument now fails schema
@@ -362,16 +373,32 @@ and the page redeems one by **re-sending its op with the token** — never throu
 (`docs/command-protocol.md` §5.4). `do_confirm()`, the spoken refusal, is
 untouched and stays for ever.
 
-### Phase 4 — the voice path onto ops
+### Phase 4 — the voice path onto ops — **built 2026-08-07**
 
-Generated router schema, `bind()`, `phrase()`. `handle()`'s if-chain over
-`INTENTS` becomes a table lookup. `chat` stays the fallback. `plan` from
-Phase 2 becomes the primary test surface: utterance → bound invocation,
-asserted without executing anything, which is both faster and safer than
-today's dispatch-a-real-job tests.
+Generated router schema, `bind()`, `phrase()`, and `handle()`'s if-chain over
+`INTENTS` is a table lookup. `chat` stays the fallback — and is *named in the
+generated enum* rather than left to one, because a model with no word for "the
+user said hello" reaches for the nearest op instead. `plan` dropped its
+`partial` marker and is the primary test surface it was meant to be:
+utterance → bound invocation, asserted without dispatching anything.
 
-Verify with `scripts/bench-voice.sh` that route+bind is no slower than
-route alone, and re-run the STT-driven suites in `scripts/web-eval.py`.
+`INTENTS` and `INTENT_OPS` survive as **labels**, not decisions: every reader
+of a routed dict has always keyed on `intent`, so `route()` still reports one,
+derived from `INTENT_OPS` so it cannot disagree with the ops. Nothing
+dispatches on it.
+
+Two deferred decisions came due with it and both are recorded in the contract
+rather than taken silently:
+
+- **`do_read`'s bespoke early return is gone**, with the speaking it existed
+  to deduplicate — the two had to move together, and did
+  (`docs/command-protocol.md` §2.5).
+- **`set_focus` is NOT gated on `ctx.caller == "voice"`** (§2.4). The
+  proposal assumed a page render; what the page actually does is *click a
+  named row*, which is the user acting on a task exactly as an utterance is.
+  Focus is "the task the user last acted on", not a property of the
+  transport, and the passive render the objection was about
+  (`agents.snapshot`) never enters the op layer at all.
 
 ### Phase 5 — cleanup
 
@@ -394,6 +421,18 @@ prose assertions the op assertions replaced.
    speakable for free). Recommend **intents-first, ops-later**: ship Phases
    1–3, live with them, then cut the router over once the op set has settled.
    The UI determinism — the actual ask — lands in Phase 3 either way.
+
+   *What happened:* the op set did settle across Phases 1–3, and Phase 4 cut
+   the router over to ops. The intent table was **kept as a label** rather
+   than deleted, which is the part this recommendation did not anticipate:
+   `INTENT_OPS` is what `route()` derives the `intent` field from, so every
+   existing reader keeps working and `plan` can still show what an intent
+   *could* have reached beside the one op `bind()` chose. The tuned
+   `ROUTER_PROMPT` did not survive untouched and could not — but it is now
+   *generated*, so the next op costs no prompt edit at all. The one thing that
+   needed care was density: the generated field help had to be as thick as the
+   hand-written parentheticals it replaced, and a terser `text` cost a
+   reminder its words inside one test run.
 3. **`POST /op`.** Recommend deferring. Nothing needs it yet, and every new
    authenticated mutation route is surface area.
 

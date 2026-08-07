@@ -1478,9 +1478,16 @@ def job_diff(ctx, job_id):
     dispatched task produces. `new` is that untracked tail on its own, so
     the caller can say "(2 brand new)" without recounting.
 
-    SIDE EFFECT: this moves focus, unconditionally. See the note on
-    job.read; docs/command-protocol.md §2.4 proposes gating it on
-    ctx.caller == "voice" and that is Phase 4's to do, not this one's."""
+    SIDE EFFECT: this moves focus, unconditionally, AND PHASE 4 DECIDED IT
+    STAYS THAT WAY. §2.4 proposed gating it on `ctx.caller == "voice"` once
+    that value became honest, on the reasoning that a page rendering a diff
+    panel has not started a conversation. It became honest in Phase 3a and
+    the reasoning did not survive it: the page reaches this op by a CLICK on
+    a named row, which is the user telling us which task they mean exactly as
+    a voice command is. Focus is "the task the user last acted on", not a
+    property of the transport — and the passive render that the objection was
+    really about is `agents.snapshot`, which bypasses the op layer entirely
+    and touches nothing (docs/command-protocol.md §2.2, §2.4)."""
     job = load_job_exact(job_id)
     if job is None:
         return Err("no_such_job", "no job %s on record" % job_id,

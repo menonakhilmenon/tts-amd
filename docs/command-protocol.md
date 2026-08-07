@@ -8,7 +8,7 @@ component only.** Rationale and the five-phase plan are in
 `docs/command-layer.md`; this is the thing Phase 1 implements and Phases 2–4
 consume.
 
-Status: **Phases 1, 2, 3a and 3b complete, 2026-08-07.** All twenty ops in §2 are
+Status: **Phases 1–4 complete, 2026-08-07.** All twenty ops in §2 are
 implemented in `scripts/ignis_ops.py` and the `do_*` functions are wrappers
 over them; the `file:line` references describe the code each op was extracted
 from, at the commit this was written against (`eab5b3d`), and are history
@@ -35,8 +35,19 @@ untracked list the undo redeem deletes from and a partial removal would have
 left an armed confirmation unredeemable (§2.20, `docs/web-protocol.md` §3.5).
 There is one confirm store, one derivation, and one redeem route.
 
-**Not yet built:** the resolver layer. `bind()` is Phase 4, which is why
-`plan` is honestly partial (§4.1).
+**Phase 4 put the voice path on the same commands.** `route()` now emits an op
+and a set of *spoken* descriptions against a schema **generated** from
+`catalog("voice")` (§4.4); `bind()` is the one layer left that may guess and
+the only home of every fuzzy resolver; `phrase()` composes the reply from the
+op's envelope; and `handle()`'s fifteen-way `if/elif` over `INTENTS` is a
+table lookup. `plan` is no longer partial (§4.1). The two decisions this
+document deferred are taken: the read early-return (§2.5) and `set_focus`
+gating (§2.4).
+
+**Not yet built:** Phase 5's cleanup — the one-release aliases, the
+regenerated docstring/§2/scripts-reference, `AGENTS.md`, the prose assertions
+the op assertions superseded, and the phrase duplication in `ignis-web.py`
+(§4.4).
 
 ---
 
@@ -71,7 +82,7 @@ on disk, or (c) is asserted on by a test. Twenty ops, §2.
 | the status **prose** | `do_status`, `ignis-ctl.py:1946` | `status.facts` is the op; the three-sentence report is `phrase()`. Keeping the LLM composition out of the op is what lets the digit guard (`:1994-2014`) stay where it is — a guard on *composition*, not on facts. |
 | `clarify()` | `ignis-ctl.py:813` | Upstream of the boundary by definition: it repairs STT damage and asks questions. It guesses on purpose. |
 | the `agentspeak` summarizer | `agentspeak`, reached via `speak(..., summarize=True)` | Speech, not execution. Ops return facts; the caller decides whether any of it is spoken (§1.3). |
-| `bind()` — the fuzzy resolvers | `resolve_job_target` `:1037`, `_match_session` `:1111`, `resolve_project` `:1017`, `parse_when` `:1559`, `get_focus` `:679` | These turn speech into exact identities and **must** keep guessing (`ignis-ctl.py:1780-1789`). They belong to the voice path, in front of `execute()`. Phase 4 gives them a home; until then they stay in `ignis-ctl.py` and the `do_*` wrappers call them before calling an op. |
+| `bind()` — the fuzzy resolvers | `bind()` and the `_bind_*` table in `ignis-ctl.py`, over `resolve_job_target`, `_match_session`, `resolve_project`, `parse_when`, `get_focus` | These turn speech into exact identities and **must** keep guessing. **Phase 4 gave them their home** and it is in front of `execute()`, never inside it. `bind()` is pure and returns a bound `{op, args}`, a question, or a refusal *code* — see §4.4. |
 | `do_confirm()` | `ignis-ctl.py:1234` | A refusal, not an action. It stays exactly where it is and keeps returning prose that points at the button (§3.4). |
 | the noise gates, the murmur watchdog, barge-in, `--ttl` | `handle()` `:2108-2205`, `hush.sh`, `speak_epoch` `:895` | Speech-path concerns that sit *after* `phrase()`. `speech.cancel` is the one op that touches this and it is a special case — see §2.16 and §4.3. |
 
@@ -174,6 +185,8 @@ the drift in §6 is the argument for it.
     private_guard=False,            # §5.1 — session-touching ops only
     prepare=None,                   # arm-time capture; see §3.2
     speech="Stop a running task.",  # what the router's catalogue tells Ignis
+    voice_args={"target": "job_id"},  # spoken slot -> the arg bind() resolves
+                                      # it into; §4.4
     cli=True, ui=True, voice=True)  # who may invoke it
 def job_stop(ctx, job_id):
     ...
@@ -199,6 +212,13 @@ def job_stop(ctx, job_id):
   whose `voice` flag is false** when asked for the router's view — that is
   §3.3's guarantee, and it is a filter in one function rather than a habit
   spread over a prompt.
+- **`voice_args` is what the router's schema is generated from**, and its slot
+  names come from `SPOKEN_SLOTS`, a closed vocabulary of *descriptions*. A
+  slot may share a name with a describable argument (`instruction`, `agent`,
+  `elevated`, `text`) and may **never** share one with an argument of an
+  `EXACT_TYPES` type — `op()` raises at import if it does, which is what makes
+  "the router cannot name an identity" a check rather than a habit. `op()`
+  also raises if a speakable op has a required argument nothing binds. §4.4.
 
 ---
 
@@ -298,32 +318,38 @@ pass-through with no guards of its own.
 | **guards** | `no_such_job` · `missing_dir` (`:1724`) · `not_git` (`:1736`). Every number comes from `git`; nothing is inferred. |
 | **extracted from** | `do_diff()` `:1714-1758` (the `git()` helper `:1728-1734`, numstat `:1740-1746`, untracked `:1749-1752`, commits `:1753-1758`). Lines `:1759-1776` are the prose assembly and become `phrase()` — which stays **templated, no LLM** (`docs/command-layer.md:227`). |
 
-**Side effect, decided — and the decision is not the one this section first
-made.** `do_diff` calls `set_focus` (`:1726`) and so does `do_read`
-(`:1523`). Focus is a *conversational* notion — "the task we are talking
-about" — and a page that renders a diff panel has not started a conversation
-about it, so gating the call on `ctx.caller == "voice"` is right *eventually*.
-This section said Phase 1 would do it and called that zero behaviour change.
-It is not, in either direction, and Phase 1b implemented **unconditional**
-`set_focus` instead:
+**Side effect: SETTLED IN PHASE 4, and the answer is "no gate".** `job.diff`
+calls `set_focus` and so do `job.read`, `job.stop`, `job.send`, `job.undo`,
+`job.dispatch` and `job.focus` — seven of the eight job ops. This section
+proposed gating the call on `ctx.caller == "voice"` as soon as that value
+became honest, on the reasoning that focus is a *conversational* notion and a
+page rendering a diff panel has not started a conversation. `ctx.caller`
+became honest in Phase 3a. The reasoning did not survive it:
 
-- `ctx.caller` names the **transport**, not the origin. `do_stop_id` and
-  `do_focus_id` pass `"cli"` even when the board pressed them, because the
-  board reaches them by spawning the controller. A voice caller is only
-  honestly distinguishable once the page calls `execute()` in its own
-  process — which **Phase 3a did**: the board's row actions run inside
-  `ignis-web.py` now and `ctx.caller` is genuinely `"ui"`. Narrowing
-  `set_focus` on the strength of it is still a deliberate later decision
-  taken on its own evidence, and still not this phase's.
-- Gating it now would *remove* a side effect the CLI has today:
+- **A click is the user acting on a task, exactly as an utterance is.** Every
+  page op that moves focus is a press on a named row (focus / stop / read /
+  diff / undo / send) or the dispatch form. Gating them would mean clicking
+  **read** on task 7 and then saying "stop it" stops something else — the two
+  surfaces would disagree about which task is under discussion, which is the
+  opposite of what one command layer is for.
+- **The passive render the objection was really about is not an op.**
+  `agents.snapshot` bypasses the layer by design (§2.2) and touches nothing.
+  There is no path by which the board moves focus without the user pressing
+  something.
+- **It is not a diff/read question.** `job.dispatch` moves focus too, and
+  AGENTS.md states the rule outright: *the task most recently
+  dispatched/read/stopped/completed becomes the focus*. Gating "the ops that
+  feel read-only" and not the rest would be a rule nobody could state.
+- Gating would also *remove* a side effect the CLI has today:
   `ignis-ctl.py diff` and `ignis-ctl.py read` both move focus, and
   `validate-ignis.sh` deletes `focus.json` after its diff block precisely
-  because they do. Dropping that is a behaviour change wearing a refactor's
-  clothes — the same mistake §5.3 catches elsewhere.
+  because they do.
 
-So: the op moves focus for every caller, exactly as the `do_*` bodies did.
-Narrowing it is a deliberate later decision taken on its own evidence, and it
-belongs in the phase that makes `ctx.caller` true.
+So the rule, stated once: **focus is "the task the user last acted on", not a
+property of the transport.** `ctx.caller` gates who may *invoke* an op (§1.4);
+it does not gate what an op does. Reopening this needs new evidence — a
+caller that acts on a task without the user naming one — and there is none
+today.
 
 ### 2.5 `job.read`
 
@@ -342,14 +368,23 @@ bespoke branch for `read` (`:2242-2248`). The voice caller does
 `speak("%s reports the following. %s" % (label, msg), summarize=True)` in
 `phrase()`, the page renders the string, and the CLI prints it.
 
-**`handle()`'s early return does NOT go in Phase 1**, which this section
-originally claimed. The `speak()` moved out of the *op* and into `do_read`,
-which is where it belongs — but `do_read` is still what speaks, so the branch
-that stops `handle()` speaking the reply a second time is still doing
-necessary work. Deleting it would either double-speak every read or, once
-`do_read` stops speaking, silence it. The branch goes when the speaking moves
-to a real phrase layer with its own caller-aware speech decision, which is
-Phase 4.
+**`handle()`'s early return is gone in Phase 4, and both halves moved
+together** — which is what 1b-i said had to happen, because deleting the
+branch before the speaking moved would double-speak every read and deleting
+it after would silence one. The speaking now lives in `phrase()`, and the
+speech decision is a **column in the phrase table** rather than a branch:
+`job.read` and `session.read` are declared `spoken` (the phraser has already
+said it, through the `agentspeak` condenser), `speech.cancel` is declared
+`silent`, everything else is `speak` and `handle()` speaks it. One `elif`
+fewer and one property more.
+
+One wart carried across deliberately rather than fixed in passing: a read that
+finds nothing returns *"There is nothing on record to read back yet."* and
+that sentence has **never** been spoken — `handle()`'s early return printed it
+and returned. The mode is per-op, so the refusal inherits `spoken` and the
+behaviour is bit-for-bit what it was. Making it audible is a real improvement
+and a real behaviour change; it belongs to whoever decides it, not to a
+refactor.
 
 ### 2.6 `session.read`
 
@@ -547,7 +582,7 @@ straight back.
 | **data** | `{"on": bool}` |
 | **confirm** | none |
 | **callers** | cli, ui, voice |
-| **guards** | `bad_args` on anything but a boolean. Today `do_voicemode` takes a free string and passes it straight to the `voicemode` script (`:2036-2038`), while `ROUTER_SCHEMA`'s `setting` enum also admits `"cancel"` (`:190-191`) — so a mis-routed `voicemode`/`cancel` runs `voicemode cancel`, which exits 1 with a usage error, and Ignis then says "Very well — the agents are muted" (`:2039-2040`) because the reply is chosen by `setting != "on"` and the exit status is never read. **The op fixes both:** a boolean arg, and `subprocess_failed` on a non-zero exit. |
+| **guards** | `bad_args` on anything but a boolean. `do_voicemode` used to take a free string and pass it straight to the `voicemode` script, while `ROUTER_SCHEMA`'s `setting` enum also admitted `"cancel"` (shared with the reminders intent) — so a mis-routed `voicemode`/`cancel` ran `voicemode cancel`, which exits 1 with a usage error, and Ignis then said "Very well — the agents are muted" because the reply is chosen by `setting != "on"` and the exit status was never read. **The op fixed half of it** (a boolean arg, and `subprocess_failed` on a non-zero exit) and **Phase 4 fixed the other half at the source**: the router's `setting` slot is generated with the enum `on`/`off`, so `"cancel"` is no longer a value the model can emit for it. Drift #22, closed. `_bind_voicemode` still refuses an unrecognised setting rather than folding it into `off`, for the callers that are not the router — this flag is also the web server's presence flag (below), and clearing it silences the machine. |
 | **extracted from** | `do_voicemode()` `:2036-2040` → `<repo>/voicemode on\|off` |
 
 **Known collision, not introduced here:** `voicemode` toggles
@@ -881,7 +916,7 @@ options are where this section was thinner than the thing it specified.
 | `op … --caller cli\|ui\|voice` | Which caller flag `execute()` checks. Defaults to `cli`, validated against `CALLERS` rather than passed through (`Ctx` silently coerces an unknown caller to `cli`, so a typo would quietly assert nothing). It can never widen anything — no op is voice-only — and it is what makes the `confirm.redeem`/voice refusal assertable from a shell. |
 | `op … --speak` | Opt-in, never the default: **an op result is data**. Reuses `phrase_stop`/`phrase_diff` where they exist and otherwise says the least that is true, composed from `error.code` and never from `error.message` (§1.2). It is not a phrase layer and does not pretend to be one; that is Phase 4. |
 | `ops [--for=cli\|ui\|voice]` | The catalogue as JSON: name, args schema, confirm class, `ttl`, `confirm_when`, caller flags, `speech`. `--for=voice` is what the router prompt is generated from, and it omits `confirm.redeem`. An unrecognised `--for` is exit 1, not an empty catalogue. |
-| `plan "<utterance>"` | Route **without executing**, and **partial** — see below. |
+| `plan "<utterance>"` | Route **and bind**, without executing — see below. |
 
 `op` prints the envelope even on failure — a test that has to distinguish
 "refused" from "crashed" needs the code, and an empty stdout with exit 2 gives
@@ -894,30 +929,40 @@ the envelope being consistent rather than the exit status being wrong — "the
 op did not run" is exactly what happened — but a shell caller that treats
 non-zero as failure will mis-read it, so read `error.code`.
 
-**`plan` is partial, and this section over-promised it.** It specified "bind,
-do not execute", printing `{"op":"job.stop","args":{"job_id":42}}`. Half of
-that cannot exist yet: `bind()` is Phase 4, the resolvers it will be assembled
-from are still scattered through `ignis-ctl.py` and still called from inside
-the `do_*` wrappers, and there is no function that turns an utterance into an
-exact `(op, args)` pair. Writing one inside `plan` would *be* Phase 4 rather
-than report on it — and a `plan` that guessed an id would be exactly the fake
-this layer exists to delete. So Phase 2 built the honest half:
+**`plan` binds, since Phase 4.** Phase 2 shipped the routing half and marked
+it `partial: true`, because `bind()` did not exist and a `plan` that guessed
+an id would have been exactly the fake this layer exists to delete. It exists
+now, the marker is gone, and the keys reserved for it are filled in:
 
 ```jsonc
-{"utterance": "stop task three", "partial": true, "stage": "route",
- "intent": {"intent": "stop", "target": "task three"},
- "op": null, "args": null, "candidate_ops": ["job.stop"],
- "note": "route only — bind() lands in Phase 4, …"}
+{"utterance": "stop task 9993", "stage": "op",
+ "intent": {"op": "job.stop", "target": "task 9993", "intent": "stop"},
+ "op": "job.stop", "args": {"job_id": 9993},
+ "candidate_ops": ["job.stop"], "speaks": "speak"}
 ```
 
-`op` and `args` are present and truthfully null rather than absent, so Phase 4
-fills them in without the shape changing underneath a caller. `candidate_ops`
-comes from `INTENT_OPS` in `ignis-ctl.py` — the only place the intent → op
-correspondence is *data* rather than a chain of `elif`s — and it is a list
-precisely because `send`, `read` and `reminders` each reach two ops and the
-choice between them is bind()'s work. `chat` and `confirm` reach none, by
-design (§0.2, §3.4). Pure: `route()` calls a model and writes a log line;
-nothing else touches state.
+- `stage` is how far the utterance got: `op` when it bound to an invocation,
+  `ask` or `refuse` when `bind()` answered instead (with `question` /
+  `refusal` beside it), `chat` or `confirm` for the two verbs that are
+  deliberately not ops.
+- `speaks` is the phrase layer's speech decision (§2.5), so a caller can see
+  that a read speaks for itself and a `speech.cancel` speaks not at all.
+- `intent` is the whole routed dict — the op the model chose, the spoken
+  slots it filled, and the `intent` label derived from `INTENT_OPS`.
+- `candidate_ops` stays: it is what the intent *could* have reached, which is
+  worth seeing beside the one `bind()` picked. `send` and `read` each list
+  two ops because the choice between the siblings is an identity question and
+  therefore bind's (§4.4).
+
+**Still pure, and now that means something.** `route()` calls a model and
+writes a log line; `bind()` reads job records, the registry, the projects
+file, the focus and the reminder ledger, and writes nothing. No focus moves,
+nothing is armed, nothing is spawned — `plan-binds-no-side-effects` asserts
+it. The clarify-pending write a question needs belongs to the caller, which is
+exactly why it is not in `bind()`.
+
+This is the test surface Phase 4 was after: an utterance's exact invocation,
+asserted without dispatching a real agent.
 
 **The help is generated.** `ignis-ctl.py` with no arguments (or `help`) renders
 every verb from its own `VERBS` table, every op from `ignis_ops.catalog()` and
@@ -1020,6 +1065,101 @@ Recommended in `docs/command-layer.md:200-201` and declined there: nothing
 needs it, and every new authenticated mutation route is surface area. When it
 lands it takes the existing `X-Ignis-Token` and the same Host/Origin rules
 (`docs/web-protocol.md:48-52`), and it must be documented **here first**.
+
+### 4.4 Voice — `ignis-ctl.py handle`
+
+**Built in Phase 4, 2026-08-07.** The transport with a model in it, and the
+one this whole layer was hardest to get right for. Everything upstream of the
+boundary is unchanged and stays unchanged — the noise/hallucination gate
+(`ignis_noise`), the STT confidence floor, `FAST_PATH`, the greeting reflex,
+the murmur watchdog, the barge-in epoch checks, and the clarifier's
+ask-one-question behaviour with its 3-minute pending state. Below it:
+
+```
+gates → clarify → route(op, spoken) → bind(args) → execute() → phrase() → speak
+```
+
+**The router's schema is generated.** `ignis_ops.voice_schema()` renders it
+from `catalog("voice")` and from each op's `voice_args`, and
+`ignis-ctl.py`'s `ROUTER_PROMPT` is generated from `speech=` and the same
+declarations. Adding a `voice=True` op makes it speakable without touching an
+enum, a prompt and an if-chain into agreement — that is the "same commands"
+half of the goal.
+
+**The router is never asked to produce an identity, and cannot.** This is the
+trap the whole design turns on: a model does not know that "the clock task" is
+job 42, and one asked for a `job_id` will *invent* one. `do_status`'s digit
+guard exists because the smart model once padded a single vague fact into
+three invented task numbers. So the separation is structural:
+
+| | |
+| --- | --- |
+| The schema's properties | come from `SPOKEN_SLOTS` — a closed vocabulary of **descriptions** (`target`, `project`, `instruction`, `text`, `when`, `agent`, `setting`, `elevated`) — and never from an op's `args` |
+| `EXACT_TYPES` | `integer`, `session`, `path`, `array`, `object`: the types that *name* a thing. `op()` **raises at import** if a spoken slot shares a name with an argument of one, so `job_id`, `session`, `project_dir`, `seconds`, `units` and `id` cannot reach the schema at all |
+| Coverage | `op()` also raises if a speakable op has a **required** argument nothing binds — otherwise `bind()` would have to invent it |
+| The enum | is `catalog("voice")`, so `confirm.redeem` is absent by construction and the model is never told the op exists (§3.4) |
+| Assertion | `router-schema-generated` derives the exact-typed argument names from the registry and asserts none is a property of the schema `route()` actually sends |
+
+`route()` reports an `intent` label beside the op, derived from `INTENT_OPS`.
+Every existing reader of a routed dict keys on it (`ignis-ctl.py route`, the
+`handle` log line, the suite). **Nothing dispatches on it.**
+
+**`bind()`'s contract.** Pure — it reads job records, the registry, the
+projects file, the focus, the reminder ledger and the environment, and writes
+nothing. It returns exactly one of:
+
+```jsonc
+{"kind": "op",      "op": "job.stop", "args": {"job_id": 42}}
+{"kind": "ask",     "question": "Which project is that for — …",
+                    "remember": "have claude …"}
+{"kind": "refuse",  "op": "job.undo", "code": "no_job"}
+{"kind": "chat"}   |   {"kind": "confirm"}
+```
+
+A refusal carries a **code**, never a sentence, for the same reason an op's
+`Err` does: rewording the spoken line must not be able to change what `bind`
+decided. The `ask` shape carries what to *remember* rather than writing the
+clarify-pending record itself; the caller writes it, which is what keeps
+`plan` honest.
+
+What still guesses inside it, and deliberately: `resolve_job_target` (falls
+through to the most plausible task), `_match_session`, `resolve_project`,
+`parse_when` (returns `None` rather than guess — the one resolver that
+refuses), the conversation focus, the reminder word-match, and
+`IGNIS_DISPATCH_DEFAULT`, which is a resolution *policy* and not a fact.
+
+**Where the router names one of two siblings, `bind()` overrides it.**
+`job.send`/`session.send` and `job.read`/`session.read` differ by the *kind*
+of identity, which the model cannot know, so the rule stays exactly
+`do_send`'s: `"session"` in the target prefers a live session, anything else
+prefers Ignis's own tasks, with sessions as the fallback. Trusting a
+mis-picked `session.send` would relay an instruction into whichever session is
+newest — the one failure this layer exists to prevent.
+
+**`phrase()` and the speech decision.** One table, op → (phraser, mode).
+Truthful templates stay templates — `job.diff`'s numbers all came from `git` a
+moment ago and a model rephrasing them could not be caught by anyone
+listening. Composed prose keeps the smart model: the status report keeps its
+delta-awareness and its digit guard, `chat` keeps its streaming, the stock
+error lines stay varied. `mode` is `speak` | `spoken` | `silent` (§2.5), and
+it is what let `handle()`'s `read` and `silence` branches go.
+
+**Confirmation stays click-only.** Voice arms and never redeems.
+`confirm.redeem` is `voice=False`, so it is absent from the generated
+catalogue — which is now the *actual* router schema, making the guarantee
+stronger than it was, not weaker. `do_confirm()` remains a dead end that says
+so out loud, and the `CONFIRMISH` note at the head of `ignis-ctl.py` stands.
+
+**`chat` remains the fallback**, and is named in the enum rather than left to
+one: a model with no word for "the user just said hello" reaches for the
+nearest op instead.
+
+**Known duplication, left for Phase 5.** `_phrase_job_op` and
+`_phrase_session_op` in `ignis-web.py` are a hand copy of `phrase_stop` and
+`do_focus_id`, kept because the two files run on different pythons. Deleting
+it needs a third stdlib-only module for the truthful templates, which would
+split the phrase table across two files mid-phase for no behavioural gain.
+It is a Phase 5 cleanup, and the copies are byte-identical today.
 
 ---
 
@@ -1215,7 +1355,7 @@ the docstring, `docs/scripts-reference.md`'s subcommand table and this file's
 | 19 | `AGENTS.md`'s voice-command table has no row for `confirm`, `focus`, or the board's private/dismiss actions | `AGENTS.md:107-121` | ✓ — the table is generatable from `speech=` |
 | 20 | `docs/web-protocol.md` cites `ignis-ctl.py:852` as the `--force` speaker; `speak()` is at `:904-921` (`--force` at `:912`) and `speak_bg()` at `:615-627`. Stale line reference | `docs/web-protocol.md:361` | ✗ — doc fix |
 | 21 | `_run_agent_op`'s docstring says "Runs in CTL_POOL"; it is submitted to `AUX_POOL`, and unlike `run_command`/`run_confirm` it takes no `cmd_lock` — so a row action can execute while a command is still routing | `ignis-web.py:1304` vs `:1339`, `:1405`, `:1437` | **closed (Phase 3a)** — `OPS_POOL` (neither of the two it was confused between, and for a stated reason), and `cmd_lock` iff the op mutates. `_run_agent_op` is gone |
-| 22 | `ROUTER_SCHEMA`'s `setting` enum admits `"cancel"`, which `do_voicemode` will happily pass to the `voicemode` script; the exit status is never checked and the reply is chosen by `setting != "on"`, so a failed call reports "the agents are muted" | `ignis-ctl.py:190-191`, `:2036-2040` | ✓ — §2.15 |
+| 22 | `ROUTER_SCHEMA`'s `setting` enum admits `"cancel"`, which `do_voicemode` will happily pass to the `voicemode` script; the exit status is never checked and the reply is chosen by `setting != "on"`, so a failed call reports "the agents are muted" | `ignis-ctl.py:190-191`, `:2036-2040` | **closed (Phases 1b-ii + 4)** — the op takes a boolean and reports `subprocess_failed`, and the router's `setting` slot is now GENERATED with the enum `on`/`off`, so the mis-route is unexpressible rather than merely mis-reported |
 | 23 | `on_text` validates the op name and the shape of `kind`/`id` but never that the op suits the target **type**: `private-on` on `kind:"job"` writes a mark named `job-42` | `ignis-web.py:1913-1923` | **closed (Phase 3a)** — twice: the alias declares each row action's target type, and `ignis_ops`' `session` coercion refuses `kind == "job"` for every transport. `ops-job-is-not-a-session` pins the second |
 | 24 | The confirm-token derivation exists twice, by hand: `pending_token()` and `read_pending()`. `validate-ignis.sh` (`pending-id-agrees`) exists solely to catch them drifting | `ignis-ctl.py:1202-1219` vs `ignis-web.py:1183-1184` | **closed (Phase 3b)** — both hand-rolled copies are deleted with the singleton they served, and `pending-id-agrees` went with them: there is nothing left for it to compare. `ignis_ops.confirm_id` is the one derivation |
 
@@ -1224,8 +1364,13 @@ six are documentation edits that Phase 5 makes.
 
 **Phase 3a closed two more**, #21 and #23 — the two the row actions carried,
 and **Phase 3b closed #24** by deleting the store both hand-rolled derivations
-served. Four remain: #12, #14, #19 and #22, all documentation or Phase 5's
-regeneration.
+served. **Phase 4 closed #22**, by generating the `setting` slot's enum out of
+`SPOKEN_SLOTS` rather than hand-writing one that admitted a value the op
+cannot take. Three remain: **#12, #14 and #19**, all documentation, all Phase
+5's — and #19 (`AGENTS.md`'s voice-command table has no row for `confirm`,
+`focus` or the board's private/dismiss actions) is now generatable in the
+strong sense: `speech=` is what the router prompt is built from, so the table
+and the prompt can be rendered from one source.
 
 **Phase 2 closed ten of them** — #1 through #11 except #10's sibling rows, i.e.
 every row whose fix was "the help stops being written by hand": #1-#9 (the
