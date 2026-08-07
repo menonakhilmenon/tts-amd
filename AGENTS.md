@@ -101,7 +101,11 @@ scripts/validate-ignis.sh  # automated validation of the Ignis controller
 `ignis` (hotkey **Meta+Alt+I**, or the `ignis` REPL) is a voice-driven
 controller for every coding agent on the machine. Commands are freely
 phrased; the smart local LLM (Qwen3-30B-A3B; llama3.2:3b then cloud as
-fallbacks) routes them to intents:
+fallbacks) picks one **op** from the command layer and copies the user's
+own words into its spoken fields — it is never asked for a task number, and
+the schema it answers is generated from the op registry so it cannot produce
+one (`docs/command-protocol.md` §4.4). `bind()` turns "the clock task" into
+task 42; the op executes; `phrase()` says what happened:
 
 | You say | It does |
 |---|---|

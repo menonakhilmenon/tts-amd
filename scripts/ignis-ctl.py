@@ -294,8 +294,9 @@ def _router_prompt():
     knowledge the registry does not have.
 
     The one instruction that is NOT generated is the prohibition. The schema
-    already makes an invented task number unexpressible; saying so as well
-    costs nothing and stops the model padding a target with one."""
+    already makes an invented task number unexpressible, so it is belt and
+    braces — but the half that earns its two lines is "copy the user's own
+    words into target", which stops the model paraphrasing one."""
     lines = [
         "You route voice commands for Ignis, a controller of coding agents "
         "(claude and opencode) on one machine. Reply ONLY with a JSON "
@@ -1540,7 +1541,13 @@ def bind(spoken, caller="voice"):
     """A routed utterance -> an exact invocation, a question, or a refusal.
 
     Pure. See the section header above for the contract and for why the
-    purity is load-bearing."""
+    purity is load-bearing.
+
+    `caller` is accepted and not yet read: no resolver differs by transport
+    today, and the one that might (IGNIS_DISPATCH_DEFAULT) is a machine-wide
+    policy rather than a per-caller one. It is in the signature so that
+    perform() and bind() take the same argument and a caller-dependent
+    resolver has somewhere to go — not because one exists."""
     name = (spoken or {}).get("op") or "chat"
     if name in NON_OPS:
         return {"kind": name, "op": None, "args": None, "spoken": spoken}
@@ -2159,7 +2166,13 @@ def _phrase_projects(plan, r):
 def _phrase_voicemode(plan, r):
     """The sentence is chosen by the SETTING, not by the envelope, and that is
     deliberate: it is what the user asked for, and it is byte for byte what
-    Ignis has always said."""
+    Ignis has always said.
+
+    `r is None` is the refusal path — an unrecognised setting reached no op at
+    all, and the on-disk outcome is that nothing was toggled."""
+    if r is None:
+        log("voicemode: no usable setting in %r, nothing toggled"
+            % plan.get("setting"))
     return ("Voice mode is on. The agents may speak."
             if plan.get("setting") == "on"
             else "Very well — the agents are muted.")
