@@ -107,7 +107,7 @@ Closed set. Adding a code is a change to this document first.
 | `nothing_pending` | No armed confirmation at all (`:1268-1272`) | `confirm.redeem` |
 | `subprocess_failed` | A shelled-out helper exited non-zero or produced nothing usable | `session.*`, `voicemode.set`, `reminder.*` |
 | `timeout` | A shelled-out helper exceeded its timeout (`ignis-web.py:1332-1334`) | as above |
-| `io_error` | A state write failed (`atomic_write_json` logs and degrades, `ignis-ctl.py:263-286`) | any mutating op |
+| `io_error` | A mutation failed at the system boundary with nothing shelled out: a state write (`atomic_write_json` logs and degrades, `ignis-ctl.py:263-286`) **or** a failed signal delivery (`killpg` raising anything but `ProcessLookupError`, `:1816`). Carries a structured `detail`; the phrase layer is what turns it into "I could not stop task 4: …" | any mutating op |
 
 ### 1.3 What an op must not do
 
@@ -142,11 +142,21 @@ the drift in §6 is the argument for it.
     mutates=True,
     confirm="none",                 # "none" | "token"
     ttl=None,                       # seconds; required iff confirm == "token"
+    confirm_if=None,                # predicate(args) -> bool; see below
+    private_guard=False,            # §5.1 — session-touching ops only
+    prepare=None,                   # arm-time capture; see §3.2
     speech="Stop a running task.",  # what the router's catalogue tells Ignis
     cli=True, ui=True, voice=True)  # who may invoke it
 def job_stop(ctx, job_id):
     ...
 ```
+
+- **`confirm` is a class, `confirm_if` is when it applies.** Three ops in §2 are
+  conditionally gated — `session.private` (token only when turning privacy
+  *off*), `job.dispatch` and `job.send` (token only when `elevated`) — so the
+  class cannot be a static string alone. `confirm_if(args) -> bool` is evaluated
+  **after** schema validation, so the predicate can trust its argument types.
+  Absent, a `confirm="token"` op is gated unconditionally.
 
 - `args` is JSON Schema, restricted to the types in §5.3. It is validated by
   the dispatcher **before** the body runs, so no op body checks its own types.
@@ -352,7 +362,7 @@ fallback. **All of it is `bind()`.** The op layer has two ops, `job.send` and
 | **confirm** | none at the op layer — see below |
 | **callers** | cli, ui, voice |
 | **guards** | `no_such_job` (exact, `load_job_exact` `:1779`) · `not_running` when the record is not `running` or carries no pid (`:1805-1806`) |
-| **extracted from** | `stop_job_record()` `:1801-1821` (SIGTERM → 1 s → SIGKILL on the **process group**) and `do_stop_id()` `:1824-1830` |
+| **extracted from** | `stop_job_record()` `:1801-1821` (SIGTERM → 1 s → SIGKILL on the **process group**) and `do_stop_id()` `:1824-1830`. **Done in Phase 1a**: `stop_job_record` no longer exists — the body is `ignis_ops.job_stop`, the sentence is `phrase_stop(envelope, asked)` |
 
 `confirm="none"` looks like a regression against `docs/web-protocol.md` §3.2,
 where the board's `stop` is gated. It is not: that gate is a **UI** property
@@ -596,7 +606,10 @@ Arming is otherwise side-effect free, with the one documented exception in
 ### 3.2 The record
 
 One file per armed confirmation, `<agents-dir>/confirm/<id>.json`, written
-tmp + `os.replace` (§5.5), swept opportunistically on every read:
+tmp + `os.replace` (§5.5), swept opportunistically on every read. The id keeps
+its colon; the **filename does not** — `:` is the alternate-data-stream
+separator on ntfs3, and this disk is ntfs3, so the path is sanitised while the
+token the caller quotes stays exactly as derived (§3.3):
 
 ```jsonc
 {"id": "job.undo:9f2c1a04d3b7e6f1",
@@ -780,7 +793,16 @@ places; after Phase 1 each is enforced in exactly one.
 an act *on* that session: quote it, read it aloud, put its project name in a
 cloud prompt, relay an instruction into it.
 
-Every `session.*` op checks it and returns `Err("private_session")`.
+The guard is **opt-in per op** (`private_guard=True` in the registry), not a
+blanket check in `execute()`, and Phase 1a found that "every `session.*` op
+checks it" — what this section said first — is wrong in both directions:
+
+| Op | Guard | Why |
+| --- | --- | --- |
+| `session.read`, `session.send` | **yes** — `Err("private_session")` | These are the acts the mark exists to prevent |
+| `session.private` | **no** | It is the op that must work *on* a marked session. Guarding it would make a mark permanent — you could turn privacy on and never off |
+| `session.dismiss` | **no** | There is no such check today (`ignis-web.py:_run_agent_op`), and adding one is a behaviour change, not a refactor. A private session is still the user's own row to clear off their own board |
+
 `status.facts` filters silently instead (§2.1). It is checked in seven places
 today — `do_send` `:1484`, `do_read` `:1528`, `send_to_session` `:1161`,
 `gather_status_facts` `:1907`, `clarify_parts` `:709`+`:732`, `load_projects`
@@ -816,7 +838,7 @@ Generalizing `load_job_exact()` (`ignis-ctl.py:1779-1798`) to every op:
 | Identity | Type at the boundary |
 | --- | --- |
 | a job | `job_id: integer` |
-| a session | `session: {"kind": "claude"\|"opencode", "id": str}` |
+| a session | `session: {"kind": str, "id": str}`, both matching `AGENT_ID_RE` |
 | a project | `project_dir: path` (a directory that exists) |
 | a reminder | `unit: string` (the transient systemd unit name) |
 | an armed confirmation | `id: string` (the derived token, §3.3) |
@@ -825,6 +847,14 @@ No free-text target ever crosses the boundary. An unknown identity is an
 `Err`, never the nearest match — `resolve_job_target("99")` with no task 99 on
 record returns whichever job scores highest (`:1076`), which is right for a
 voice command and catastrophic for a button labelled "stop task 99".
+
+**`kind` is a regex, not an enum, and that is deliberate for now.** This section
+first specified `"claude"|"opencode"`. Today `_agent_target_ok`
+(`ignis-web.py:1299`) accepts any `kind` matching `^[A-Za-z0-9._:-]{1,128}$`
+(drift #23), so narrowing it to an enum would newly *refuse* things the board
+can currently send — a behaviour change wearing a refactor's clothes. Phase 1a
+implemented the regex on both halves. Closing it to an enum is a deliberate
+later decision, taken on its own evidence.
 
 This also closes a real gap in today's row actions: `on_text` validates the op
 name and the *shape* of `kind`/`id`, but never that the op matches the target
