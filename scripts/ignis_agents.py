@@ -34,6 +34,9 @@ VOICE = os.path.join(REPO, ".voice")
 # registry is machine-wide and written by hooks that know only the real path.
 AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
 REG_DIR = os.path.join(VOICE, "agents", "registry")
+# Privacy marks are machine-wide for the same reason the registry is: they are
+# written by hooks that know only the real path.
+PRIVATE_DIR = os.path.join(VOICE, "agents", "private")
 JOBS_DIR = os.path.join(AGENTS_DIR, "jobs")
 FOCUS_FILE = os.path.join(AGENTS_DIR, "focus.json")
 
@@ -95,6 +98,29 @@ def load_jobs(jobs_dir=None):
                     pass
     out.sort(key=lambda j: j.get("updated", j.get("started", 0)), reverse=True)
     return out
+
+
+def load_private(priv_dir=None):
+    """The set of sessions the user has told Ignis to keep his hands off.
+
+    One empty file per session, named <kind>-<session id> — the same
+    convention the registry and the inbox use. Read as a whole set because
+    every caller wants to ask about a dozen sessions at once, and a missing
+    directory simply means nothing is private."""
+    try:
+        return set(os.listdir(priv_dir or PRIVATE_DIR))
+    except OSError:
+        return set()
+
+
+def is_private(kind, session_id, marks=None):
+    """Whether one session carries the hands-off mark. `marks` is the result
+    of load_private(), passed in when checking many sessions in a row."""
+    if not session_id:
+        return False
+    if marks is None:
+        marks = load_private()
+    return "%s-%s" % (kind or "", str(session_id).replace("/", "_")) in marks
 
 
 def load_focus(path=None):
@@ -228,6 +254,7 @@ def snapshot(now=None):
         shown_jobs = shown_jobs[:JOB_MAX]
 
     oldest = now - max(SESSION_WINDOWS.values())
+    marks = load_private()
     sessions, groups, hidden_sessions = [], {}, 0
     for path in _fresh_files(REG_DIR, oldest):
         s = _read_json(path)
@@ -240,6 +267,7 @@ def snapshot(now=None):
             # "ended", or alive-but-ancient. Not an error, just not news.
             hidden_sessions += 1
             continue
+        private = is_private(s.get("kind"), s.get("session_id"), marks)
         row = {
             "id": s.get("session_id") or "",
             "kind": s.get("kind") or "?",
@@ -248,18 +276,24 @@ def snapshot(now=None):
             "status": status,
             "updated": updated,
             "count": 1,
+            "private": private,
             # The Stop hook stores the reply under `last_reply`; SessionStart
             # and the OpenCode plugin write `last_message`. Either is the
-            # last thing this session said.
-            "last_message": _clip(s.get("last_reply") or s.get("last_message"),
-                                  MESSAGE_CHARS),
+            # last thing this session said. A private session should have no
+            # stored text at all — the hooks stop recording it the moment the
+            # mark appears — but a record written BEFORE it was marked still
+            # carries what it said then, and that must not surface now.
+            "last_message": "" if private else _clip(
+                s.get("last_reply") or s.get("last_message"), MESSAGE_CHARS),
         }
         # Same rule the spoken report uses: four identical "a claude session
         # in tts-amd is idle" rows are a number, not four facts. A session
         # WAITING on the user is never merged — each one is a separate person
-        # blocked, and each needs its own line.
+        # blocked, and each needs its own line. A private one is never merged
+        # either: folding it into a public group would put a session Ignis
+        # must not touch behind a row that invites you to address it.
         key = (row["kind"], row["project"], status)
-        if status == "needs_input":
+        if status == "needs_input" or private:
             sessions.append(row)
         elif key in groups:
             g = groups[key]

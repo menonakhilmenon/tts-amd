@@ -90,6 +90,90 @@ if [ "$(jq -r .status "${REG_DIR}/claude-validate-reg2.json" 2>/dev/null)" = "ru
 else bad "session-hook-registry" "no running record from SessionStart hook"; fi
 rm -f "${REG_DIR}/claude-validate-reg2.json"
 
+say "Private sessions (hands off)"
+# These use the LIVE registry and privacy dir — the marks are machine-wide by
+# design (hooks know only the real path), so IGNIS_AGENTS_DIR cannot redirect
+# them. Fixed ids, cleaned up at the end of the block.
+PRIV_DIR="${REPO_DIR}/.voice/agents/private"
+INBOX_DIR="${REPO_DIR}/.voice/agents/inbox"
+REG="${REPO_DIR}/scripts/agent-registry.sh"
+PSID="validate-private"
+priv_cleanup() {
+    rm -f "${PRIV_DIR}/claude-${PSID}" "${REG_DIR}/claude-${PSID}.json" \
+          "${INBOX_DIR}/claude-${PSID}.json" \
+          "${PRIV_DIR}/claude-validate-privenv" \
+          "${REG_DIR}/claude-validate-privenv.json"
+}
+priv_cleanup
+
+"$REG" upsert claude "$PSID" "dir=/tmp/validate-private" "status=idle" \
+    "last_message=said something" "last_reply=said something at length"
+"$REG" private claude "$PSID" on
+[ "$("$REG" private claude "$PSID")" = "1" ] \
+    && ok "private-mark-set" || bad "private-mark-set" "mark not readable"
+
+# Marking is retroactive: what the session said before the mark is scrubbed.
+if [ "$(jq -r '.last_reply // "gone"' "${REG_DIR}/claude-${PSID}.json")" = "gone" ] \
+    && [ "$(jq -r '.status // ""' "${REG_DIR}/claude-${PSID}.json")" = "idle" ]; then
+    ok "private-scrubs-stored-text"
+else bad "private-scrubs-stored-text" "$(cat "${REG_DIR}/claude-${PSID}.json")"; fi
+
+# The Stop hook must neither store what it said nor speak it.
+SPEAK_BEFORE="$(wc -l < "$SPEAK_LOG" 2>/dev/null || echo 0)"
+printf '{"session_id":"%s","cwd":"/tmp/validate-private","last_assistant_message":"PRIVATE-CANARY-TEXT"}' "$PSID" \
+    | VOICEMODE_TEST=1 bash "${REPO_DIR}/scripts/claude-stop-hook.sh" >/dev/null 2>&1
+if ! jq -e '.last_message // .last_reply' "${REG_DIR}/claude-${PSID}.json" >/dev/null 2>&1; then
+    ok "private-stop-hook-stores-no-text"
+else bad "private-stop-hook-stores-no-text" "$(cat "${REG_DIR}/claude-${PSID}.json")"; fi
+if ! tail -n +$((SPEAK_BEFORE + 1)) "$SPEAK_LOG" 2>/dev/null | grep -q "PRIVATE-CANARY-TEXT"; then
+    ok "private-stop-hook-silent"
+else bad "private-stop-hook-silent" "canary reached agentspeak"; fi
+
+# A relay is refused, and — the part that matters — no inbox file is written
+# and no OTHER session is quietly used instead.
+R="$(python3 "$CTL" send "the claude session in validate-private" "do something" 2>/dev/null)"
+if grep -qi "private" <<<"$R" && [ ! -e "${INBOX_DIR}/claude-${PSID}.json" ]; then
+    ok "private-send-refused"
+else bad "private-send-refused" "$R"; fi
+
+R="$(python3 "$CTL" read "the claude session in validate-private" 2>/dev/null)"
+grep -qi "private" <<<"$R" \
+    && ok "private-read-refused" || bad "private-read-refused" "$R"
+
+# Absent from the spoken report, present (and flagged) on the panel.
+if ! python3 "$CTL" status-facts 2>/dev/null | grep -q "validate-private"; then
+    ok "private-absent-from-status"
+else bad "private-absent-from-status" "private session named in status facts"; fi
+
+if .venv/bin/python -c "
+import sys; sys.path.insert(0, '${REPO_DIR}/scripts')
+import ignis_agents
+rows = [r for r in ignis_agents.snapshot()['sessions'] if r['id'] == '${PSID}']
+sys.exit(0 if rows and rows[0]['private'] and not rows[0]['last_message'] else 1)
+" 2>/dev/null; then
+    ok "private-shown-on-panel"
+else bad "private-shown-on-panel" "row missing, unflagged, or still quoting"; fi
+
+# A queued relay from before the mark is withdrawn, not delivered later.
+mkdir -p "$INBOX_DIR"
+printf '{"text":"stale instruction","ts":0}' > "${INBOX_DIR}/claude-${PSID}.json"
+"$REG" private claude "$PSID" on
+[ ! -e "${INBOX_DIR}/claude-${PSID}.json" ] \
+    && ok "private-withdraws-queued-relay" \
+    || bad "private-withdraws-queued-relay" "inbox file survived the mark"
+
+# Launching with IGNIS_PRIVATE=1 marks the session from SessionStart.
+printf '{"session_id":"validate-privenv","cwd":"/tmp","hook_event_name":"SessionStart"}' \
+    | IGNIS_PRIVATE=1 bash "${REPO_DIR}/scripts/claude-session-hook.sh" >/dev/null 2>&1
+[ "$("$REG" private claude validate-privenv)" = "1" ] \
+    && ok "private-env-at-launch" || bad "private-env-at-launch" "IGNIS_PRIVATE=1 left no mark"
+
+# And it is reversible.
+"$REG" private claude "$PSID" off
+[ -z "$("$REG" private claude "$PSID")" ] \
+    && ok "private-mark-cleared" || bad "private-mark-cleared" "mark survived off"
+priv_cleanup
+
 say "Job stop mechanics"
 mkdir -p "$JOBS_DIR"
 setsid sleep 300 &

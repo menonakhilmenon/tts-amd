@@ -542,6 +542,7 @@ managed for you.
 | `list` | Print every record as a JSON array |
 | `prune` | Drop records not updated in seven days |
 | `sweep` | Move stale `running`/`needs_input` records to `status=ended`, tagged `swept="stale-<previous>"` |
+| `private <kind> <session_id> [on\|off]` | Query (prints `1` or nothing) or set the hands-off mark for one session |
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -550,6 +551,16 @@ managed for you.
 Records live in `<repo>/.voice/agents/registry/` as `<kind>-<session_id>.json`, with
 slashes in the session id replaced by underscores. This path is fixed and is not
 redirected by `IGNIS_AGENTS_DIR`.
+
+Privacy marks live *beside* the registry, in `<repo>/.voice/agents/private/` as
+`<kind>-<session_id>` (empty files, same naming). They are deliberately **not** part of
+the record they describe: `prune` deletes records after seven days and `sweep` rewrites
+them, and a mark that says "never speak for this session" must not be able to evaporate
+as a side effect of either. Only `private ... off` removes one. `private ... on` is
+also retroactive — it strips `last_message`/`last_reply` from the existing record and
+deletes any undelivered inbox message for that session, because "leave this one alone"
+plainly covers what it already said. The user-facing form is
+[`ignis private`](cli-reference.md#ignis-private--keeping-a-session-to-yourself).
 
 > `sweep` exists because a status report is only as honest as its inputs. A session whose
 > terminal was closed or whose process was killed leaves a record stuck at `running`
@@ -567,6 +578,12 @@ the registry to `status=idle` with truncated copies of the message and reply, sp
 reply through a detached `agentspeak --source "claude code"`, and — if the Ignis inbox
 holds a queued message for this session — emits `{"decision":"block","reason":...}` to
 inject it into the conversation.
+
+If the session carries a privacy mark it does none of that except the lifecycle upsert:
+no message text is stored, nothing is spoken, and a queued inbox message is **dropped**
+rather than delivered. The check is an inlined `[ -e ... ]` on the mark file rather than
+a call to `agent-registry.sh`, because this hook runs on every turn of every session and
+is fast-path-only.
 
 It reads its payload from standard input and no environment variables. It writes
 `<repo>/.voice/claude-hook.log` (rotated by rename), reads and clears

@@ -90,6 +90,7 @@ listen --toggle --type     # hotkey mode: toggle recording, type transcript
 transcribe file.wav        # STT any audio file
 agentspeak "long reply"    # summarize in Ignis voice + speak
 voicemode on|off|status    # global mute for all agent-speech integrations
+ignis private [on|off]     # run INSIDE a session: keep Ignis's hands off it
 scripts/install-voice.sh   # (re)install hooks, plugin, hotkeys, ydotoold
 scripts/validate-voice.sh  # automated end-to-end validation of voice flows
 scripts/validate-ignis.sh  # automated validation of the Ignis controller
@@ -343,6 +344,21 @@ Infrastructure:
   (voice plugin) is tracked with status running/idle/needs_input/ended, its
   directory, and last message — Ignis's status reports cover agents you
   started manually, not just dispatched jobs.
+- **Private sessions** (2026-08-07, `.voice/agents/private/`): `ignis private
+  on` inside a session — or `IGNIS_PRIVATE=1 claude` / `IGNIS_PRIVATE=1
+  opencode` at launch — tells Ignis to keep his hands off it. The three claude
+  hooks and the opencode plugin then record the LIFECYCLE only (dir, status,
+  updated): nothing it says is stored or spoken, a queued inbox relay is
+  dropped rather than delivered, `do_send`/`do_read` refuse by name, and
+  `gather_status_facts` skips it. It stays on the browser panel, tagged and
+  inert — the report is what goes quiet, not the user's own board. Marking is
+  retroactive (scrubs `last_message`/`last_reply`, withdraws a queued relay).
+  Two rules worth keeping: the mark lives OUTSIDE the registry record so
+  `prune`/`sweep` cannot clear it, and a *named* private session is answered
+  BEFORE any fuzzy match is tried (`private_session_named`) — filtering it out
+  of the candidate list is what makes it hands-off, but that same filtering is
+  what would otherwise let "tell the session in X to …" fall through to a
+  different session, which is the one failure the mark exists to prevent.
 - **Jobs** (`.voice/agents/jobs/job-N.json` + `.log`): dispatched tasks with
   pid, session id, status; sessions are resumable via "tell task N ...".
 - **Permissions** (akhil's policy): dispatched claude jobs run with

@@ -747,11 +747,24 @@
     age.textContent = ago(o.since);
     b.appendChild(age);
 
-    b.addEventListener('click', () => {
-      el.text.value = o.address;
-      el.text.focus();
-      el.text.setSelectionRange(el.text.value.length, el.text.value.length);
-    });
+    // A row with no address is one Ignis has been told not to touch: it still
+    // reports itself on the board, but offering "tell it to …" would be an
+    // invitation to a command he is going to refuse.
+    if (o.address) {
+      b.addEventListener('click', () => {
+        el.text.value = o.address;
+        el.text.focus();
+        el.text.setSelectionRange(el.text.value.length, el.text.value.length);
+      });
+    } else {
+      b.classList.add('agent-inert');
+      // Still a row, still readable, still carries its tooltip — but out of
+      // the tab order and announced as unavailable, because there is nothing
+      // behind it to activate. `disabled` would suppress the tooltip in some
+      // engines, which is the one thing the row still has to say.
+      b.setAttribute('aria-disabled', 'true');
+      b.tabIndex = -1;
+    }
     return b;
   }
 
@@ -842,12 +855,15 @@
           agentRow({
             status: s.status,
             name: s.project + (n > 1 ? ' ×' + n : ''),
+            flags: s.private ? [{ text: '· private' }] : [],
             meta: s.kind + ' · ' + (STATUS_WORD[s.status] || s.status),
             sub: s.last_message,
             since: s.updated,
-            address: sessionAddress(s),
+            // Private sessions are shown but not addressable — see agentRow.
+            address: s.private ? '' : sessionAddress(s),
             title:
               (s.dir || '') +
+              (s.private ? '\nprivate — Ignis leaves this session alone' : '') +
               (n > 1 ? '\n' + n + ' sessions — newest shown' : s.id ? '\n' + s.id : ''),
           })
         );

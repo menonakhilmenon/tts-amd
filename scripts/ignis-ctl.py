@@ -10,7 +10,10 @@ CLI (used by the `ignis` wrapper and the validation suite):
   ignis-ctl.py route  "<command>"       print the routed intent JSON (debug)
   ignis-ctl.py dispatch --agent A --project P --instruction I   direct dispatch
   ignis-ctl.py stop-job <id>            stop a job directly
+  ignis-ctl.py send <target> <text>     relay to a task or session directly
+  ignis-ctl.py read <target>            read back what a task/session said
   ignis-ctl.py jobs                     list jobs as JSON
+  ignis-ctl.py status-facts             the facts a status report is built from
   ignis-ctl.py status                   print (and speak) the status report
   ignis-ctl.py confirm-id <pending-id>  clear the pending elevation/undo
                                         (BUTTON ONLY — see below)
@@ -1013,19 +1016,38 @@ def session_label(sess):
         os.path.basename((sess.get("dir") or "").rstrip("/")) or "somewhere")
 
 
-def resolve_session_target(target):
-    """Find an ACTIVE registry session (claude, not one of Ignis's own
-    jobs, seen in the last 12h) the user might mean. Returns the registry
-    record or None."""
+def session_is_private(sess):
+    """Whether the user has told Ignis to keep his hands off this session
+    (scripts/agent-registry.sh private). The mark lives outside the record,
+    so it survives prune and sweep."""
+    return ignis_agents.is_private(sess.get("kind"), sess.get("session_id"))
+
+
+def _live_sessions(private=False):
+    """ACTIVE registry sessions (claude, not one of Ignis's own jobs, seen in
+    the last 12h) on one side of the privacy line, newest first."""
     job_sids = {j.get("session_id") for j in load_jobs()}
     now = time.time()
+    marks = ignis_agents.load_private()
     sessions = [s for s in load_registry()
                 if s.get("kind") == "claude" and s.get("session_id")
                 and s["session_id"] not in job_sids
-                and now - s.get("updated", 0) < 12 * 3600]
-    if not sessions:
-        return None
+                and now - s.get("updated", 0) < 12 * 3600
+                and ignis_agents.is_private(s.get("kind"), s["session_id"],
+                                            marks) is private]
     sessions.sort(key=lambda s: s.get("updated", 0), reverse=True)
+    return sessions
+
+
+def _match_session(sessions, target):
+    """(record, named) for the session `target` points at.
+
+    `named` says whether the words actually identified it, or whether this is
+    merely the most recent session and the target told us nothing. Callers
+    that are about to ACT on a session care about the difference — see
+    resolve_session_target."""
+    if not sessions:
+        return None, False
     words = set(norm(target or ""))
     if words:
         scored = []
@@ -1038,14 +1060,40 @@ def resolve_session_target(target):
             scored.append((score, s))
         scored.sort(key=lambda t: (t[0], t[1].get("updated", 0)), reverse=True)
         if scored[0][0] > 0:
-            return scored[0][1]
-    return sessions[0]
+            return scored[0][1], True
+    return sessions[0], False
+
+
+def resolve_session_target(target):
+    """Find an ACTIVE session the user might mean, private ones excluded.
+    Returns the registry record or None."""
+    return _match_session(_live_sessions(), target)[0]
+
+
+def private_session_named(target):
+    """A hands-off session that `target` actually names, or None.
+
+    Only ever returns one the words identified — never a fall-through to the
+    most recent. Ignis uses this to say "that one is private" instead of the
+    misleading "I have no such session", which would be the alternative once
+    private sessions are filtered out of every other lookup."""
+    sess, named = _match_session(_live_sessions(private=True), target)
+    return sess if named else None
 
 
 def send_to_session(sess, instruction):
     """Queue an instruction in the session's inbox; the global Stop hook
     delivers it (as a blocked-stop reason) when the session next finishes
     a turn. Idle sessions hold it until they run again."""
+    # Belt and braces: every caller filters private sessions out before
+    # getting here, and the Stop hook drops an inbox file for a marked
+    # session rather than delivering it. This is the third lock on the same
+    # door, and the cheapest — writing the file at all is the thing to avoid.
+    if session_is_private(sess):
+        log("refused inbox write to private session %s"
+            % (sess.get("session_id") or "?")[:12])
+        return ("%s is private — you asked me to leave it be, so I shall."
+                % session_label(sess).capitalize())
     os.makedirs(INBOX_DIR, exist_ok=True)
     label = session_label(sess)
     path = os.path.join(
@@ -1359,6 +1407,16 @@ def do_send(intent):
     prefer_session = "session" in target.lower()
     job = None if prefer_session else resolve_job_target(target)
     if job is None:
+        # A named private session is answered BEFORE any fuzzy match is
+        # attempted. Filtering it out of the candidates is what makes it
+        # hands-off, but that filtering is also exactly what would let a
+        # loose match carry the instruction into some OTHER session — the
+        # one failure this mark exists to prevent.
+        hands_off = private_session_named(target)
+        if hands_off is not None:
+            return ("%s is private — you asked me to leave it be. Say the "
+                    "word and I shall, but not before."
+                    % session_label(hands_off).capitalize())
         sess = resolve_session_target(target)
         if sess is not None:
             return send_to_session(sess, instruction)
@@ -1395,12 +1453,21 @@ def do_read(intent):
         msg, label = job["last_message"], job_label(job)
         set_focus(job["id"])
     else:
+        # Same rule as do_send: a named private session is refused outright
+        # rather than quietly resolving to whichever session is nearest.
+        hands_off = private_session_named(target)
+        if hands_off is not None:
+            return ("%s is private. I have kept no record of what it said."
+                    % session_label(hands_off).capitalize())
         # Active sessions: last_reply is the full reply captured by the
         # Stop hook (last_message gets clobbered by notifications).
         s = resolve_session_target(target)
         if s is None:
+            marks = ignis_agents.load_private()
             sessions = [x for x in load_registry()
-                        if x.get("last_reply") or x.get("last_message")]
+                        if (x.get("last_reply") or x.get("last_message"))
+                        and not ignis_agents.is_private(
+                            x.get("kind"), x.get("session_id"), marks)]
             sessions.sort(key=lambda x: x.get("updated", 0), reverse=True)
             s = sessions[0] if sessions else None
         if s is not None:
@@ -1716,7 +1783,13 @@ def gather_status_facts():
     # Registry sessions, aggregated: "A claude session in tts-amd is active"
     # three times over is noise a human would count, not repeat.
     active, idle = {}, {}
+    marks = ignis_agents.load_private()
     for s in load_registry():
+        # Hands-off sessions are absent from the SPOKEN report — being told
+        # about them is the noise the mark exists to escape. They stay on the
+        # browser panel, tagged, so the user's own board is still complete.
+        if ignis_agents.is_private(s.get("kind"), s.get("session_id"), marks):
+            continue
         age_s = now - s.get("updated", 0)
         proj = os.path.basename(s.get("dir", "").rstrip("/")) or "unknown project"
         key = (s.get("kind"), proj)
@@ -2149,6 +2222,16 @@ def main(argv):
         print(do_reminders({"intent": "reminders",
                             "setting": args[0] if args else None,
                             "target": args[1] if len(args) > 1 else None}))
+    elif cmd == "send":
+        print(do_send({"intent": "send", "target": args[0] if args else None,
+                       "instruction": " ".join(args[1:])}))
+    elif cmd == "read":
+        print(do_read({"intent": "read", "target": args[0] if args else None}))
+    elif cmd == "status-facts":
+        # The raw facts do_status composes from — what Ignis would say he
+        # knows, before the prose. Validation asserts on these rather than on
+        # a generated sentence.
+        print(json.dumps(gather_status_facts(), indent=1))
     elif cmd == "jobs":
         print(json.dumps(load_jobs(), indent=1))
     elif cmd == "status":

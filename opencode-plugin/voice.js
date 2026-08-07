@@ -6,10 +6,16 @@
 //     the plugin speaking its own summarization calls — infinite loop).
 //   - Sessions titled "voicemode-internal..." are skipped for the same reason.
 //   - Subagent/child sessions (parentID set) are skipped.
+//   - A session marked private (scripts/agent-registry.sh private, or
+//     launched with IGNIS_PRIVATE=1) is tracked as a lifecycle only: no
+//     reply text is stored and nothing is spoken.
 //   - agentspeak itself honours the global `voicemode on|off` toggle.
+
+import { existsSync } from "node:fs";
 
 const AGENTSPEAK = "/var/mnt/hdd/tts-amd/agentspeak";
 const REGISTRY = "/var/mnt/hdd/tts-amd/scripts/agent-registry.sh";
+const PRIVATE_DIR = "/var/mnt/hdd/tts-amd/.voice/agents/private";
 
 export const VoiceSpeakPlugin = async ({ client, $ }) => {
   if (process.env.OPENCODE_TTS_DISABLE) return {};
@@ -40,8 +46,27 @@ export const VoiceSpeakPlugin = async ({ client, $ }) => {
           .trim();
         if (!text) return;
 
+        // OPENCODE_TTS_DISABLE gates the whole plugin at load; IGNIS_PRIVATE
+        // marks this opencode process's sessions instead, so they are still
+        // tracked (the panel shows them) but never quoted or spoken. The mark
+        // is durable once written — clearing it is an explicit act.
+        const mark = `${PRIVATE_DIR}/opencode-${info.sessionID.replace(/\//g, "_")}`;
+        if (process.env.IGNIS_PRIVATE === "1" && !existsSync(mark)) {
+          await $`${REGISTRY} private opencode ${info.sessionID} on`
+            .quiet()
+            .nothrow();
+        }
+        const isPrivate =
+          process.env.IGNIS_PRIVATE === "1" || existsSync(mark);
+
         // Track the session in the machine-wide agent registry (read by Ignis).
         const dir = s.data.directory || "";
+        if (isPrivate) {
+          await $`${REGISTRY} upsert opencode ${info.sessionID} ${"dir=" + dir} ${"status=idle"}`
+            .quiet()
+            .nothrow();
+          return;
+        }
         await $`${REGISTRY} upsert opencode ${info.sessionID} ${"dir=" + dir} ${"status=idle"} ${"last_message=" + text.slice(0, 400)}`
           .quiet()
           .nothrow();

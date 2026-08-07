@@ -324,7 +324,32 @@ Only `$1` is inspected, so these are mutually exclusive:
 | `--dream` | Nightly memory consolidation pass |
 | `--memory` | Print the current memory block |
 | `--recall "<query>"` | Query long-term memory |
+| `private [on\|off]` | Mark the *calling* session hands-off (see below); no argument reports the current state |
 | `-h`, `--help` | Usage |
+
+### `ignis private` — keeping a session to yourself
+
+Run inside a Claude Code session, this tells Ignis to leave that session alone. He
+stops storing and speaking anything it says, refuses to relay instructions into it,
+and leaves it out of spoken status reports — but the browser panel still lists it,
+tagged `private`, so your own board stays complete.
+
+```bash
+ignis private on       # from inside the session — no arguments needed
+ignis private          # report the current state
+ignis private off      # hand it back to him
+IGNIS_PRIVATE=1 claude # or start marked, from the first turn
+```
+
+Claude Code exports `CLAUDE_CODE_SESSION_ID` into every tool subprocess, which is how
+the no-argument form knows which session it is in. From anywhere else, name the
+session: `ignis private on claude <session-id>` (or `opencode`). OpenCode sessions are
+marked by launching with `IGNIS_PRIVATE=1`, which the voice plugin picks up.
+
+Marking is **retroactive**: whatever the session already said is deleted from its
+registry record, and any instruction queued for it but not yet delivered is withdrawn.
+The mark itself is durable — it lives outside the record, so neither `prune` nor
+`sweep` can clear it, and only `private off` will.
 
 It sets `LISTEN_NAME=ignis` for its own recordings so they do not collide with plain
 dictation. The intents themselves live in `scripts/ignis-ctl.py`; memory in

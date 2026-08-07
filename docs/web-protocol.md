@@ -100,7 +100,7 @@ never disagree with what he says.
            "started": 1786100000, "updated": 1786105000, "focus": true}],
  "sessions": [{"id": "<session-id>", "kind": "claude", "project": "tts-amd",
                "dir": "…", "status": "idle", "updated": 1786103148,
-               "count": 4, "last_message": "…"}],
+               "count": 4, "private": false, "last_message": "…"}],
  "counts": {"jobs_active": 1, "jobs_pending": 0, "needs_input": 0,
             "sessions_running": 1, "sessions_idle": 4},
  "hidden": {"jobs": 0, "sessions": 3}}
@@ -115,6 +115,16 @@ never disagree with what he says.
   exactly as the spoken report does ("2 claude sessions in tts-amd are active").
   `needs_input` is **never** folded: each one is a separate person blocked. The
   row's `updated`, `id` and `last_message` belong to the newest of the group.
+- **`private`** is a session the user has told Ignis to leave alone
+  (`ignis private on`, or `IGNIS_PRIVATE=1` at launch). It is the one place the
+  panel and the spoken report deliberately **disagree**: the report omits it
+  entirely — being told about it is the noise the mark exists to escape — while
+  the panel still lists it, because the board is the user's own and hiding a
+  running session would make it lie. `last_message` is always empty for these
+  (the hooks stop recording, and marking scrubs what was recorded before), and
+  the row is never folded into a group, since that would put a session Ignis
+  must not touch behind a row that invites you to address it. The page renders
+  it inert: tagged `· private`, not clickable, out of the tab order.
 - **Timestamps, never rendered ages.** The server hashes the payload minus `ts`
   and broadcasts only when it differs, so an idle machine produces no traffic at
   all; the page ages its own rows on a local timer. Rendering "12m ago"

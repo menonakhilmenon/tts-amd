@@ -221,6 +221,12 @@ main {
 }
 .agent-flag { color: var(--warn); font-family: var(--mono); font-size: 11px; }
 .agent-focus { color: var(--accent); }
+/* A hands-off (private) row: it reports itself like any other, but clicking
+   it addresses nothing, so it must not read as a control. Its flag drops to
+   the muted colour too — "private" is a statement, not a warning. */
+.agent-inert { cursor: default; }
+.agent-inert:hover { background: transparent; }
+.agent-inert .agent-flag { color: var(--fg-faint); }
 .agents-empty, .agents-more { font-size: 12px; color: var(--fg-faint); }
 .agents-more { margin-top: 6px; }
 

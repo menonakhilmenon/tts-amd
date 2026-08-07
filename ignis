@@ -14,6 +14,11 @@
 #   ignis --dream             run the nightly memory consolidation now
 #   ignis --memory            print the memory block Ignis sees (debug)
 #   ignis --recall "<query>"  search Ignis's archival memory
+#   ignis private [on|off]    run INSIDE a coding-agent session: keep Ignis's
+#                             hands off it — nothing it says is stored or
+#                             spoken, he will not relay into it or stop it.
+#                             No argument reports the current state. Or launch
+#                             the session with IGNIS_PRIVATE=1 to start marked.
 #
 # Commands Ignis understands (freely phrased): status reports, dispatching
 # tasks ("have claude fix the tests in tts amd"), follow-ups ("tell task two
@@ -58,6 +63,39 @@ case "${1:-}" in
     --recall)
         shift
         exec python3 "${REPO_DIR}/scripts/ignis_memory.py" recall "$*"
+        ;;
+    private)
+        # Meant to be run from inside the session it is about: Claude Code
+        # exports CLAUDE_CODE_SESSION_ID into every tool subprocess, so this
+        # needs no arguments there. Elsewhere, name the session explicitly.
+        SET="${2:-}"
+        KIND="${3:-claude}"
+        SID="${4:-${CLAUDE_CODE_SESSION_ID:-}}"
+        if [ -z "$SID" ]; then
+            echo "No session to mark: run this inside a Claude Code session," >&2
+            echo "or name one — ignis private on <kind> <session-id>" >&2
+            exit 1
+        fi
+        case "$SET" in
+            on|off)
+                "${REPO_DIR}/scripts/agent-registry.sh" private "$KIND" "$SID" "$SET"
+                [ "$SET" = on ] \
+                    && echo "Ignis will leave this ${KIND} session alone (${SID})." \
+                    || echo "Ignis is watching this ${KIND} session again (${SID})."
+                ;;
+            "")
+                if [ -n "$("${REPO_DIR}/scripts/agent-registry.sh" private "$KIND" "$SID")" ]; then
+                    echo "private — Ignis is leaving this session alone (${SID})."
+                else
+                    echo "not private — Ignis tracks this session (${SID})."
+                fi
+                ;;
+            *)
+                echo "Usage: ignis private [on|off] [kind] [session-id]" >&2
+                exit 1
+                ;;
+        esac
+        exit 0
         ;;
     --type)
         TYPE_MODE=1
