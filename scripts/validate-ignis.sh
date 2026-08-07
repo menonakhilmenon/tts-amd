@@ -950,20 +950,88 @@ else bad "op-dispatch-project-required" "$OUT / $OUT2"; fi
 rm -rf "$EPROJ" "$CONF_DIR" "${JOBS_DIR}"/job-*.json "${JOBS_DIR}"/job-*.log \
        "${IGNIS_AGENTS_DIR}/focus.json"
 
-# `plan` routes and stops. It is PARTIAL and says so in the output: bind() is
-# Phase 4, so `op` and `args` are present and honestly null rather than
-# guessed. Asserting on `partial` is what stops a later phase quietly
-# shipping a half-bound plan that reads like a whole one.
-OUT="$(python3 "$CTL" plan "stop task three" 2>/dev/null)"
-if [ "$(jq -r .partial <<<"$OUT")" = "true" ] \
+# `plan` ROUTES AND BINDS, and executes nothing. Phase 2 shipped the routing
+# half marked `partial: true` because bind() did not exist; Phase 4 built it
+# and dropped the marker, so this asserts the thing the marker was standing in
+# for: an utterance turns into an EXACT invocation. "task three" becomes
+# job_id 9993 because a record with that id is on disk — never because a model
+# produced the number.
+#
+# Still pure, and that is half the point: no focus moves, no record is
+# written, nothing is armed and nothing is spawned. `plan` is the test surface
+# Phase 4 was after — an utterance's bound invocation, asserted without
+# dispatching a real agent.
+NOW=$(date +%s)
+printf '{"id":9993,"agent":"claude","project":"planning","dir":"/tmp","prompt":"x","status":"done","name":"Planchar","started":%s,"updated":%s}' "$NOW" "$NOW" > "${JOBS_DIR}/job-9993.json"
+OUT="$(python3 "$CTL" plan "stop task 9993" 2>/dev/null)"
+if [ "$(jq -r .stage <<<"$OUT")" = "op" ] \
+    && [ "$(jq -r '.partial // "absent"' <<<"$OUT")" = "absent" ] \
     && [ "$(jq -r .intent.intent <<<"$OUT")" = "stop" ] \
-    && [ "$(jq -r '.op // "null"' <<<"$OUT")" = "null" ] \
-    && [ "$(jq -r '.args // "null"' <<<"$OUT")" = "null" ] \
+    && [ "$(jq -r .op <<<"$OUT")" = "job.stop" ] \
+    && [ "$(jq -r .args.job_id <<<"$OUT")" = "9993" ] \
     && [ "$(jq -r '.candidate_ops | index("job.stop") != null' <<<"$OUT")" = "true" ] \
     && [ ! -e "${IGNIS_AGENTS_DIR}/focus.json" ] \
-    && [ -z "$(ls "$JOBS_DIR"/job-*.json 2>/dev/null)" ]; then
-    ok "plan-partial-no-side-effects"
-else bad "plan-partial-no-side-effects" "$OUT"; fi
+    && [ "$(jq -r .status "${JOBS_DIR}/job-9993.json")" = "done" ]; then
+    ok "plan-binds-no-side-effects"
+else bad "plan-binds-no-side-effects" "$OUT"; fi
+# A refusal bind() reaches on its own is reported as one, with a code rather
+# than a sentence — the same rule an op's Err follows, so that rewording the
+# spoken line can never change what bind decided.
+rm -f "${JOBS_DIR}"/job-*.json
+OUT="$(python3 "$CTL" plan "stop the clock task" 2>/dev/null)"
+if [ "$(jq -r .stage <<<"$OUT")" = "refuse" ] \
+    && [ "$(jq -r .op <<<"$OUT")" = "job.stop" ] \
+    && [ "$(jq -r .refusal <<<"$OUT")" = "no_job" ] \
+    && [ "$(jq -r '.args // "null"' <<<"$OUT")" = "null" ]; then
+    ok "plan-refusal-is-a-code"
+else bad "plan-refusal-is-a-code" "$OUT"; fi
+
+# THE ONE THE ROUTER CANNOT BE TRUSTED WITH. The schema a model answers is
+# GENERATED from catalog("voice"), and no exact identity may appear in it: a
+# model asked for a `job_id` invents one, which is why do_status carries a
+# digit guard at all. `ignis_ops.op()` enforces the rule at import — a spoken
+# slot may not share a name with an argument of an EXACT type — and this
+# asserts the consequence end to end, on the actual schema route() sends.
+R="$(python3 - "$CTL" 2>&1 <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ctl", sys.argv[1])
+ctl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ctl)
+import ignis_ops as ops
+
+props = set(ctl.ROUTER_SCHEMA["properties"])
+exact = {k for spec_ in ops.REGISTRY.values() for k, a in spec_.args.items()
+         if a.get("type", "string") in ops.EXACT_TYPES}
+assert exact, "no exact-typed arguments at all — the check proves nothing"
+leaked = props & exact
+assert not leaked, "the router can name an exact argument: %s" % sorted(leaked)
+assert props - {"op"} <= set(ops.SPOKEN_SLOTS), \
+    "schema property outside SPOKEN_SLOTS: %s" % sorted(props - {"op"})
+
+# Every op in the enum is one the voice caller may invoke, and confirm.redeem
+# is not among them — the model is never told that op exists (§3.4).
+enum = set(ctl.ROUTER_SCHEMA["properties"]["op"]["enum"])
+assert "confirm.redeem" not in enum, "the router can name confirm.redeem"
+assert enum - set(ctl.NON_OPS) == set(ops.catalog("voice")), \
+    "enum is not the voice catalogue: %s" % sorted(
+        enum - set(ctl.NON_OPS) ^ set(ops.catalog("voice")))
+# ...and the prompt names exactly the same set, because it is generated from
+# it. A prompt that advertised an op the schema forbids is drift #22 again.
+for name in enum:
+    assert '"%s"' % name in ctl.ROUTER_PROMPT, "prompt omits %r" % name
+# Adding a speakable op must not require touching a prompt OR an if-chain:
+# every one has a resolver and a phraser, or it is unreachable/unsayable.
+assert set(ctl._BINDERS) == set(ops.catalog("voice")), \
+    "binders vs catalogue: %s" % sorted(
+        set(ctl._BINDERS) ^ set(ops.catalog("voice")))
+assert set(ctl._PHRASE) == set(ctl._BINDERS), \
+    "phrasers vs binders: %s" % sorted(set(ctl._PHRASE) ^ set(ctl._BINDERS))
+# The label route() reports beside the op has to be derivable for all of them.
+assert set(ops.catalog("voice")) <= set(ctl.OP_INTENT), "OP_INTENT is partial"
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "router-schema-generated"; else bad "router-schema-generated" "$R"; fi
 
 # The intent -> candidate-op map is the only place that correspondence is
 # data rather than a chain of elifs, so it is the only place it can rot. An
