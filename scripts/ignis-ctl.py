@@ -1462,15 +1462,28 @@ def do_send(intent):
     return "Understood. %s shall hear of it." % job_label(job)
 
 
-def do_read(intent):
+def do_read(intent, caller="voice"):
+    """Read back what a task or a session last said.
+
+    phrase() over `job.read`, plus bind() for everything in front of it: the
+    job-or-session guess, the fuzzy resolvers, the "newest session that said
+    anything" fallback. All of that guesses on purpose, and none of it may
+    cross into an op.
+
+    Note the fall-through: a task that exists but has said nothing is NOT
+    the end of the search — the sessions are still asked. That is why the op
+    answers `nothing_to_do` rather than an empty message."""
     target = intent.get("target") or ""
     prefer_session = "session" in target.lower()
     job = None if prefer_session else resolve_job_target(target)
     msg = None
     label = None
-    if job and job.get("last_message"):
-        msg, label = job["last_message"], job_label(job)
-        set_focus(job["id"])
+    r = (ignis_ops.execute("job.read", {"job_id": job["id"]}, _ctx(caller))
+         if job else None)
+    if r is not None and r["ok"]:
+        msg = r["data"]["message"]
+        label = job_label({"id": r["data"]["job_id"],
+                           "name": r["data"].get("name")})
     else:
         # Same rule as do_send: a named private session is refused outright
         # rather than quietly resolving to whichever session is nearest.
@@ -2244,7 +2257,8 @@ def main(argv):
         print(do_send({"intent": "send", "target": args[0] if args else None,
                        "instruction": " ".join(args[1:])}))
     elif cmd == "read":
-        print(do_read({"intent": "read", "target": args[0] if args else None}))
+        print(do_read({"intent": "read", "target": args[0] if args else None},
+                      caller="cli"))
     elif cmd == "status-facts":
         # The raw facts do_status composes from — what Ignis would say he
         # knows, before the prose. Validation asserts on these rather than on

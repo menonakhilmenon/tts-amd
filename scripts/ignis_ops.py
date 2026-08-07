@@ -1120,6 +1120,43 @@ def job_diff(ctx, job_id):
               added=add, removed=rem, commits=commits, since=since)
 
 
+@op("job.read",
+    args={"job_id": {"type": "integer", "required": True}},
+    mutates=False, confirm="none",
+    speech="Read back what a task last reported.",
+    cli=True, ui=True, voice=True)
+def job_read(ctx, job_id):
+    """What a task last said, as data.
+
+    THE SPEECH DOES NOT LIVE HERE, and moving it out is the point of the op.
+    `do_read` spoke from inside itself — the single clearest violation of
+    §1.3 in the codebase, and the reason `handle()` still needs a bespoke
+    early return for the `read` intent so the reply is not spoken twice.
+    The op returns the message; the voice caller speaks it summarized, the
+    page would render it, the CLI prints it.
+
+    `nothing_to_do` rather than an empty Ok when the task has said nothing
+    yet, because the caller does something quite different with it: today's
+    `do_read` falls through to the session lookup, and "no message" and "a
+    message that is the empty string" have to be distinguishable for that
+    to keep working.
+
+    Focus moves only when there IS something to read — matching today
+    exactly, where the set_focus sits inside the branch that found a
+    message. And it moves for every caller: see job.diff."""
+    job = load_job_exact(job_id)
+    if job is None:
+        return Err("no_such_job", "no job %s on record" % job_id,
+                   job_id=job_id)
+    msg = job.get("last_message")
+    if not msg:
+        return Err("nothing_to_do", "task %s has reported nothing yet"
+                   % job["id"], job_id=job["id"], name=job.get("name"))
+    set_focus(job["id"], ctx.log)
+    return Ok(job_id=job["id"], name=job.get("name"), message=msg,
+              updated=job.get("updated") or 0)
+
+
 @op("agents.snapshot",
     args={},
     mutates=False, confirm="none",
