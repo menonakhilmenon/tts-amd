@@ -63,6 +63,7 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | `{"t":"ptt","on":true\|false}` | Push-to-talk edge. Audio frames outside an `on` window are **ignored** in ptt mode. |
 | `{"t":"text","body":"…"}` | Typed command — skips STT, goes straight to the controller |
 | `{"t":"confirm","id":"…"}` | Button confirmation of a pending elevation/undo |
+| `{"t":"agents"}` | Refresh the agent overview now (§3.1). Answered from the last snapshot immediately; a changed one follows if the re-read finds anything |
 | `{"t":"cancel"}` | Barge-in / "be quiet" — stop speaking now |
 | `{"t":"ping"}` | Heartbeat |
 
@@ -77,9 +78,62 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | `{"t":"flush"}` | **Drop the playback buffer immediately** (barge-in) |
 | `{"t":"audio_end"}` | Current utterance finished streaming |
 | `{"t":"pending","id":"…","kind":"elevation"\|"undo","summary":"…"}` | Show a confirm button |
+| `{"t":"agents",…}` | The agent overview — what is running on this machine (§3.1) |
 | `{"t":"log","level":"info"\|"warn"\|"error","msg":"…"}` | Surface in the UI log |
 | `{"t":"error","msg":"…"}` | Something failed |
 | `{"t":"pong"}` | Heartbeat reply |
+
+### 3.1 The agent overview
+
+`{"t":"agents"}` carries the same facts the controller reads aloud for a status
+report — dispatched jobs (`.voice/agents/jobs/`) and every tracked Claude Code /
+OpenCode session (`.voice/agents/registry/`) — as data. Both sides read them
+through **`scripts/ignis_agents.py`**, which is the one home for those readers
+(`ignis-ctl.py`'s `load_registry`/`load_jobs` delegate to it), so the panel can
+never disagree with what he says.
+
+```jsonc
+{"t": "agents", "ts": 1786106309,
+ "jobs": [{"id": 42, "name": "Locke", "agent": "claude", "project": "tts-amd",
+           "dir": "…", "status": "running", "live": true, "perm": "full",
+           "prompt": "…", "last_message": "…",
+           "started": 1786100000, "updated": 1786105000, "focus": true}],
+ "sessions": [{"id": "<session-id>", "kind": "claude", "project": "tts-amd",
+               "dir": "…", "status": "idle", "updated": 1786103148,
+               "count": 4, "last_message": "…"}],
+ "counts": {"jobs_active": 1, "jobs_pending": 0, "needs_input": 0,
+            "sessions_running": 1, "sessions_idle": 4},
+ "hidden": {"jobs": 0, "sessions": 3}}
+```
+
+- **`live`** is `os.kill(pid, 0)` on the job's runner, and only for a job whose
+  record claims to be active: a "running" job whose process is gone died without
+  `ignis-job.sh` writing the ending, and the page says so rather than showing a
+  task that has been busy since Tuesday. PIDs recycle, so it is a hint — it
+  never rewrites the record. `null` means "not applicable / unknown".
+- **`count`** folds sessions of the same kind, project and status into one row,
+  exactly as the spoken report does ("2 claude sessions in tts-amd are active").
+  `needs_input` is **never** folded: each one is a separate person blocked. The
+  row's `updated`, `id` and `last_message` belong to the newest of the group.
+- **Timestamps, never rendered ages.** The server hashes the payload minus `ts`
+  and broadcasts only when it differs, so an idle machine produces no traffic at
+  all; the page ages its own rows on a local timer. Rendering "12m ago"
+  server-side would make every tick a change and defeat both.
+- The snapshot is built only while a tab is open, on a poll
+  (**`IGNIS_WEB_AGENTS_POLL`**, default 4 s — the registry is a directory of
+  small JSON files with no change notification), and files whose mtime is
+  outside the display window are never parsed. A completed command also wakes
+  the watcher immediately, so a dispatch or a stop shows up with the reply
+  rather than up to a tick later.
+- Sent unprompted to a page the moment it connects (from the last snapshot, so
+  a tab opening onto an unchanged board is not left with an empty panel), on
+  every change, and on request.
+
+Windows and caps live in `ignis_agents.py`: ended jobs stay listed for an hour,
+sessions for 4 h (`needs_input`) / 8 h (`running`) / 2 h (`idle`), 12 rows each,
+and everything dropped is counted in `hidden`. They are deliberately looser than
+the spoken report's — a status report is three sentences and every word is read
+out, while a panel you glance at can afford a tail.
 
 Client playback buffer depth is set by **`SPEAK_LEAD_S` / `IGNIS_WEB_LEAD`
 (default 0.25 s)**, and nothing else: the server paces *before* each send and

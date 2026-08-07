@@ -91,6 +91,10 @@ from ipc import sock_recv_json, sock_send_json  # noqa: E402
 # verbatim (hysteresis, 512 ms preroll, min-segment retry). Never
 # re-implement it — that tuning cost real evenings.
 from ignis_segment import CHUNK, SR, Segmenter  # noqa: E402
+# The registry/job readers ignis-ctl.py uses for its spoken status report.
+# The page shows the same facts as data; both go through that one module so
+# the panel can never disagree with what he says out loud.
+import ignis_agents  # noqa: E402
 
 VOICE = os.path.join(REPO, ".voice")
 WEB_DIR = os.path.join(REPO, "web")
@@ -156,6 +160,12 @@ RELEASE_GPU = os.environ.get("IGNIS_WEB_RELEASE_GPU", "1") != "0"
 # loop polls with a 1 s timeout and then unlinks its socket, so a clean stop
 # takes about a second; anything past this is wedged.
 SNAC_TERM_WAIT_S = 8.0
+# Agent-overview poll. The registry is a directory of small JSON files with
+# no change notification, so this is a poll — but only ever while a tab is
+# open, and only the files whose mtime is inside the display window are read.
+# Broadcasts are change-gated (see agents_watcher), so a quiet machine costs
+# one stat sweep every few seconds and no traffic at all.
+AGENTS_POLL_S = float(os.environ.get("IGNIS_WEB_AGENTS_POLL", "4"))
 
 # Static assets: same directory only, harmless extensions only. The contract
 # names `/app.js` and `/worklet-*.js`; this is a small superset so the
@@ -596,6 +606,9 @@ class Hub:
         self.speak_task = None       # inner task for the current utterance
         self.cmd_lock = None         # one command through the controller at a time
         self.pending_id = None       # token id last announced to the page
+        self.agents_last = None      # last {"t":"agents"} payload broadcast
+        self.agents_digest = None    # its content hash, minus the timestamp
+        self.agents_wake = None      # asyncio.Event, created in lifespan
         self.loop = None
 
     # -- membership -------------------------------------------------------
@@ -1089,6 +1102,60 @@ def announce_pending(summary=""):
                    "summary": summary})
 
 
+# --------------------------------------------------------- agent overview
+#
+# What is running on this machine, as data. The controller answers "what is
+# everyone doing" in three spoken sentences; this is the same question asked
+# with the eyes, and it needs no wake word, no round trip and no LLM.
+
+
+def wake_agents():
+    """Ask the watcher to look now. Event-loop thread only."""
+    if hub.agents_wake is not None:
+        hub.agents_wake.set()
+
+
+def send_agents(sess):
+    """Give one page the current overview — on connect, or on request."""
+    if hub.agents_last is not None:
+        sess.send(hub.agents_last)
+    wake_agents()
+
+
+async def agents_watcher():
+    """Poll the registry/job dirs and broadcast the overview when it CHANGES.
+
+    Two things keep this cheap enough to run on a 4 s tick forever:
+    the snapshot is only built while at least one tab is open, and a
+    broadcast only happens when the payload differs from the last one. The
+    snapshot carries epoch timestamps rather than rendered ages precisely so
+    that "nothing changed" is a byte-for-byte fact — the page ages its own
+    rows on a local timer."""
+    while True:
+        try:
+            await asyncio.wait_for(hub.agents_wake.wait(), AGENTS_POLL_S)
+        except asyncio.TimeoutError:
+            pass
+        hub.agents_wake.clear()
+        if not hub.sessions:
+            continue
+        try:
+            snap = await hub.loop.run_in_executor(AUX_POOL,
+                                                  ignis_agents.snapshot)
+        except Exception as e:
+            log("agent snapshot failed: %r" % e)
+            continue
+        digest = json.dumps({k: v for k, v in snap.items() if k != "ts"},
+                            sort_keys=True)
+        if digest == hub.agents_digest:
+            continue
+        hub.agents_digest = digest
+        payload = {"t": "agents"}
+        payload.update(snap)
+        hub.agents_last = payload
+        hub.broadcast(payload)
+
+
 async def run_command(text, conf=None, sig=None, source="stt"):
     """Transcript -> controller -> reply. The controller speaks its own reply
     through agentspeak -> _speak_raw -> POST /speak on this server, so this
@@ -1116,6 +1183,10 @@ async def run_command(text, conf=None, sig=None, source="stt"):
                            "msg": "no reply (filtered as noise or handled "
                                   "silently)"})
         announce_pending(reply[:200] if reply else "")
+        # A command is the most likely reason the board changed (dispatch,
+        # stop, relay), and waiting out the poll tick to show it would make
+        # the panel look slower than the reply that just arrived.
+        wake_agents()
         return reply
 
 
@@ -1140,6 +1211,7 @@ async def run_confirm(pending_id):
         # button is not left on screen looking live.
         hub.pending_id = None
         announce_pending()
+        wake_agents()      # a confirmed elevation/undo changes a job's state
         return reply
 
 
@@ -1288,12 +1360,14 @@ async def lifespan(app):
     hub.loop = asyncio.get_running_loop()
     hub.speech_q = asyncio.Queue(maxsize=SPEECH_Q_MAX)
     hub.cmd_lock = asyncio.Lock()
+    hub.agents_wake = asyncio.Event()
     os.makedirs(SHM_DIR, mode=0o700, exist_ok=True)
     os.makedirs(VOICE, exist_ok=True)
     # No page is open yet, by definition.
     presence_clear()
     tasks = [asyncio.create_task(speech_worker()),
-             asyncio.create_task(reaper())]
+             asyncio.create_task(reaper()),
+             asyncio.create_task(agents_watcher())]
     log("ignis-web listening on http://%s:%d (token in %s)"
         % (HOST, PORT, TOKEN_FILE))
     try:
@@ -1426,6 +1500,10 @@ async def ws_endpoint(ws: WebSocket):
         # client's. The second one carries the mode the client asked for.
         send_hello(sess)
         hub.state()
+        # Whatever the watcher last saw, immediately — a tab that opens onto
+        # an unchanged board would otherwise render an empty panel until the
+        # next actual change, which could be hours.
+        send_agents(sess)
         await make_segmenter(sess)
         while True:
             msg = await ws.receive()
@@ -1580,6 +1658,13 @@ async def on_text(sess, raw: str):
         # and a spoken "go ahead" the same call; the controller now refuses
         # the phrase and honours only this id.
         asyncio.create_task(run_confirm(p["id"]))
+        return
+
+    if kind == "agents":
+        # The refresh button. Answers from the last snapshot at once and
+        # nudges the watcher; if that finds anything different, the fresh
+        # one follows a moment later.
+        send_agents(sess)
         return
 
     if kind == "cancel":

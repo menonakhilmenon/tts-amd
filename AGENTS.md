@@ -159,6 +159,15 @@ Infrastructure:
   WER over 7 clips through the installed service. `_speak_raw` tries the browser first (POST
   `127.0.0.1:8787/speak`, token in `~/.config/voicemode/web-token`) and falls back to the
   local `paplay` path unchanged; `IGNIS_WEB_SINK=0` forces the local path. Three
+  The page also carries an **agent overview** (2026-08-07): the same job and
+  registry facts the controller reads aloud for a status report, as a live panel —
+  dispatched tasks with codename, agent, project, age and a dead-runner flag, plus
+  every tracked claude/opencode session folded the way the spoken report folds them
+  (`needs_input` never folded). Readers live once in `scripts/ignis_agents.py`
+  (`ignis-ctl.py` delegates to it); the server polls only while a tab is open
+  (`IGNIS_WEB_AGENTS_POLL`, 4 s) and broadcasts only on change, so an idle machine
+  costs no traffic. Clicking a row addresses it in the composer ("tell Locke to …")
+  — the panel never acts on its own. Contract: `docs/web-protocol.md` §3.1. Three
   documented gaps: a demoted (observer) tab in a multi-tab session has no UI state for it;
   a reminder/announcement with no tab open is dropped, not queued; VRAM is not freed on
   last-tab-close. Full contract: `docs/web-protocol.md`. Rationale and design decisions:
@@ -584,8 +593,9 @@ curl -s localhost:8787/healthz              # {"ok":true,"sessions":N,"speaking"
 | `orpheus/Modelfile.ignis` | Ollama model definition for ignis-orpheus |
 | `scripts/ignis-web.py` | Browser front-end server: session registry, presence gate, VAD segmentation, speech queue (`127.0.0.1:8787`) |
 | `scripts/ignis_segment.py` | VAD hysteresis segmenter shared by the browser server, extracted from `ignis-handsfree.py` |
+| `scripts/ignis_agents.py` | The one reader for the job + registry records, and the page's agent-overview snapshot (import it, never copy it) |
 | `scripts/install-web-service.sh` | Installs `ignis-web.service` — additive, opt-in, not part of `install.sh` |
-| `web/index.html`, `web/app.js`, `web/worklet-*.js` | The browser page: transcript log, PTT/open-mic, confirm buttons |
+| `web/index.html`, `web/app.js`, `web/worklet-*.js` | The browser page: transcript log, PTT/open-mic, confirm buttons, agent overview |
 | `docs/web-migration.md`, `docs/web-protocol.md` | Rationale/design decisions and the full interface contract for the browser front-end |
 | `opencode-plugin/voice.js` | OpenCode plugin: speak completed replies |
 | `scripts/llm.sh` | Shared one-shot LLM helper (persistent OpenCode server) |

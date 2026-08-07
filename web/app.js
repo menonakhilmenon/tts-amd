@@ -87,6 +87,9 @@
     buffer: $('buffer'),
     glitches: $('glitches'),
     autoscroll: $('autoscroll'),
+    agents: $('agents'),
+    agentsSummary: $('agents-summary'),
+    agentsRefresh: $('agents-refresh'),
   };
 
   /* ------------------------------------------------------------------ *
@@ -140,6 +143,10 @@
 
     session: null,
     engine: null,
+
+    // Last {"t":"agents"} payload. Kept so the age column can be re-rendered
+    // on a local timer without asking the server for anything.
+    agents: null,
   };
 
   /* ------------------------------------------------------------------ *
@@ -232,6 +239,8 @@
     el.connDot.className = 'dot ' + kind;
     el.connText.textContent = text;
     document.body.dataset.conn = kind;
+    // The agent panel's "stale" marker is a function of this.
+    renderAgents();
   }
 
   function renderPills() {
@@ -525,6 +534,11 @@
         showPending(m);
         break;
 
+      case 'agents':
+        S.agents = m;
+        renderAgents();
+        break;
+
       case 'log':
         sys(m.level || 'info', m.msg || '');
         break;
@@ -639,6 +653,233 @@
       card.remove();
     });
   }
+
+  /* ------------------------------------------------------------------ *
+   * Agent overview (protocol §3 "agents")
+   *
+   * The same registry and job records the controller reads aloud for a
+   * status report, rendered as a board you can glance at. The server pushes
+   * a snapshot only when it changes; ages are ours to keep current, which is
+   * why the payload carries epoch timestamps and not rendered strings.
+   * ------------------------------------------------------------------ */
+
+  const AGE_TICK_MS = 15000;
+
+  const STATUS_WORD = {
+    needs_input: 'needs input',
+    running: 'running',
+    starting: 'starting',
+    pending: 'awaiting confirmation',
+    idle: 'idle',
+    done: 'finished',
+    failed: 'failed',
+    stopped: 'stopped',
+  };
+
+  function ago(epoch) {
+    if (!epoch) return '';
+    const s = Math.max(0, Date.now() / 1000 - epoch);
+    if (s < 60) return Math.round(s) + 's';
+    if (s < 3600) return Math.round(s / 60) + 'm';
+    if (s < 86400) return Math.round(s / 3600) + 'h';
+    return Math.round(s / 86400) + 'd';
+  }
+
+  function jobTitle(j) {
+    return j.name || 'task ' + j.id;
+  }
+
+  /* What clicking a row puts in the composer. These are the controller's own
+   * phrasings ("tell Locke to …", "tell the claude session in X to …"), so
+   * whatever the user types after it routes the way they expect — the row is
+   * a shortcut for addressing, never an action of its own. */
+  function jobAddress(j) {
+    return 'tell ' + jobTitle(j) + ' to ';
+  }
+
+  function sessionAddress(s) {
+    return 'tell the ' + s.kind + ' session in ' + s.project + ' to ';
+  }
+
+  function agentRow(o) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'agent';
+    b.dataset.status = o.status;
+    if (o.title) b.title = o.title;
+
+    const dot = document.createElement('span');
+    dot.className = 'agent-dot';
+    b.appendChild(dot);
+
+    const main = document.createElement('div');
+    main.className = 'agent-main';
+
+    const title = document.createElement('div');
+    title.className = 'agent-title';
+    const name = document.createElement('span');
+    name.className = 'agent-name';
+    name.textContent = o.name;
+    title.appendChild(name);
+    (o.flags || []).forEach((f) => {
+      const span = document.createElement('span');
+      span.className = 'agent-flag' + (f.accent ? ' agent-focus' : '');
+      span.textContent = '  ' + f.text;
+      title.appendChild(span);
+    });
+    main.appendChild(title);
+
+    const meta = document.createElement('div');
+    meta.className = 'agent-meta';
+    meta.textContent = o.meta;
+    main.appendChild(meta);
+
+    if (o.sub) {
+      const sub = document.createElement('div');
+      sub.className = 'agent-sub';
+      sub.textContent = o.sub;
+      main.appendChild(sub);
+    }
+    b.appendChild(main);
+
+    const age = document.createElement('span');
+    age.className = 'agent-age';
+    age.textContent = ago(o.since);
+    b.appendChild(age);
+
+    b.addEventListener('click', () => {
+      el.text.value = o.address;
+      el.text.focus();
+      el.text.setSelectionRange(el.text.value.length, el.text.value.length);
+    });
+    return b;
+  }
+
+  function groupLabel(text) {
+    const d = document.createElement('div');
+    d.className = 'agent-group';
+    d.textContent = text;
+    return d;
+  }
+
+  function renderAgents() {
+    const a = S.agents;
+    const box = el.agents;
+    box.textContent = '';
+
+    if (!a) {
+      el.agentsSummary.textContent = '';
+      const p = document.createElement('div');
+      p.className = 'agents-empty';
+      p.textContent = S.ws ? 'Waiting for the first snapshot…' : 'Not connected.';
+      box.appendChild(p);
+      return;
+    }
+
+    const c = a.counts || {};
+    const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+    const bits = [];
+    // Ordered by how much it wants you: a blocked session first, then work in
+    // progress, then things merely alive.
+    if (c.needs_input) bits.push(c.needs_input + ' needs you');
+    if (c.jobs_pending) bits.push(c.jobs_pending + ' to confirm');
+    if (c.jobs_active) bits.push(plural(c.jobs_active, 'task') + ' working');
+    if (c.sessions_running) bits.push(plural(c.sessions_running, 'session') + ' active');
+    if (c.sessions_idle) bits.push(c.sessions_idle + ' idle');
+    // Say so when the board can no longer be trusted: "2 working" from a
+    // socket that died an hour ago is worse than no number at all.
+    const stale = S.conn !== 'live' ? ' · stale' : '';
+    el.agentsSummary.textContent = (bits.length ? bits.join(' · ') : 'all quiet') + stale;
+
+    const jobs = a.jobs || [];
+    const sessions = a.sessions || [];
+
+    if (jobs.length) {
+      box.appendChild(groupLabel('tasks'));
+      jobs.forEach((j) => {
+        const flags = [];
+        // A job whose runner is gone but whose record still says "running"
+        // died without ignis-job.sh writing the ending — say so, because
+        // otherwise it reads as a task that has been busy for hours.
+        if (j.live === false) flags.push({ text: '· process gone' });
+        if (j.perm === 'full') flags.push({ text: '· full permissions' });
+        if (j.focus) flags.push({ text: '· focus', accent: true });
+        box.appendChild(
+          agentRow({
+            status: j.status,
+            name: jobTitle(j),
+            flags,
+            meta:
+              (j.name ? 'task ' + j.id + ' · ' : '') +
+              j.agent +
+              ' · ' +
+              j.project +
+              ' · ' +
+              (STATUS_WORD[j.status] || j.status),
+            sub: j.prompt || j.last_message,
+            // An active task is interesting for how long it has been at it;
+            // a finished one for how long ago it ended.
+            since:
+              j.status === 'running' || j.status === 'starting'
+                ? j.started || j.updated
+                : j.updated,
+            address: jobAddress(j),
+            title: j.last_message || j.prompt || '',
+          })
+        );
+      });
+    }
+
+    if (sessions.length) {
+      box.appendChild(groupLabel('sessions'));
+      sessions.forEach((s) => {
+        // `count` > 1 is an aggregate row: several sessions of the same kind
+        // in the same project and the same state, folded together exactly as
+        // the spoken status report folds them. The age and the last message
+        // belong to the most recently active one.
+        const n = s.count || 1;
+        box.appendChild(
+          agentRow({
+            status: s.status,
+            name: s.project + (n > 1 ? ' ×' + n : ''),
+            meta: s.kind + ' · ' + (STATUS_WORD[s.status] || s.status),
+            sub: s.last_message,
+            since: s.updated,
+            address: sessionAddress(s),
+            title:
+              (s.dir || '') +
+              (n > 1 ? '\n' + n + ' sessions — newest shown' : s.id ? '\n' + s.id : ''),
+          })
+        );
+      });
+    }
+
+    if (!jobs.length && !sessions.length) {
+      const p = document.createElement('div');
+      p.className = 'agents-empty';
+      p.textContent = 'Nothing running.';
+      box.appendChild(p);
+    }
+
+    const hid = a.hidden || {};
+    const older = (hid.jobs || 0) + (hid.sessions || 0);
+    if (older) {
+      const p = document.createElement('div');
+      p.className = 'agents-more';
+      p.textContent = older + ' older record' + (older === 1 ? '' : 's') + ' hidden.';
+      box.appendChild(p);
+    }
+  }
+
+  // Ages only, on a local clock: re-rendering the whole panel is cheap (a
+  // dozen rows) and keeps one code path for how a row looks.
+  setInterval(() => {
+    if (S.agents) renderAgents();
+  }, AGE_TICK_MS);
+
+  el.agentsRefresh.addEventListener('click', () => {
+    if (!sendJSON({ t: 'agents' })) sys('warn', 'Not connected — cannot refresh.');
+  });
 
   /* ------------------------------------------------------------------ *
    * Audio graph
@@ -1095,6 +1336,7 @@
   setConn('idle', 'Not connected');
   renderPills();
   renderMode();
+  renderAgents();
   el.disconnect.disabled = true;
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {

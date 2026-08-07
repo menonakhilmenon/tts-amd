@@ -101,7 +101,7 @@ main {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-columns: minmax(0, 1fr) 360px;
   gap: 14px;
   padding: 14px;
 }
@@ -129,6 +129,100 @@ main {
 .k { color: var(--fg-faint); font-size: 12px; }
 .v { font-family: var(--mono); font-size: 12px; color: var(--fg-dim); }
 .v.warn { color: var(--warn); }
+
+/* ---------- agents overview ---------- */
+/* One row per thing that is alive on this machine — the panel answers
+   "what's everyone doing" with the eyes, so it has to be scannable in a
+   glance: colour carries status, the left column carries identity, and the
+   right edge carries age. Nothing here is a control except the row itself,
+   which drops an address into the composer. */
+.card h2.head { display: flex; align-items: center; gap: 8px; }
+.card h2.head > span:first-child { flex: 0 0 auto; }
+.agents-summary {
+  flex: 1 1 auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--fg-faint);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.iconbtn {
+  flex: 0 0 auto;
+  font: inherit; font-size: 13px; line-height: 1;
+  color: var(--fg-faint); background: transparent;
+  border: 1px solid var(--line); border-radius: 6px;
+  padding: 2px 6px; cursor: pointer;
+}
+.iconbtn:hover { color: var(--fg); border-color: var(--accent); }
+.iconbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.agent-group {
+  font-size: 10px; letter-spacing: .1em; text-transform: uppercase;
+  color: var(--fg-faint); margin: 8px 0 4px;
+}
+.agent-group:first-child { margin-top: 0; }
+.agent {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  padding: 5px 6px;
+  cursor: pointer;
+}
+.agent + .agent { border-top: 1px solid rgba(128,128,128,.08); }
+.agent:hover { background: var(--bg-3); }
+.agent:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.agent-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--fg-faint);
+  align-self: center;
+}
+/* Status is the whole point of the panel, so it gets the colour budget:
+   amber = a human is blocked, green = working, dim = merely alive. */
+.agent[data-status="needs_input"] .agent-dot,
+.agent[data-status="pending"] .agent-dot { background: var(--warn); }
+.agent[data-status="running"] .agent-dot,
+.agent[data-status="starting"] .agent-dot {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgba(61,220,132,.16);
+}
+.agent[data-status="failed"] .agent-dot { background: var(--err); }
+.agent[data-status="idle"] .agent-dot,
+.agent[data-status="done"] .agent-dot,
+.agent[data-status="stopped"] .agent-dot { background: var(--fg-faint); opacity: .6; }
+/* min-width:0 is what lets the three text lines below actually ellipsize
+   inside a grid column instead of forcing the card wider. */
+.agent-main { min-width: 0; }
+.agent-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-name { font-weight: 650; }
+.agent[data-status="idle"] .agent-name,
+.agent[data-status="done"] .agent-name,
+.agent[data-status="stopped"] .agent-name { font-weight: 500; color: var(--fg-dim); }
+.agent-meta, .agent-sub {
+  color: var(--fg-faint);
+  font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.agent-meta { font-family: var(--mono); font-size: 11px; }
+.agent-sub { margin-top: 1px; }
+.agent-age {
+  font-family: var(--mono); font-size: 11px; color: var(--fg-faint);
+  align-self: center; white-space: nowrap;
+}
+.agent-flag { color: var(--warn); font-family: var(--mono); font-size: 11px; }
+.agent-focus { color: var(--accent); }
+.agents-empty, .agents-more { font-size: 12px; color: var(--fg-faint); }
+.agents-more { margin-top: 6px; }
 
 /* ---------- state pills ---------- */
 .pills { display: flex; gap: 8px; }
@@ -330,6 +424,17 @@ kbd {
         <div id="pill-speaking" class="pill">speaking</div>
       </div>
       <div class="hint">Hold <kbd>Space</kbd> to talk · <kbd>Esc</kbd> to shut him up.</div>
+    </div>
+
+    <div class="card">
+      <h2 class="head">
+        <span>Agents</span>
+        <span id="agents-summary" class="agents-summary"></span>
+        <button id="agents-refresh" class="iconbtn" type="button"
+                title="Refresh now" aria-label="Refresh the agent overview">&#x21bb;</button>
+      </h2>
+      <div id="agents" aria-label="Agents running on this machine"></div>
+      <div class="hint">Click a row to address it in the composer.</div>
     </div>
 
     <div class="card">

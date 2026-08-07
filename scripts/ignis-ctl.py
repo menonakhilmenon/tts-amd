@@ -37,6 +37,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ignis_agents  # the one shared reader for the registry + job records
 import ignis_memory  # working/long-term/archival memory (see its docstring)
 import ignis_noise   # the one shared media/hallucination heuristic
 
@@ -887,29 +888,18 @@ def speak(text, summarize=False, ttl=None):
 
 # ----------------------------------------------------------- registry & jobs
 
+# The readers themselves live in ignis_agents so the browser front-end reads
+# these directories through the same code (it builds a data view of what this
+# module turns into prose). The directories stay OURS to name: IGNIS_AGENTS_DIR
+# is resolved here, at import, and passed in — a sandboxed validation run must
+# not depend on when the shared module happened to be imported.
+
 def load_registry():
-    out = []
-    if os.path.isdir(REG_DIR):
-        for f in os.listdir(REG_DIR):
-            if f.endswith(".json"):
-                try:
-                    out.append(json.load(open(os.path.join(REG_DIR, f))))
-                except Exception:
-                    pass
-    return out
+    return ignis_agents.load_registry(REG_DIR)
 
 
 def load_jobs():
-    out = []
-    if os.path.isdir(JOBS_DIR):
-        for f in os.listdir(JOBS_DIR):
-            if re.fullmatch(r"job-\d+\.json", f):
-                try:
-                    out.append(json.load(open(os.path.join(JOBS_DIR, f))))
-                except Exception:
-                    pass
-    out.sort(key=lambda j: j.get("updated", j.get("started", 0)), reverse=True)
-    return out
+    return ignis_agents.load_jobs(JOBS_DIR)
 
 
 def job_path(jid):
