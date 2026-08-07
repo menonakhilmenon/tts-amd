@@ -64,7 +64,9 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | `{"t":"text","body":"…"}` | Typed command — skips STT, goes straight to the controller |
 | `{"t":"confirm","id":"…"}` | Button confirmation of a pending elevation/undo |
 | `{"t":"agents"}` | Refresh the agent overview now (§3.1). Answered from the last snapshot immediately; a changed one follows if the re-read finds anything |
-| `{"t":"agent-op","op":"…","kind":"…","id":"…","label":"…","confirm":"…"}` | Act on one row of the agent overview (§3.2). `confirm` is omitted on the first click |
+| `{"t":"agent-op","op":"…","kind":"…","id":"…","label":"…","confirm":"…"}` | Act on one row of the agent overview (§3.2). **An alias over `op` since 2026-08-07**, kept for one release |
+| `{"t":"op","rid":"…","op":"…","args":{…},"confirm":"…"}` | Execute one op of the command layer (§3.3). `rid` is required; `confirm` is omitted on the first click |
+| `{"t":"ops"}` | Ask for the capability list — every op this page may invoke, generated from the registry (§3.3) |
 | `{"t":"cancel"}` | Barge-in / "be quiet" — stop speaking now |
 | `{"t":"ping"}` | Heartbeat |
 
@@ -81,6 +83,8 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | `{"t":"pending","id":"…","kind":"elevation"\|"undo","summary":"…"}` | Show a confirm button |
 | `{"t":"agents",…}` | The agent overview — what is running on this machine (§3.1) |
 | `{"t":"agent-confirm","id":"…","op":"…","kind":"…","target":"…","summary":"…","ttl":20}` | A row action needs confirming before it will run (§3.2) |
+| `{"t":"op-result","rid":"…","ok":bool,"op":"…","data"\|"error":{…},"confirm":{…}}` | The result of one `op` (§3.3). **Every** refusal arrives this way, never as `error` |
+| `{"t":"ops","catalog":{…}}` | The capability list: every op, its argument schema, confirm class and TTL (§3.3) |
 | `{"t":"log","level":"info"\|"warn"\|"error","msg":"…"}` | Surface in the UI log |
 | `{"t":"error","msg":"…"}` | Something failed |
 | `{"t":"pong"}` | Heartbeat reply |
@@ -169,11 +173,36 @@ while looking at the board.
 
 | `op` | Target | Confirmed | Runs |
 | --- | --- | --- | --- |
-| `private-on` | session | no | `agent-registry.sh private <kind> <id> on` |
-| `private-off` | session | **yes** | `agent-registry.sh private <kind> <id> off` |
-| `dismiss` | session | **yes** | `agent-registry.sh retire <kind> <id>` |
-| `focus` | job (`kind:"job"`) | no | `ignis-ctl.py focus-job <id>` |
-| `stop` | job (`kind:"job"`) | **yes** | `ignis-ctl.py stop-job-id <id>` |
+| `private-on` | session | no | `session.private {"on": true}` |
+| `private-off` | session | **yes** (the op) | `session.private {"on": false}` |
+| `dismiss` | session | **yes** (the op) | `session.dismiss` |
+| `focus` | job (`kind:"job"`) | no | `job.focus` |
+| `stop` | job (`kind:"job"`) | **yes** (the board) | `job.stop` |
+
+> **Since 2026-08-07 this message is an alias over §3.3's `{"t":"op"}`** and
+> is kept for one release, until the page sends ops directly. The "Runs"
+> column used to name a subprocess — `agent-registry.sh` for the session ops,
+> `ignis-ctl.py stop-job-id`/`focus-job` for the job ones — and now names an
+> op that runs **in this process**, because `scripts/ignis_ops.py` is
+> stdlib-only and this server can import it. What the page can see is
+> unchanged: the same `agent-confirm`, the same two `error` sentences, the
+> same lines in the log.
+>
+> Two things did change and both are deliberate. **The confirmation store is
+> the op layer's**, on disk under `<agents-dir>/confirm/`, so a server restart
+> no longer disarms every confirmation the user is holding and the CLI and the
+> server agree about what is armed. And **a row action is now type-checked
+> against its target**: a job op requires `kind:"job"` and a numeric id, and a
+> session op refuses `kind:"job"` outright. It used not to, so
+> `{"op":"private-on","kind":"job","id":"42"}` wrote a privacy mark named
+> `job-42` — marking nothing, and unmarkable afterwards. Neither session op
+> looks its target up, so nothing downstream could have caught it.
+>
+> Which direction is gated is no longer this message's decision. `private-off`
+> and `dismiss` ask because their **ops** ask (`docs/command-protocol.md`
+> §2.13, §2.14); `stop` asks because the **board** asks — `job.stop` is
+> `confirm:"none"` at the op layer so that a spoken "stop task three" still
+> needs no click, and the server arms the token for the row itself (§2.9).
 
 Two rules shape the design.
 
@@ -217,6 +246,100 @@ Every op runs as a subprocess in a thread pool (nothing blocking on the event
 loop), broadcasts its outcome as a `log` message to every open page, and wakes
 the overview watcher so the board reflects it immediately rather than up to a
 poll tick later.
+
+### 3.3 The command layer on the wire
+
+`{"t":"op"}` is how the page executes anything. It is the transport
+`docs/command-protocol.md` §4.2 specifies; that document is the authority on
+the ops themselves — their arguments, their result fields, their confirm
+classes and their guards — and this section covers only what happens on this
+socket.
+
+```jsonc
+// client -> server
+{"t": "op", "rid": "c17", "op": "job.stop", "args": {"job_id": 42},
+ "confirm": "job.stop:1f0c…"}          // omitted on the first click
+
+// server -> client
+{"t": "op-result", "rid": "c17", "ok": true, "op": "job.stop",
+ "data": {"job_id": 42, "name": "Locke", "was": "running", "now": "stopped"}}
+
+{"t": "op-result", "rid": "c17", "ok": false, "op": "session.dismiss",
+ "error": {"code": "needs_confirm", "message": "session.dismiss needs a click"},
+ "confirm": {"id": "session.dismiss:8ab3…", "ttl": 20, "expires": 1786106429,
+             "summary": {"session": {"kind": "claude", "id": "…"}}}}
+```
+
+**This message is the point of the whole refactor.** Clicking a job row used
+to compose the English sentence `tell Locke to ` and ship it back through the
+clarifier and the router so the server could recover an integer the page
+already had (`web/app.js:727`). A click carries an exact identity; an op is
+how it stays one.
+
+- **`rid` is required**, is echoed verbatim, and is never interpreted. With
+  twenty ops and a page that can fire several, a result has to say which
+  request it answers. A message without a string `rid` is answered with an
+  `op-result` carrying `rid: null` and `bad_args` — answered rather than
+  dropped, so a page with a bug in its correlation ids finds out from the
+  server instead of waiting for a reply that is never coming.
+- **Every refusal is an `op-result`,** carrying `docs/command-protocol.md`
+  §1.1's envelope: `ok`, `op`, and exactly one of `data`/`error`. Unknown op,
+  malformed arguments, a stale token — all of them. A page that has to parse
+  two shapes to learn what happened will eventually parse only one of them,
+  and `{"t":"error"}` stays what it was: something went wrong that no request
+  asked about.
+- **The result goes to the requesting session.** A mutating op that actually
+  ran also broadcasts a `{"t":"log"}` line to every open page and wakes the
+  overview watcher, so another tab sees that the board moved rather than
+  waiting out a poll tick. An op stopped by the confirmation gate broadcasts
+  nothing, because nothing happened.
+- **Ops execute in this process, in a thread pool, never on the event loop.**
+  Ops shell out (`agent-registry.sh`, `git`, `systemd-run`, `hush.sh`) and ops
+  write files; §5's critical note is why nothing blocking may sit on that
+  thread. A **mutating** op takes `cmd_lock`, so a stop cannot execute while a
+  dispatch is still being routed by the model; a **read-only** op does not, or
+  the board's refresh would queue behind a four-second LLM call.
+- **`ctx.caller` is `"ui"` and is now true.** Until this transport existed the
+  board reached its verbs by spawning `ignis-ctl.py`, so every row action was
+  recorded as `cli` however it had arrived.
+
+**Confirmations.** A `confirm:"token"` op sent without one changes nothing:
+the server arms a record and answers `needs_confirm` with a `confirm` block.
+Sending the op again — same op, same args, plus `confirm: "<id>"` — is what
+executes it. There is **one** store, on disk under `<agents-dir>/confirm/`,
+shared with the CLI and surviving a server restart.
+
+- The token is derived from the request (`docs/command-protocol.md` §3.3), so
+  it binds the op to its arguments for free. A token armed for task 7 cannot
+  stop task 4 and cannot execute a different op at all.
+- A mismatch is refused **without consuming the record**, so a stale click
+  cannot disarm a confirmation the user is still holding. Redeeming consumes;
+  expiry consumes and says `expired`, which is not the same answer as
+  `nothing_pending`.
+- Redeeming is **re-executing the op with its token**. `confirm.redeem` exists
+  for a caller holding only an id, but the page must not reach for it to
+  redeem an op it can name: the re-execute branch is the only one that hands
+  an op body the record's captured state, which is the only thing that can
+  grant `perm:"full"` (`docs/command-protocol.md` §5.4).
+- `job.stop` is `confirm:"none"` at the op layer and gated **by this server**
+  for the board's benefit (§2.9), with a 20 s TTL. It arms a real record in
+  the same store — not a private one.
+- A `confirm` supplied for an op that nothing gates is a `mismatch`, not a
+  silently ignored field. It grants nothing either way; the point is that the
+  answer is true.
+
+**`{"t":"ops"}`** answers with the catalogue — every op a UI caller may
+invoke, with its argument schema, confirm class, TTL, `confirm_when` label and
+one-line description, generated from the registry rather than maintained here.
+That is what the page's controls are built from; it is the same filter that
+keeps `confirm.redeem` out of the router's view.
+
+**One gap, stated rather than papered over.** `speech.cancel` is in the
+catalogue and invoking it as an op runs `hush.sh` — the **local** speech path.
+It does not cancel this server's speech queue or its SNAC connection, which
+are cancelled in-process by `{"t":"cancel"}` (§7). For barge-in the page must
+send `{"t":"cancel"}`; `docs/command-protocol.md` §2.16 is the long version of
+why these are not the same thing and must not be unified without re-reading §7.
 
 Windows and caps live in `ignis_agents.py`: ended jobs stay listed for an hour,
 sessions for 4 h (`needs_input`) / 8 h (`running`) / 2 h (`idle`), 12 rows each,

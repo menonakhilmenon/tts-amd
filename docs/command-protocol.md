@@ -8,20 +8,26 @@ component only.** Rationale and the five-phase plan are in
 `docs/command-layer.md`; this is the thing Phase 1 implements and Phases 2–4
 consume.
 
-Status: **Phases 1 and 2 complete, 2026-08-07.** All twenty ops in §2 are
+Status: **Phases 1, 2 and 3a complete, 2026-08-07.** All twenty ops in §2 are
 implemented in `scripts/ignis_ops.py` and the `do_*` functions are wrappers
 over them; the `file:line` references describe the code each op was extracted
 from, at the commit this was written against (`eab5b3d`), and are history
 rather than navigation wherever a phase has since moved the body. Phase 2
 added the CLI transport — `op`, `ops` and `plan` on `ignis-ctl.py` (§4.1) —
 so `confirm.redeem` now has a caller, and `ignis-ctl.py`'s help is generated
-from the registry rather than written down (§6).
+from the registry rather than written down (§6). Phase 3a added the
+WebSocket transport (§4.2): `{"t":"op"}` / `{"t":"op-result"}` on
+`ignis-web.py`, the board's five row actions migrated onto ops with
+`{"t":"agent-op"}` kept as an alias for one release, and the in-memory row
+confirm store deleted in favour of this document's.
 
-**Not yet built:** the other two transports and the resolver layer. There is
-no `{"t":"op"}` WebSocket message (Phase 3), so the page still redeems through
-the legacy `pending.json` singleton, and no `bind()` (Phase 4), which is why
-`plan` is honestly partial (§4.1). Where §4.2 describes a transport, it
-describes the target.
+**Not yet built:** the page's own controls and the resolver layer. Phase 3b
+is what makes `web/app.js` send `{"t":"op"}` instead of the alias, and it is
+what retires the legacy `pending.json` singleton — the elevation button still
+redeems through `do_confirm_id`, so `set_pending`, `pending_token`,
+`_confirm_undo` and `read_pending` all stay until the UI that uses them is
+replaced (§2.20). `bind()` is Phase 4, which is why `plan` is honestly
+partial (§4.1).
 
 ---
 
@@ -296,7 +302,10 @@ It is not, in either direction, and Phase 1b implemented **unconditional**
   `do_focus_id` pass `"cli"` even when the board pressed them, because the
   board reaches them by spawning the controller. A voice caller is only
   honestly distinguishable once the page calls `execute()` in its own
-  process, which is Phase 3/4.
+  process — which **Phase 3a did**: the board's row actions run inside
+  `ignis-web.py` now and `ctx.caller` is genuinely `"ui"`. Narrowing
+  `set_focus` on the strength of it is still a deliberate later decision
+  taken on its own evidence, and still not this phase's.
 - Gating it now would *remove* a side effect the CLI has today:
   `ignis-ctl.py diff` and `ignis-ctl.py read` both move focus, and
   `validate-ignis.sh` deletes `focus.json` after its diff block precisely
@@ -413,8 +422,9 @@ fallback. **All of it is `bind()`.** The op layer has two ops, `job.send` and
 
 `confirm="none"` looks like a regression against `docs/web-protocol.md` §3.2,
 where the board's `stop` is gated. It is not: that gate is a **UI** property
-("the row leaves the board either way"), and the row keeps it by arming the
-token itself in Phase 3. Making it an op-level `token` would mean a spoken
+("the row leaves the board either way"), and the row keeps it — Phase 3a has
+the server arm the token itself (`UI_CONFIRM_OPS` in `ignis-web.py`), in this
+document's store, with the row's own 20 s TTL. Making it an op-level `token` would mean a spoken
 "stop task three" also needed a click, which is a behaviour change nobody
 asked for. **Where a confirm class differs between callers, the op holds the
 weaker one and the UI arms explicitly.** `session.dismiss` and
@@ -469,8 +479,11 @@ verbatim — see §2.20.
 `_confirm_undo` (`ignis-ctl.py:1276`) still reads `pending.json`, because the
 page's Confirm button still redeems through `do_confirm_id`. `do_undo`
 therefore writes *both* records — the op's confirm record and the legacy
-singleton — and the two must stay consistent until Phase 3 deletes the
+singleton — and the two must stay consistent until **Phase 3b** deletes the
 singleton, `set_pending`, `pending_token` and `_confirm_undo` together.
+Phase 3a did not: the page's Confirm button is still the only caller of
+`do_confirm_id`, and deleting a store while its one consumer still reads it
+is how an armed elevation stops being redeemable at all.
 
 ### 2.12 `session.send`
 
@@ -634,31 +647,44 @@ consume, one expiry check, and one place where `captured` reaches a body. Two
 redeem routes with two copies of that logic is how one of them silently stops
 granting what it should — see §5.4, which is the bug this phase found.
 
-**Two stores, until Phase 3.** `do_dispatch`, `do_send` and `do_undo` write
+**Two stores, until Phase 3b.** `do_dispatch`, `do_send` and `do_undo` write
 the legacy `pending.json` *as well as* arming an op token, because the page's
 Confirm button still redeems through `do_confirm_id` and `read_pending`
-renders from that file. `confirm.redeem` has no caller yet; Phase 3 wires the
-page to it and deletes `set_pending`, `pending_token`, `pending_elevation`'s
-file, `_confirm_undo` and `do_confirm_id` together. Until then both records
-are armed for the same request and must stay consistent — the legacy one
-carries the untracked list `_confirm_undo` deletes from.
+renders from that file. Phase 3a wired the *row* half onto this store and
+left the elevation button exactly where it was, deliberately: the button is
+UI, replacing it is Phase 3b, and deleting `pending.json` before then would
+leave an armed elevation with no route that could redeem it. `confirm.redeem`
+has had a CLI caller since Phase 2. Until Phase 3b both records are armed for
+the same request and must stay consistent — the legacy one carries the
+untracked list `_confirm_undo` deletes from.
+
+Note which redeem route the page must take when it gets there.
+`{"t":"op", …, "confirm": …}` — re-executing the op with its token — is the
+one that reaches an op body with `captured`, and therefore the only one that
+can grant `perm: "full"` (§5.4). `confirm.redeem` is for a caller holding an
+id and nothing else. A page that "simplified" its elevation button onto
+`confirm.redeem` would find every confirmed elevation quietly running with
+`edits`.
 
 ---
 
 ## 3. Confirmation, unified
 
-Today there are **two** mechanisms and **one** refusal:
+There were **two** mechanisms and **one** refusal. Phase 3a collapsed the
+second into this document's store; the first survives only because the UI
+that redeems through it does:
 
 | | Elevation / undo | Row actions |
 | --- | --- | --- |
-| Store | `pending.json` on disk, singleton (`ignis-ctl.py:1186`) | `hub.agent_confirms`, in memory (`ignis-web.py:1363`) |
-| Id | content-derived `kind:job_id:expires` (`:1202-1219`) | random `uuid4().hex[:12]` (`ignis-web.py:1362`) |
-| Binding | the id changes with the record, so a stale click cannot confirm a newer request | explicit `(op, kind, id)` tuple compare |
-| TTL | 120 s | 20 s |
-| Survives a server restart | yes | **no** |
-| Redeem route | `ignis-ctl.py confirm-id <id>` | `{"t":"agent-op", …, "confirm": …}` |
+| Store | `pending.json` on disk, singleton (`ignis-ctl.py:1186`) — **still live**, and Phase 3b's to delete | ~~`hub.agent_confirms`, in memory~~ → **`<agents-dir>/confirm/`, §3.2** |
+| Id | content-derived `kind:job_id:expires` (`:1202-1219`) | ~~random `uuid4().hex[:12]`~~ → derived, §3.3 |
+| Binding | the id changes with the record, so a stale click cannot confirm a newer request | ~~explicit `(op, kind, id)` tuple compare~~ → falls out of the derivation |
+| TTL | 120 s | 20 s, unchanged |
+| Survives a server restart | yes | ~~**no**~~ → yes |
+| Redeem route | `ignis-ctl.py confirm-id <id>` | `{"t":"op", …, "confirm": …}`, and the `agent-op` alias over it |
 
-They collapse into one property on the op plus one store.
+The row half is done. What is left is one legacy singleton with one caller —
+the page's Confirm button — and it goes when that button does.
 
 ### 3.1 Arming
 
@@ -673,10 +699,12 @@ body**. It writes a confirm record and returns:
 
 `summary` is **structured** — the fields the UI and `phrase()` need to say what
 is about to happen (`{"job_id":3,"name":"Rydia","total":7,"modified":5,
-"untracked":2}`), not a sentence. `docs/web-protocol.md:83`'s `agent-confirm`
-sends a rendered `summary` string today; Phase 3 renders it from these fields
-instead, so the same record can be phrased by the page in English and by the
-voice path in Ignis's voice.
+"untracked":2}`), not a sentence. `docs/web-protocol.md`'s `agent-confirm`
+still sends a rendered `summary` string, composed by `ignis-web.py` from the
+row's own label so the page renders byte-identically to before; the
+structured `summary` rides in the `op-result` beside it. Phase 3b drops the
+rendered one, so the same record can be phrased by the page in English and by
+the voice path in Ignis's voice.
 
 Arming is otherwise side-effect free, with the one documented exception in
 §2.7: an elevated `job.dispatch` reserves its job id and writes the record.
@@ -714,8 +742,9 @@ token the caller quotes stays exactly as derived (§3.3):
   directory's, not the hash's. What the derivation defends against is a
   *stale* or *substituted* token, and it does that completely.
 - On disk, not in memory, so the CLI and the server agree and so a web-server
-  restart does not silently disarm a confirmation the user is holding —
-  today's `hub.agent_confirms` loses them all.
+  restart does not silently disarm a confirmation the user is holding — the
+  in-memory `hub.agent_confirms` this replaced lost them all, every restart.
+  Row confirmations moved here in Phase 3a.
 - **Many, not one.** `set_pending()` overwrites (`:1186-1189`), so arming a
   second elevation silently discards the first; the board can legitimately
   have several rows armed at once. Keyed by id, each with its own expiry.
@@ -874,7 +903,10 @@ validation suites shell out to them.
 
 ### 4.2 WebSocket — `ignis-web.py`
 
-Added to `docs/web-protocol.md` §3 in Phase 3. Client → server:
+**Built in Phase 3a, 2026-08-07.** The wire contract is
+`docs/web-protocol.md` §3.3, which is where a change to it goes first; this
+section states the decisions the transport had to make and what they were.
+Client → server:
 
 ```jsonc
 {"t": "op", "rid": "c17", "op": "job.stop", "args": {"job_id": 42},
@@ -896,21 +928,58 @@ Server → client:
 - **`rid` is new and required.** `agent-op` has no correlation id because
   there were five ops and one at a time; with twenty ops and a page that can
   fire several, a result has to say which request it answers. The server
-  echoes it verbatim and never interprets it.
+  echoes it verbatim and never interprets it. A message without a string
+  `rid` is **answered** — an `op-result` with `rid: null` and `bad_args` —
+  rather than dropped, so a page with a bug in its correlation ids finds out
+  instead of waiting for a reply that is never coming.
 - The result goes to the **requesting session**; the `{"t":"log"}` broadcast
-  and the `wake_agents()` nudge that every row action does today
-  (`ignis-web.py:1342-1345`) stay, so other tabs still see that the board
-  moved.
+  and the `wake_agents()` nudge that every row action does stay, so other
+  tabs still see that the board moved. Neither happens for an op the
+  confirmation gate stopped: nothing changed, so there is nothing to tell
+  anyone about.
 - `{"t":"agent-op"}` and `{"t":"confirm"}` remain as aliases for one release
-  (`docs/web-protocol.md` §3.2 keeps its table until Phase 5).
-- Ops run in a thread pool, never on the event loop
-  (`docs/web-protocol.md:310-313`). Note that row actions today run in
-  `AUX_POOL` (`ignis-web.py:1339`) despite the docstring claiming `CTL_POOL`
-  (`:1304`), and — unlike `run_command`/`run_confirm` — take **no**
-  `cmd_lock`. Phase 3 decides that deliberately: an op that mutates should
-  share `cmd_lock` with the controller so a stop cannot interleave with a
-  dispatch that is still routing; a read-only op should not, or the board's
-  refresh would queue behind a four-second model call.
+  (`docs/web-protocol.md` §3.2 keeps its table until Phase 5). `agent-op` is
+  now a pure translation — `(op, kind, id)` to `(op, args)` — over the same
+  `run_op`, and it is where the target **type** check landed: a job op
+  requires `kind:"job"`, a session op refuses it (§5.3, drift #23).
+- **Ops run in a thread pool, never on the event loop**
+  (`docs/web-protocol.md:310-313`), and in **their own** pool. Row actions ran
+  in `AUX_POOL` despite the docstring claiming `CTL_POOL` (drift #21), and
+  `AUX_POOL` can be sitting in a 90 s SNAC cold start — a board refresh that
+  queued behind the speech daemon starting up looks like a hang. `CTL_POOL`
+  is the controller's. So: `OPS_POOL`, for every op including the reads,
+  because `ignis_agents`' readers walk a directory of small files on an ntfs3
+  disk.
+- **A mutating op takes `cmd_lock`; a read-only one does not.** This section
+  left the decision to Phase 3 and it went as written: a stop must not
+  execute while a dispatch is still being routed, and a board refresh must
+  not queue behind a four-second model call. It closes drift #21's second
+  half — row actions have never taken the lock at all.
+- **`ctx.caller` is `"ui"`, and it is now true.** The ops execute in this
+  process because `ignis_ops` is stdlib-only and the venv python can import
+  it. Every phase until now recorded a button press as `cli`, because the
+  board reached its verbs by spawning the controller (§2.4). Two process
+  spawns per click go with it.
+- **A `confirm` supplied for an op that nothing gates is a `mismatch`.**
+  `execute()` ignores the argument in that case, which is right for the CLI
+  (`--confirm` on an ungated op is a typo) and wrong on a wire where the
+  sender believes it is redeeming something: the op would run, answer `ok`,
+  and leave the token it named still armed. It grants nothing — the op was
+  reachable without a token — so this is about the answer being true.
+  Refused without consuming, like every other mismatch.
+- **`speech.cancel` is reachable here and is not barge-in.** It runs
+  `hush.sh`, the local path; the server's own queue and SNAC connection are
+  cancelled in-process by `{"t":"cancel"}`. §2.16 is the long version. The
+  page must not reach for the op, and the op is not filtered out of the
+  catalogue either — narrowing the generated list by hand is the drift the
+  registry exists to delete.
+
+One message beyond the two above: **`{"t":"ops"}`** → `{"t":"ops","catalog":
+{…}}`, the `catalog("ui")` view. §1.4 already names "the page's capability
+list" as a consumer of the registry and this is the route it takes; without
+it Phase 3b would have to hard-code twenty argument schemas into `app.js`,
+which is the maintained-not-generated failure this whole layer exists to
+avoid.
 
 ### 4.3 `POST /op` — deferred
 
@@ -951,7 +1020,7 @@ first — is wrong in both directions:
 | --- | --- | --- |
 | `session.read`, `session.send` | **yes** — `Err("private_session")` | These are the acts the mark exists to prevent |
 | `session.private` | **no** | It is the op that must work *on* a marked session. Guarding it would make a mark permanent — you could turn privacy on and never off |
-| `session.dismiss` | **no** | There is no such check today (`ignis-web.py:_run_agent_op`), and adding one is a behaviour change, not a refactor. A private session is still the user's own row to clear off their own board |
+| `session.dismiss` | **no** | The board has never made one (`ignis-web.py`'s row actions, before and after Phase 3a), and adding one is a behaviour change, not a refactor. A private session is still the user's own row to clear off their own board |
 
 `status.facts` filters silently instead (§2.1). It is checked in seven places
 today — `do_send` `:1484`, `do_read` `:1528`, `send_to_session` `:1161`,
@@ -1041,11 +1110,13 @@ Phase 1c found it wrong in a way that had already cost the elevation:
   need `if rec["op"] in ("job.dispatch", "job.send")` hard-coded into the
   generic redeem route — the cross-op knowledge this layer exists to delete.
 - **`captured` is the stronger gate anyway.** `elevated: true` in the args is
-  *not* sufficient to reach the branch, because the `ctx.confirmed` escape
-  hatch (§1.4, `Ctx`) also skips the confirm rule; `captured` is populated
-  only from a record `take()` has just redeemed. An op invoked with
-  `ctx.confirmed` and `elevated: true` therefore spawns with `edits`. It
-  fails safe, and safe is down.
+  *not* sufficient to reach the branch: `captured` is populated only from a
+  record `take()` has just redeemed, so an elevated call arriving by any
+  other route spawns with `edits`. It fails safe, and safe is down. This was
+  written when `Ctx` carried a `confirmed` escape hatch that skipped the
+  confirm rule outright; Phase 3a deleted the flag along with the in-memory
+  store that needed it, and the invariant is unchanged — it never depended on
+  the flag being absent, only on `captured` being unforgeable.
 
 The invariant is unchanged and is now enforced structurally rather than by
 where the line happens to sit: **no `perm: "full"` without a redeemed
@@ -1110,13 +1181,18 @@ the docstring, `docs/scripts-reference.md`'s subcommand table and this file's
 | 18 | `AGENTS.md` says of the board "Clicking a row addresses it in the composer … the panel never acts on its own" — five row actions shipped the same day (`AGENT_OPS`) | `AGENTS.md:171-172` vs `ignis-web.py:1284-1290` | ✗ — doc fix |
 | 19 | `AGENTS.md`'s voice-command table has no row for `confirm`, `focus`, or the board's private/dismiss actions | `AGENTS.md:107-121` | ✓ — the table is generatable from `speech=` |
 | 20 | `docs/web-protocol.md` cites `ignis-ctl.py:852` as the `--force` speaker; `speak()` is at `:904-921` (`--force` at `:912`) and `speak_bg()` at `:615-627`. Stale line reference | `docs/web-protocol.md:361` | ✗ — doc fix |
-| 21 | `_run_agent_op`'s docstring says "Runs in CTL_POOL"; it is submitted to `AUX_POOL`, and unlike `run_command`/`run_confirm` it takes no `cmd_lock` — so a row action can execute while a command is still routing | `ignis-web.py:1304` vs `:1339`, `:1405`, `:1437` | ✓ — §4.2 makes the pool and the lock a stated property of the op |
+| 21 | `_run_agent_op`'s docstring says "Runs in CTL_POOL"; it is submitted to `AUX_POOL`, and unlike `run_command`/`run_confirm` it takes no `cmd_lock` — so a row action can execute while a command is still routing | `ignis-web.py:1304` vs `:1339`, `:1405`, `:1437` | **closed (Phase 3a)** — `OPS_POOL` (neither of the two it was confused between, and for a stated reason), and `cmd_lock` iff the op mutates. `_run_agent_op` is gone |
 | 22 | `ROUTER_SCHEMA`'s `setting` enum admits `"cancel"`, which `do_voicemode` will happily pass to the `voicemode` script; the exit status is never checked and the reply is chosen by `setting != "on"`, so a failed call reports "the agents are muted" | `ignis-ctl.py:190-191`, `:2036-2040` | ✓ — §2.15 |
-| 23 | `on_text` validates the op name and the shape of `kind`/`id` but never that the op suits the target **type**: `private-on` on `kind:"job"` writes a mark named `job-42` | `ignis-web.py:1913-1923` | ✓ — §5.3 |
-| 24 | The confirm-token derivation exists twice, by hand: `pending_token()` and `read_pending()`. `validate-ignis.sh` (`pending-id-agrees`) exists solely to catch them drifting | `ignis-ctl.py:1202-1219` vs `ignis-web.py:1183-1184` | ✓ — §3.3 leaves one derivation and deletes the test's reason to exist |
+| 23 | `on_text` validates the op name and the shape of `kind`/`id` but never that the op suits the target **type**: `private-on` on `kind:"job"` writes a mark named `job-42` | `ignis-web.py:1913-1923` | **closed (Phase 3a)** — twice: the alias declares each row action's target type, and `ignis_ops`' `session` coercion refuses `kind == "job"` for every transport. `ops-job-is-not-a-session` pins the second |
+| 24 | The confirm-token derivation exists twice, by hand: `pending_token()` and `read_pending()`. `validate-ignis.sh` (`pending-id-agrees`) exists solely to catch them drifting | `ignis-ctl.py:1202-1219` vs `ignis-web.py:1183-1184` | ✗ — **still open after Phase 3a**, and it is the legacy singleton's, not the row store's. Both hand-rolled derivations serve `pending.json` and the elevation button that reads it; they go with it, in Phase 3b. The row half now has exactly one derivation (`ignis_ops.confirm_id`) |
 
 **24 items.** Seventeen are mechanically fixed by generating the catalogue;
 six are documentation edits that Phase 5 makes.
+
+**Phase 3a closed two more**, #21 and #23 — the two the row actions carried.
+Five remain: #12, #14, #19 and #22 are documentation or Phase 5's
+regeneration, and #24 is Phase 3b's, because it belongs to the legacy
+`pending.json` store rather than to anything this phase touched.
 
 **Phase 2 closed ten of them** — #1 through #11 except #10's sibling rows, i.e.
 every row whose fix was "the help stops being written by hand": #1-#9 (the
@@ -1125,7 +1201,7 @@ docstring), #10 (the intent list) and #11 (the unreadable `--elevated`).
 every intent, and that the drifting line is not back; `ops-catalog-roundtrips`
 asserts the catalogue those lists come from. Seven remain for the catalogue to
 fix — #12, #14, #19, #21, #22, #23, #24 — and all seven are Phase 3's or Phase
-5's, not this file's.
+5's, not this file's. (#21 and #23 are now closed; see above.)
 #13 and #17 should not wait for Phase 5: both describe safety behaviour that no
 longer exists, and #13 documents a confidence gate whose deliberate absence is
 the whole of §3.4.

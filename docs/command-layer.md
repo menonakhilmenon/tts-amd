@@ -317,16 +317,35 @@ superseded by a better one is just a test.
 
 ### Phase 3 — the page onto ops
 
-`{"t":"op"}` / `{"t":"op-result"}`; migrate the five `agent-op` actions onto it
-(keep `agent-op` as an alias for one release); update `docs/web-protocol.md`
-§3.2. Then the UI gets what it could not have before: per-row **send / read /
+Split in two on contact, and the split is worth keeping: **3a is the server,
+3b is the page**, and 3a is shippable on its own because the old messages keep
+working unchanged.
+
+**Phase 3a — built 2026-08-07.** `{"t":"op"}` / `{"t":"op-result"}` on the
+WebSocket, the five `agent-op` actions migrated onto ops with `agent-op` kept
+as an alias, `docs/web-protocol.md` §3.2 amended and §3.3 added. The ops
+execute **in `ignis-web.py`'s own process** — `ignis_ops` is stdlib-only, so
+the venv python imports the same file the controller does — which is what
+makes `ctx.caller == "ui"` true for the first time, and what removes two
+process spawns from every click. The in-memory row confirm store
+(`hub.agent_confirms`) and the `Ctx.confirmed` escape hatch it forced into
+existence are both gone; row confirmations are the op layer's on-disk
+records, so a server restart no longer disarms one the user is holding.
+The legacy `pending.json` singleton stays, because the elevation button that
+redeems through it is UI and therefore 3b's.
+
+**Phase 3b — not built.** The page's own controls, which are what this layer
+was built to make possible: per-row **send / read /
 diff / stop / undo**, a dispatch form (agent · project · instruction ·
 elevated), a reminders panel, a voicemode toggle, a projects list. The
 composer stays — for chat and for anything not worth a button — but the
 row-prefill hack (`jobAddress`) goes: a row now carries an id into an op.
 
 Confirmations render from the op result (`summary`, `ttl`) instead of from two
-bespoke message types.
+bespoke message types, and the elevation button moves off `pending.json` —
+by re-sending its op with the token, never through `confirm.redeem`, which
+would silently downgrade the grant it exists to make
+(`docs/command-protocol.md` §5.4).
 
 ### Phase 4 — the voice path onto ops
 
