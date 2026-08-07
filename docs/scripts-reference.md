@@ -123,7 +123,7 @@ reminders, undo, projects, voicemode, silence, chat, and confirm.
 | `IGNIS_SMART_MODEL` | `hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M` | The smart local model used for clarification, routing and prose |
 | `IGNIS_SMART_NUM_GPU` | `24` | Ollama `num_gpu` for the smart model |
 | `IGNIS_CLARIFY_MODEL` | `zai-coding-plan/glm-5.1` | Cloud fallback for clarify, status and chat |
-| `IGNIS_CONFIRM_CONF` | `-0.6` | Minimum transcription confidence for a confirmation phrase to clear a pending elevated action |
+| ~~`IGNIS_CONFIRM_CONF`~~ | — | **Removed 2026-08-07.** It set a confidence bar for a spoken "yes" to clear a pending elevated action. Confirmation is now button-only — voice is refused at any confidence — so the knob no longer exists, and re-adding one would be a second, weaker route into `do_confirm_id`. See the `CONFIRMISH` note at `ignis-ctl.py:101`. |
 | `IGNIS_STT_CONF` | unset | This utterance's average log-probability; overrides what is on disk |
 | `IGNIS_STT_COMP` | unset | This utterance's compression ratio |
 | `IGNIS_STT_NO_SPEECH` | unset | This utterance's no-speech probability |

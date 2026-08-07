@@ -168,8 +168,10 @@ Infrastructure:
   (`needs_input` never folded). Readers live once in `scripts/ignis_agents.py`
   (`ignis-ctl.py` delegates to it); the server polls only while a tab is open
   (`IGNIS_WEB_AGENTS_POLL`, 4 s) and broadcasts only on change, so an idle machine
-  costs no traffic. Clicking a row addresses it in the composer ("tell Locke to …")
-  — the panel never acts on its own. Contract: `docs/web-protocol.md` §3.1. Three
+  costs no traffic. Clicking a row addresses it in the composer ("tell Locke to …"),
+  and since 2026-08-07 each row also carries actions (focus/stop on a job,
+  private/dismiss on a session) — the destructive direction confirmed and bound to
+  the op AND the target. Contract: `docs/web-protocol.md` §3.1-3.2. Three
   documented gaps: a demoted (observer) tab in a multi-tab session has no UI state for it;
   a reminder/announcement with no tab open is dropped, not queued; VRAM is not freed on
   last-tab-close. Full contract: `docs/web-protocol.md`. Rationale and design decisions:
@@ -387,9 +389,11 @@ Infrastructure:
   pid, session id, status; sessions are resumable via "tell task N ...".
 - **Permissions** (akhil's policy): dispatched claude jobs run with
   `--permission-mode acceptEdits` (edits autonomous, commands denied). Full
-  permissions require saying "with full permissions" AND answering a spoken
-  confirmation within two minutes (two-step; the pending request lapses
-  otherwise). See `do_confirm` in `scripts/ignis-ctl.py`.
+  permissions require saying "with full permissions" AND pressing **Confirm on
+  the page** within two minutes (two-step; the pending request lapses
+  otherwise). Voice arms; only a click clears. A spoken confirmation is refused
+  at any confidence — see `do_confirm` (the dead end) and `do_confirm_id` (the
+  only executing route) in `scripts/ignis-ctl.py`.
 - Completion/failure of dispatched jobs is announced by the existing Stop
   hook / plugin speech path; failures are spoken by `ignis-job.sh` itself.
 
