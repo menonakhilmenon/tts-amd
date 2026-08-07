@@ -1330,41 +1330,53 @@ def _op_blocking(name, args, confirm, caller="ui"):
     two branches above it here cannot throw at all."""
     ctx = ignis_ops.Ctx(caller=caller, logger=log)
     spec = ignis_ops.REGISTRY.get(name)
-    if spec is not None and name in UI_CONFIRM_OPS:
-        # Bind BEFORE arming, so the dict the token is derived from on the
-        # first click is the same dict it is checked against on the second —
-        # a page that sent {"job_id": "42"} once and {"job_id": 42} the next
-        # time would otherwise arm a token it could never redeem.
-        bound = ignis_ops.coerce_args(name, args)
-        if isinstance(bound, ignis_ops.Err):
-            return ignis_ops.envelope(name, bound)
-        # Only where the op layer is NOT already gating this invocation. If it
-        # ever is, its own token wins and this adds nothing — double-gating is
-        # exactly the bug `Ctx.confirmed` was invented to paper over.
-        if spec.confirm_class(bound) == "none":
-            if confirm:
-                _rec, err = ignis_ops.take(confirm, name, bound)
-                if err is not None:
-                    # Mismatch leaves the record ARMED (ignis_ops.take), so a
-                    # stale click cannot disarm a confirmation the user is
-                    # still holding.
-                    return ignis_ops.envelope(name, err)
-            else:
-                block = ignis_ops.arm(name, bound, ctx, summary=bound,
-                                      ttl=UI_CONFIRM_OPS[name])
-                return ignis_ops.envelope(
-                    name, ignis_ops.Err("needs_confirm",
-                                        "%s needs a click" % name),
-                    {"confirm": block})
-            return ignis_ops.execute(name, bound, ctx)
-    # The ordinary route, and the one that matters: redeeming is RE-EXECUTING
-    # the op with its token. `execute(op, args, confirm=id)` is the only
-    # branch that hands a body the record's `captured` blob, and `captured` is
-    # the only thing that lets job.dispatch/job.send write perm:"full"
-    # (docs/command-protocol.md §5.4). A redeem route that called
-    # `confirm.redeem` here instead would silently downgrade every elevation
-    # the board ever granted — that exact bug already shipped once.
-    return ignis_ops.execute(name, args, ctx, confirm=confirm)
+    if spec is None or not (confirm or name in UI_CONFIRM_OPS):
+        # The ordinary route, and the one that matters: redeeming is
+        # RE-EXECUTING the op with its token. `execute(op, args, confirm=id)`
+        # is the only branch that hands a body the record's `captured` blob,
+        # and `captured` is the only thing that lets job.dispatch/job.send
+        # write perm:"full" (docs/command-protocol.md §5.4). A redeem route
+        # that called `confirm.redeem` here instead would silently downgrade
+        # every elevation the board ever granted — that exact bug has shipped
+        # once already.
+        return ignis_ops.execute(name, args, ctx, confirm=confirm)
+    # Bind BEFORE arming or checking, so the dict a token is derived from on
+    # the first click is the same dict it is checked against on the second — a
+    # page that sent {"job_id": "42"} once and {"job_id": 42} the next time
+    # would otherwise arm a token it could never redeem.
+    bound = ignis_ops.coerce_args(name, args)
+    if isinstance(bound, ignis_ops.Err):
+        return ignis_ops.envelope(name, bound)
+    if spec.confirm_class(bound) != "none":
+        # The op layer gates THIS invocation itself, so arming and redeeming
+        # are execute()'s and nothing here may add a second gate.
+        # Double-gating is precisely the problem `Ctx.confirmed` was invented
+        # to paper over, and it is not coming back.
+        return ignis_ops.execute(name, bound, ctx, confirm=confirm)
+    if name not in UI_CONFIRM_OPS:
+        # A token was supplied for an op that is gated by nobody. Executing it
+        # and ignoring the token is what `execute()` does — right for the CLI,
+        # where `--confirm` on an ungated op is a typo — but wrong on a wire
+        # where the sender believes it is redeeming something. It grants
+        # nothing either way (the op was already reachable without a token),
+        # so this is about the answer being true rather than about privilege:
+        # the token named a different op, and that is a mismatch. Refused
+        # without consuming, so the record it really named stays armed.
+        return ignis_ops.envelope(name, ignis_ops.Err(
+            "mismatch", "that confirmation was for something else",
+            id=confirm, armed_for=None))
+    if confirm:
+        _rec, err = ignis_ops.take(confirm, name, bound)
+        if err is not None:
+            # Mismatch leaves the record ARMED (ignis_ops.take), so a stale
+            # click cannot disarm a confirmation the user is still holding.
+            return ignis_ops.envelope(name, err)
+        return ignis_ops.execute(name, bound, ctx)
+    block = ignis_ops.arm(name, bound, ctx, summary=bound,
+                          ttl=UI_CONFIRM_OPS[name])
+    return ignis_ops.envelope(
+        name, ignis_ops.Err("needs_confirm", "%s needs a click" % name),
+        {"confirm": block})
 
 
 # The four refusals that mean "the confirmation gate stopped this", as
