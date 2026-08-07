@@ -18,6 +18,7 @@ Built-in suites (`--suite NAME`, repeatable, or `all`):
     audio      replay the existing eval clips, assert the transcripts
     ptt        frames outside a PTT window must produce no transcript
     presence   ~/.config/voicemode/enabled tracks the live session set
+    ops        the command layer on the wire: op/op-result, rid, confirms
     rowops     agent-overview row actions: gating, confirm binding, refusals
     security   bad Host / hostile Origin / missing token, HTTP and WS
     bargein    measure flush-to-silence latency, assert no audio after flush
@@ -776,6 +777,193 @@ async def suite_rowops(args, res):
         registry("retire", "claude", sid)
 
 
+async def suite_ops(args, res):
+    """The command layer's WS transport (docs/command-protocol.md §4.2,
+    docs/web-protocol.md §3.3).
+
+    What is worth a standing test here is not "does an op work" —
+    validate-ignis.sh owns that, against the same `execute()` — but the four
+    properties that belong to the TRANSPORT and that a careless refactor
+    would quietly lose: a result is correlated with its request, a refusal is
+    an `op-result` rather than a second message shape, an op the board gates
+    changes nothing until it is confirmed, and the token that gates it is
+    bound to the op AND its arguments.
+
+    Everything runs against the sandboxed IGNIS_AGENTS_DIR that
+    validate-web.sh sets, and against a job record this suite writes there
+    itself. Nothing here dispatches, spawns or signals anything: the fixture
+    job is `status: "done"`, so `job.stop` redeems its token and then
+    truthfully reports `not_running`. That is the point — it proves the
+    redeem ran without asking a process to die for it.
+    """
+    agents_dir = os.environ.get("IGNIS_AGENTS_DIR")
+    if not agents_dir or agents_dir.startswith(os.path.join(REPO, ".voice")):
+        res.add("ops-sandboxed", False,
+                "IGNIS_AGENTS_DIR is unset or live — refusing to write jobs")
+        return
+    res.add("ops-sandboxed", True, agents_dir)
+
+    jid = 90000 + secrets.randbelow(9000)
+    job = {"id": jid, "agent": "claude", "project": "web-eval",
+           "dir": "/tmp", "prompt": "fixture, never runs", "status": "done",
+           "perm": "edits", "name": "Rydia", "started": int(time.time()) - 60,
+           "updated": int(time.time())}
+    os.makedirs(os.path.join(agents_dir, "jobs"), exist_ok=True)
+    with open(os.path.join(agents_dir, "jobs", "job-%d.json" % jid), "w") as fh:
+        json.dump(job, fh)
+
+    cli = await Client(args.base, args.token).connect()
+
+    async def op(rid, name, op_args=None, confirm=None, timeout=20.0):
+        m = {"t": "op", "rid": rid, "op": name, "args": op_args or {}}
+        if confirm:
+            m["confirm"] = confirm
+        await cli.send(m)
+        return await cli.wait(
+            lambda e: e.get("t") == "op-result" and e.get("rid") == rid,
+            timeout, "op-result for %s" % rid)
+
+    try:
+        # -- the envelope and the correlation id --------------------------
+        r = await op("r1", "projects.list")
+        res.add("ops-envelope-round-trip",
+                r.get("ok") is True and r.get("op") == "projects.list"
+                and isinstance(r.get("data"), dict) and "error" not in r,
+                "ok/op/data present, error absent: %s"
+                % json.dumps(r)[:90])
+
+        # Two in flight at once is the reason `rid` exists at all: with
+        # twenty ops and a page that can fire several, a result has to say
+        # which request it answers.
+        await cli.send({"t": "op", "rid": "rA", "op": "projects.list",
+                        "args": {}})
+        await cli.send({"t": "op", "rid": "rB", "op": "status.facts",
+                        "args": {}})
+        a = await cli.wait(lambda e: e.get("rid") == "rA", 20, "rA")
+        b = await cli.wait(lambda e: e.get("rid") == "rB", 20, "rB")
+        res.add("ops-rid-echoed-verbatim",
+                a.get("op") == "projects.list" and b.get("op") == "status.facts",
+                "rA->%s rB->%s" % (a.get("op"), b.get("op")))
+
+        # A refusal is an op-result, never a `{"t":"error"}`. A page that has
+        # to parse two shapes to learn what happened will parse one of them.
+        nerr = len(cli.find("error"))
+        r = await op("r2", "no.such.op")
+        res.add("ops-unknown-op-is-a-result",
+                r.get("ok") is False
+                and r["error"]["code"] == "bad_args"
+                and len(cli.find("error")) == nerr,
+                "code=%s, no {\"t\":\"error\"} raised" % r["error"]["code"])
+
+        await cli.send({"t": "op", "op": "projects.list", "args": {}})
+        r = await cli.wait(
+            lambda e: e.get("t") == "op-result" and e.get("rid") is None,
+            10, "rid-less refusal")
+        res.add("ops-rid-required", r["error"]["code"] == "bad_args",
+                "%s: %s" % (r["error"]["code"], r["error"]["message"]))
+
+        # -- ctx.caller is genuinely "ui" ---------------------------------
+        # The whole point of executing in-process. Until Phase 3 the board
+        # reached its verbs by spawning the controller, so every row action
+        # was logged as "cli" however it arrived.
+        line = ""
+        if args.log:
+            for _ in range(20):
+                try:
+                    with open(args.log) as fh:
+                        hits = [ln for ln in fh
+                                if "op projects.list from ui" in ln]
+                except OSError:
+                    hits = []
+                if hits:
+                    line = hits[-1].strip()
+                    break
+                await asyncio.sleep(0.1)
+        res.add("ops-caller-is-ui", bool(line),
+                line[-70:] if line else "no 'from ui' invocation in the log")
+
+        # -- a job is not a session (drift #23) ---------------------------
+        r = await op("r3", "session.private",
+                     {"session": {"kind": "job", "id": str(jid)},
+                      "on": True})
+        res.add("ops-job-is-not-a-session",
+                r.get("ok") is False and r["error"]["code"] == "bad_args",
+                "%s: %s" % (r["error"]["code"], r["error"]["message"]))
+
+        # -- the board's own gate on job.stop ------------------------------
+        focus = os.path.join(agents_dir, "focus.json")
+        with contextlib.suppress(OSError):
+            os.unlink(focus)
+        r = await op("r4", "job.stop", {"job_id": jid})
+        armed = r.get("confirm") or {}
+        res.add("ops-ui-gated-op-arms-and-does-nothing",
+                r.get("ok") is False
+                and r["error"]["code"] == "needs_confirm"
+                and armed.get("id", "").startswith("job.stop:")
+                and armed.get("ttl") == 20
+                and not os.path.exists(focus),
+                "armed %s ttl=%s; job.stop's own side effect (focus) did not "
+                "happen" % (armed.get("id", "")[:28], armed.get("ttl")))
+
+        # On disk, not in memory: a server restart must not silently disarm a
+        # confirmation the user is holding, which is what the in-memory store
+        # this replaced did to every one of them.
+        cdir = os.path.join(agents_dir, "confirm")
+        recs = os.listdir(cdir) if os.path.isdir(cdir) else []
+        res.add("ops-confirm-record-on-disk", bool(recs),
+                "%s -> %s" % (cdir, ", ".join(recs[:3]) or "nothing"))
+
+        # Bound to the op AND the args. A mismatch is refused WITHOUT
+        # consuming, so a stale click cannot disarm a live confirmation.
+        r = await op("r5", "job.stop", {"job_id": jid + 1}, armed.get("id"))
+        res.add("ops-token-bound-to-args",
+                r["error"]["code"] == "mismatch",
+                "a token armed for task %d refused task %d (%s)"
+                % (jid, jid + 1, r["error"]["code"]))
+        # ...and to the op. `job.focus` is gated by nobody, so this one is
+        # about the answer being true rather than about privilege — the op was
+        # reachable without a token anyway. Executing it and ignoring the
+        # token would tell a caller it had redeemed something it had not, and
+        # would leave a moved focus as the only evidence.
+        focus_before = os.path.exists(focus)
+        r = await op("r6", "job.focus", {"job_id": jid}, armed.get("id"))
+        res.add("ops-token-bound-to-op",
+                r.get("ok") is False and r["error"]["code"] == "mismatch"
+                and os.path.exists(focus) == focus_before,
+                "a job.stop token cannot execute job.focus (%s), and did not"
+                " execute it anyway" % r["error"]["code"])
+
+        r = await op("r7", "job.stop", {"job_id": jid}, armed.get("id"))
+        res.add("ops-mismatch-did-not-consume",
+                r.get("ok") is False and r["error"]["code"] == "not_running",
+                "the original token still redeemed: %s (the fixture job is "
+                "not running, which is why nothing was signalled)"
+                % r["error"]["code"])
+
+        r = await op("r8", "job.stop", {"job_id": jid}, armed.get("id"))
+        res.add("ops-token-single-use",
+                r["error"]["code"] == "nothing_pending",
+                "a redeemed token cannot be replayed (%s)"
+                % r["error"]["code"])
+
+        # -- the generated capability list --------------------------------
+        await cli.send({"t": "ops"})
+        cat = await cli.wait(lambda e: e.get("t") == "ops", 10, "catalogue")
+        entries = cat.get("catalog") or {}
+        shaped = all(isinstance(v.get("args"), dict)
+                     and v.get("confirm") in ("none", "token")
+                     and "ui" in (v.get("callers") or [])
+                     for v in entries.values())
+        res.add("ops-catalogue-is-generated",
+                len(entries) >= 20 and shaped and "job.stop" in entries,
+                "%d ops, every one shaped and invocable from the ui"
+                % len(entries))
+    finally:
+        await cli.close()
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(agents_dir, "jobs", "job-%d.json" % jid))
+
+
 async def suite_security(args, res):
     """127.0.0.1 is not a trust boundary in a browser. Every one of these is
     a request a hostile page (or a local process) can actually make, and
@@ -1143,10 +1331,10 @@ async def run_one(args, res):
 # Ordered as docs/web-migration.md section 8 lists the coverage, and
 # cheapest-first: the two that need the GPU-backed SNAC daemon come last.
 SUITES = {"audio": suite_audio, "ptt": suite_ptt, "presence": suite_presence,
-          "rowops": suite_rowops,
+          "ops": suite_ops, "rowops": suite_rowops,
           "security": suite_security, "bargein": suite_bargein,
           "ttl": suite_ttl}
-ALL_SUITES = ["audio", "ptt", "presence", "rowops", "security",
+ALL_SUITES = ["audio", "ptt", "presence", "ops", "rowops", "security",
               "bargein", "ttl"]
 
 

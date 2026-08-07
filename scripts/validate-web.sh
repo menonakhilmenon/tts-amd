@@ -261,6 +261,19 @@ else
     bad "no-session-drop-logged" "resp='${RESP:0:80}' log='$(grep -c "$DROP_NONCE" "$SRV_LOG" 2>/dev/null)'"
 fi
 
+say "Command layer on the wire (op/op-result, rid, confirm tokens)"
+run_suite ops
+
+# Never run until 2026-08-07, and that is the finding rather than an
+# oversight to fix quietly: `suite_rowops` has existed in web-eval.py since
+# the day the board became a control surface, it is listed in ALL_SUITES, and
+# this script — which runs the suites one at a time — simply never named it.
+# So the two properties a careless refactor would lose (a gated op changes
+# nothing until it is confirmed; a confirmation is bound to the op AND the
+# target) had a test that no invocation of this file ever executed.
+say "Row actions (the agent-op alias over the command layer)"
+run_suite rowops
+
 say "Audio round trip (eval clips -> WS -> STT daemon -> transcript)"
 run_suite audio
 
