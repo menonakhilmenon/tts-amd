@@ -176,7 +176,11 @@ GREETING = re.compile(
 INTENTS = {"status", "dispatch", "send", "read", "stop", "diff",
            "reminder", "reminders", "undo",
            "projects", "voicemode", "silence", "chat", "confirm"}
-REMINDERS_FILE = os.path.join(AGENTS_DIR, "reminders.jsonl")
+# The reminder ledger moved to ignis_ops with reminder.create/list/cancel.
+# Aliased rather than re-derived: two `os.path.join(AGENTS_DIR, ...)` for one
+# file is how a path drifts, and this one is append-only for ntfs3 reasons
+# that only hold if everybody agrees which file it is.
+REMINDERS_FILE = ignis_ops.REMINDERS_FILE
 PENDING = os.path.join(AGENTS_DIR, "pending.json")
 
 ROUTER_SCHEMA = {
@@ -1026,7 +1030,11 @@ def resolve_job_target(target):
     return scored[0][1] if scored else None
 
 
-INBOX_DIR = os.path.join(AGENTS_DIR, "inbox")
+# The relay queue moved to ignis_ops with session.send. Aliased for the same
+# reason as REMINDERS_FILE — and this path already disagrees with itself
+# across three writers (see ignis_ops.INBOX_DIR), so it can least afford a
+# fourth definition.
+INBOX_DIR = ignis_ops.INBOX_DIR
 
 
 def session_label(sess):
