@@ -78,7 +78,7 @@ on disk, or (c) is asserted on by a test. Twenty ops, §2.
 
 | Not an op | Lives at | Why |
 | --- | --- | --- |
-| `chat` | `do_chat`, `ignis-ctl.py:2051` | It *is* the absence of a verb — what happens when the router selects nothing. It has no arguments to be exact about, no result to render, and its whole value is that it is stochastic and in character. |
+| `chat` | `do_chat` | It *is* the absence of a verb. It has no arguments to be exact about, no result to render, and its whole value is that it is stochastic and in character. **Phase 4 note:** this row used to say "what happens when the router selects nothing", and a generated schema has no way to express that — `op` is required, so the model must name *something*. `chat` and `confirm` are therefore values in the generated enum (`NON_OPS` in `ignis-ctl.py`) that reach no op, which is the same behaviour and a better prompt: a model with no word for "the user just said hello" reaches for the nearest op instead. §4.4. |
 | the status **prose** | `do_status`, `ignis-ctl.py:1946` | `status.facts` is the op; the three-sentence report is `phrase()`. Keeping the LLM composition out of the op is what lets the digit guard (`:1994-2014`) stay where it is — a guard on *composition*, not on facts. |
 | `clarify()` | `ignis-ctl.py:813` | Upstream of the boundary by definition: it repairs STT damage and asks questions. It guesses on purpose. |
 | the `agentspeak` summarizer | `agentspeak`, reached via `speak(..., summarize=True)` | Speech, not execution. Ops return facts; the caller decides whether any of it is spoken (§1.3). |
