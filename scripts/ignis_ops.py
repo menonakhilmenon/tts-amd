@@ -56,6 +56,7 @@ VOICE = os.path.join(REPO, ".voice")
 # half, and validate-ignis.sh depends on both.
 AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
 REG_ROOT = os.environ.get("IGNIS_REGISTRY_ROOT", os.path.join(VOICE, "agents"))
+REG_DIR = os.path.join(REG_ROOT, "registry")
 JOBS_DIR = os.path.join(AGENTS_DIR, "jobs")
 FOCUS_FILE = os.path.join(AGENTS_DIR, "focus.json")
 CONFIRM_DIR = os.path.join(AGENTS_DIR, "confirm")
@@ -196,6 +197,78 @@ def set_focus(job_id, logger=None):
         return
     atomic_write_json(FOCUS_FILE, {"job_id": job_id, "ts": int(time.time())},
                       logger)
+
+
+def load_jobs():
+    """Every job record, newest activity first. The reader is ignis_agents';
+    the DIRECTORY is ours to name, and it is resolved at this module's import
+    from IGNIS_AGENTS_DIR so a sandboxed validation run cannot depend on when
+    the shared module happened to be imported (ignis-ctl.py:923-928)."""
+    return ignis_agents.load_jobs(JOBS_DIR)
+
+
+def load_registry():
+    """Every session record. Same rule as load_jobs: shared reader, our
+    directory — REG_DIR follows IGNIS_REGISTRY_ROOT, not IGNIS_AGENTS_DIR,
+    because the registry is machine-wide."""
+    return ignis_agents.load_registry(REG_DIR)
+
+
+def find_session(kind, session_id):
+    """One registry record by its EXACT identity, or None.
+
+    The session counterpart of load_job_exact, and exact for the same reason:
+    `_match_session()` in the controller scores spoken words against project
+    names and falls through to the newest session when nothing matches, which
+    is right for "what did the tts-amd one say" and wrong for anything a
+    button or a schema produced."""
+    for rec in load_registry():
+        if rec.get("kind") == kind and rec.get("session_id") == session_id:
+            return rec
+    return None
+
+
+# ------------------------------------------------------------- fact wording
+#
+# `status.facts` is the one op whose `data` is a list of English sentences,
+# and docs/command-protocol.md §2.1 declares it so on purpose: the facts ARE
+# the strings the report prompt is fed, and a spoken report composed from
+# anything else would be a different report. So the three helpers that word a
+# fact live here with it. Everything ABOVE the fact — the three-sentence
+# report, the digit guard, the delta against the last one — stays in
+# `do_status`, which is phrase(), not an op.
+
+def job_label(j):
+    return "%s (task %d)" % (j["name"], j["id"]) if j.get("name") \
+        else "task %d" % j["id"]
+
+
+def fuzzy_age(seconds):
+    """'about 25 minutes ago' — a human rounds; exact minute counts read
+    as machine ('concluded twenty-three minutes prior')."""
+    m = seconds / 60.0
+    if m < 2:
+        return "moments ago"
+    if m < 10:
+        return "a few minutes ago"
+    if m < 35:
+        return "about %d minutes ago" % (5 * round(m / 5))
+    if m < 90:
+        return "about an hour ago"
+    return "about %d hours ago" % max(2, round(m / 60.0))
+
+
+def fuzzy_span(seconds):
+    m = seconds / 60.0
+    if m < 2:
+        return "a minute or so"
+    if m < 10:
+        return "a few minutes"
+    if m < 35:
+        return "about %d minutes" % (5 * round(m / 5))
+    if m < 90:
+        return "about an hour"
+    return "about %d hours" % max(2, round(m / 60.0))
 
 
 # ------------------------------------------------------------------- results
@@ -831,6 +904,79 @@ def session_dismiss(ctx, session):
     if err is not None:
         return err
     return Ok(session=session, retired=True)
+
+
+# Phase 1b moves the read-only six. They carry the FACTS; the `do_*` wrappers
+# keep the phrasing, the LLM calls and the speaking, so every one of them
+# still returns the sentence it returned before.
+
+
+@op("status.facts",
+    args={},
+    mutates=False, confirm="none",
+    speech="Report what every task and session is currently doing.",
+    cli=True, ui=True, voice=True)
+def status_facts(ctx):
+    """The facts a spoken status report is composed from — never the report.
+
+    The one op whose `data` is prose, and deliberately (§2.1): these strings
+    ARE the prompt `do_status` feeds the model, so they cannot be structured
+    without changing what Ignis says. `do_status` keeps the three-sentence
+    composition, the delta against the last report, and the digit guard that
+    throws a composition away when it invented a task number.
+
+    Private sessions are OMITTED SILENTLY here rather than refused — the one
+    place `private_session` is not an error. Being told about them is exactly
+    the noise the mark exists to escape, and an "I have three sessions I may
+    not discuss" is a leak wearing a refusal's clothes. Jobs are never
+    filtered: a job carries no `kind`, so is_private() fails closed on every
+    one of them (§5.1)."""
+    now = time.time()
+    facts = []
+    for j in load_jobs():
+        age_s = now - j.get("updated", now)
+        if j.get("status") in ("running", "starting"):
+            facts.append("%s (%s on %s) has been at work for %s: %s"
+                         % (job_label(j), j["agent"], j.get("project", "?"),
+                            fuzzy_span(now - j.get("started", now)),
+                            j.get("prompt", "")[:80]))
+        elif j.get("status") == "pending" and age_s < 300:
+            facts.append("%s is awaiting the user's confirmation for full permissions"
+                         % job_label(j))
+        elif age_s < 3600:
+            verb = {"done": "finished", "failed": "failed",
+                    "stopped": "was stopped"}.get(j.get("status"),
+                                                  j.get("status", "ended"))
+            facts.append("%s (%s on %s) %s %s"
+                         % (job_label(j), j["agent"], j.get("project", "?"),
+                            verb, fuzzy_age(age_s)))
+    # Registry sessions, aggregated: "A claude session in tts-amd is active"
+    # three times over is noise a human would count, not repeat.
+    active, idle = {}, {}
+    marks = ignis_agents.load_private()
+    for s in load_registry():
+        # Hands-off sessions are absent from the SPOKEN report. They stay on
+        # the browser panel, tagged, so the user's own board is still
+        # complete.
+        if ignis_agents.is_private(s.get("kind"), s.get("session_id"), marks):
+            continue
+        age_s = now - s.get("updated", 0)
+        proj = os.path.basename(s.get("dir", "").rstrip("/")) or "unknown project"
+        key = (s.get("kind"), proj)
+        if s.get("status") == "needs_input" and age_s < 4 * 3600:
+            facts.append("A %s session in %s is waiting for the user's input"
+                         % (s.get("kind"), proj))
+        elif s.get("status") == "running" and age_s < 8 * 3600:
+            active[key] = active.get(key, 0) + 1
+        elif s.get("status") == "idle" and age_s < 1800:
+            idle[key] = min(idle.get(key, age_s), age_s)
+    for (kind, proj), n in active.items():
+        facts.append("One %s session in %s is active" % (kind, proj) if n == 1
+                     else "%d %s sessions in %s are active" % (n, kind, proj))
+    for (kind, proj), age_s in idle.items():
+        facts.append("A %s session in %s replied %s"
+                     % (kind, proj, fuzzy_age(age_s)))
+    return Ok(facts=facts, count=len(facts))
 
 
 if __name__ == "__main__":
