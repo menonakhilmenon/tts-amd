@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Ignis</title>
+<!-- Inline data-URI favicon: this page must make zero external requests, and
+     without it every load leaves a 404 for /favicon.ico in the server log. -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%F0%9F%94%A5%3C/text%3E%3C/svg%3E">
+<style>
+/* Dark by default — this is a night-desk tool. prefers-color-scheme: light
+   just re-points the same variables, so there is one set of rules. */
+:root {
+  color-scheme: dark;
+  --bg: #0e1013;
+  --bg-2: #15181d;
+  --bg-3: #1b1f26;
+  --line: #262b34;
+  --fg: #e6e9ef;
+  --fg-dim: #98a1b0;
+  --fg-faint: #6b7484;
+  --accent: #6aa9ff;
+  --heard: #7ee0c0;
+  --said: #b9a7ff;
+  --ok: #3ddc84;
+  --warn: #f2c14e;
+  --err: #ff6b6b;
+  --radius: 10px;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Cantarell, Ubuntu, "Helvetica Neue", Arial, sans-serif;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f6f7f9;
+    --bg-2: #ffffff;
+    --bg-3: #eceef2;
+    --line: #d7dbe2;
+    --fg: #171a1f;
+    --fg-dim: #5a6373;
+    --fg-faint: #838b99;
+    --accent: #1f5fd0;
+    --heard: #0d7a5f;
+    --said: #5b3fd0;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 15px/1.5 var(--sans);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* ---------- header ---------- */
+header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 18px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--line);
+  flex: 0 0 auto;
+}
+.brand { font-weight: 650; letter-spacing: .04em; font-size: 16px; }
+.brand small { color: var(--fg-faint); font-weight: 400; letter-spacing: 0; margin-left: 8px; }
+.conn { display: flex; align-items: center; gap: 8px; color: var(--fg-dim); font-size: 13px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--fg-faint); flex: 0 0 auto; }
+.dot.connecting { background: var(--warn); animation: pulse 1s ease-in-out infinite; }
+.dot.retrying   { background: var(--warn); animation: pulse 1.6s ease-in-out infinite; }
+.dot.live       { background: var(--ok); box-shadow: 0 0 0 3px rgba(61,220,132,.18); }
+.dot.closed     { background: var(--err); }
+@keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .25 } }
+header .spacer { flex: 1 1 auto; }
+
+/* ---------- buttons ---------- */
+.btn {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 7px 14px;
+  cursor: pointer;
+}
+.btn:hover:not(:disabled) { border-color: var(--accent); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #06121f; font-weight: 600; }
+.btn.danger { background: var(--err); border-color: var(--err); color: #1a0505; font-weight: 700; }
+.btn.ghost { background: transparent; }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ---------- layout ---------- */
+main {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 14px;
+  padding: 14px;
+}
+@media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+
+.col { min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.col.right { overflow-y: auto; }
+
+.card {
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+}
+.card h2 {
+  margin: 0 0 10px;
+  font-size: 11px;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
+  font-weight: 600;
+}
+.card .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.card .row + .row { margin-top: 6px; }
+.k { color: var(--fg-faint); font-size: 12px; }
+.v { font-family: var(--mono); font-size: 12px; color: var(--fg-dim); }
+.v.warn { color: var(--warn); }
+
+/* ---------- state pills ---------- */
+.pills { display: flex; gap: 8px; }
+.pill {
+  flex: 1 1 0;
+  text-align: center;
+  padding: 8px 4px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--bg-3);
+  color: var(--fg-faint);
+  font-size: 12px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.pill.on { color: #07110c; font-weight: 700; }
+#pill-listening.on { background: var(--ok); border-color: var(--ok); }
+#pill-thinking.on  { background: var(--warn); border-color: var(--warn); }
+#pill-speaking.on  { background: var(--said); border-color: var(--said); color: #100a22; }
+
+/* ---------- meter ---------- */
+#meter { display: block; width: 100%; height: 26px; border-radius: 6px; background: var(--bg-3); }
+.meter-scale {
+  display: flex; justify-content: space-between;
+  font-family: var(--mono); font-size: 10px; color: var(--fg-faint); margin-top: 4px;
+}
+.mic-note { margin-top: 8px; font-size: 12px; min-height: 1em; color: var(--fg-dim); }
+.mic-note.warn { color: var(--warn); }
+.mic-note.error { color: var(--err); font-weight: 600; }
+#device-row { margin-top: 10px; }
+select {
+  width: 100%; font: inherit; font-size: 13px; padding: 6px 8px;
+  background: var(--bg-3); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 8px;
+}
+
+/* ---------- transcript ---------- */
+.loghead { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.loghead label { font-size: 12px; color: var(--fg-faint); display: flex; align-items: center; gap: 6px; }
+#log {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  scrollbar-gutter: stable;
+}
+.line {
+  display: grid;
+  grid-template-columns: 62px 62px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: baseline;
+  padding: 5px 0;
+  border-bottom: 1px solid transparent;
+}
+.line + .line { border-top: 1px solid rgba(128,128,128,.08); }
+.ts { font-family: var(--mono); font-size: 11px; color: var(--fg-faint); }
+.who {
+  font-family: var(--mono); font-size: 11px; text-transform: uppercase;
+  letter-spacing: .05em; opacity: .9;
+}
+.body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.line.heard .who { color: var(--heard); }
+.line.heard .body { color: var(--fg); }
+.line.typed .who { color: var(--accent); }
+.line.said  .who { color: var(--said); }
+.line.said  .body { color: var(--fg-dim); }
+.line.err   .who,
+.line.err   .body { color: var(--err); }
+.line.sys   .who,
+.line.sys   .body { color: var(--fg-faint); font-size: 13px; }
+
+/* Confidence badge: hue interpolated from --q (0 = noise, 1 = clean). Kept
+   subtle — it should be readable when you look for it and invisible when
+   you are not. */
+.conf {
+  font-family: var(--mono); font-size: 10px;
+  padding: 1px 6px; border-radius: 999px;
+  color: hsl(calc(var(--q) * 130) 70% 72%);
+  background: hsl(calc(var(--q) * 130) 60% 22% / .55);
+  border: 1px solid hsl(calc(var(--q) * 130) 50% 40% / .5);
+  white-space: nowrap;
+}
+
+/* ---------- pending confirmations ---------- */
+#pending:empty { display: none; }
+.pending-card {
+  border: 2px solid var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-2));
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  margin-bottom: 10px;
+}
+.pending-card.elevation { border-color: var(--err); background: color-mix(in srgb, var(--err) 12%, var(--bg-2)); }
+.pending-head { font-weight: 700; margin-bottom: 4px; }
+.pending-body { color: var(--fg-dim); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pending-row { display: flex; gap: 10px; margin-top: 10px; }
+.pending-note { margin-top: 6px; font-size: 11px; color: var(--fg-faint); }
+
+/* ---------- talk bar ---------- */
+.talkbar { display: flex; gap: 10px; align-items: stretch; }
+#ptt {
+  flex: 1 1 auto;
+  font: inherit;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: .01em;
+  padding: 18px;
+  border-radius: 14px;
+  border: 2px solid var(--line);
+  background: var(--bg-3);
+  color: var(--fg);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  transition: background .08s, border-color .08s, transform .06s;
+}
+#ptt:hover:not(:disabled) { border-color: var(--accent); }
+#ptt:disabled { opacity: .55; cursor: default; }
+#ptt.held {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: #05170d;
+  transform: scale(.995);
+}
+#cancel { flex: 0 0 auto; padding: 0 22px; font-weight: 650; border-radius: 14px; }
+.switch { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--fg-dim); white-space: nowrap; padding: 0 6px; }
+
+/* ---------- composer ---------- */
+#compose { display: flex; gap: 10px; }
+#text {
+  flex: 1 1 auto; font: inherit; padding: 10px 12px;
+  background: var(--bg-2); color: var(--fg);
+  border: 1px solid var(--line); border-radius: var(--radius);
+}
+#text::placeholder { color: var(--fg-faint); }
+#text:focus { outline: none; border-color: var(--accent); }
+
+/* ---------- system log ---------- */
+#sys {
+  max-height: 200px; overflow-y: auto;
+  font-family: var(--mono); font-size: 11px; line-height: 1.55;
+  color: var(--fg-dim);
+}
+.sysline { overflow-wrap: anywhere; }
+.sysline.warn { color: var(--warn); }
+.sysline.error { color: var(--err); }
+
+.hint { font-size: 12px; color: var(--fg-faint); margin-top: 8px; }
+kbd {
+  font-family: var(--mono); font-size: 11px;
+  border: 1px solid var(--line); border-bottom-width: 2px;
+  border-radius: 4px; padding: 0 5px; background: var(--bg-3); color: var(--fg-dim);
+}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">IGNIS <small>local voice console</small></div>
+  <div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">Not connected</span></div>
+  <div class="spacer"></div>
+  <button id="connect" class="btn primary" type="button">Connect</button>
+  <button id="disconnect" class="btn ghost" type="button">Disconnect</button>
+</header>
+
+<main>
+  <div class="col left">
+    <div id="pending"></div>
+
+    <div class="loghead">
+      <span class="k">Transcript</span>
+      <label><input id="autoscroll" type="checkbox" checked> follow</label>
+    </div>
+    <div id="log" role="log" aria-live="polite" aria-label="Transcript"></div>
+
+    <div class="talkbar">
+      <button id="ptt" type="button">Hold to talk  (or hold Space)</button>
+      <label class="switch"><input id="openmic" type="checkbox"> open mic</label>
+      <button id="cancel" class="btn danger" type="button" title="Stop speaking now (Esc)">Be quiet</button>
+    </div>
+
+    <form id="compose" autocomplete="off">
+      <input id="text" type="text" placeholder="Type a command instead of speaking…" enterkeyhint="send">
+      <button class="btn" type="submit">Send</button>
+    </form>
+  </div>
+
+  <aside class="col right">
+    <div class="card">
+      <h2>State</h2>
+      <div class="pills">
+        <div id="pill-listening" class="pill">listening</div>
+        <div id="pill-thinking" class="pill">thinking</div>
+        <div id="pill-speaking" class="pill">speaking</div>
+      </div>
+      <div class="hint">Hold <kbd>Space</kbd> to talk · <kbd>Esc</kbd> to shut him up.</div>
+    </div>
+
+    <div class="card">
+      <h2>Input level</h2>
+      <canvas id="meter" aria-label="Microphone input level"></canvas>
+      <div class="meter-scale"><span>-60</span><span>-40</span><span>-20</span><span>0 dBFS</span></div>
+      <div id="mic-note" class="mic-note"></div>
+      <div id="device-row" hidden>
+        <select id="device" aria-label="Microphone device"></select>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Session</h2>
+      <div class="row"><span class="k">id</span><span id="session" class="v">—</span></div>
+      <div class="row"><span class="k">engine</span><span id="engine" class="v">—</span></div>
+      <div class="row"><span class="k">playback buffer</span><span id="buffer" class="v">0 ms</span></div>
+      <div class="row"><span class="k">under / overruns</span><span id="glitches" class="v">0 / 0</span></div>
+    </div>
+
+    <div class="card">
+      <h2>Log</h2>
+      <div id="sys" role="log" aria-live="off"></div>
+    </div>
+  </aside>
+</main>
+
+<!-- The server substitutes the real token from ~/.config/voicemode/web-token
+     when it serves this file (docs/web-protocol.md §2). The `||` keeps an
+     injected value if the server prepends its own <script> instead of doing a
+     textual replacement; app.js treats the untouched placeholder as "absent"
+     and says so in the log rather than failing the handshake silently. -->
+<script>window.IGNIS_TOKEN = window.IGNIS_TOKEN || "__IGNIS_TOKEN__";</script>
+<script src="app.js" defer></script>
+
+</body>
+</html>

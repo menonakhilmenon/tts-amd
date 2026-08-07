@@ -7,7 +7,7 @@ a spoken sentence means, the hooks that let a coding agent talk back, the instal
 that put units and hotkeys on your host, and the evaluation harnesses used to tune the
 speech stack.
 
-Thirty-eight files live here, in four categories:
+Forty-one files live here, in four categories:
 
 - **User-facing command** — you run these yourself, from a shell.
 - **Internal helper** — invoked by other scripts, systemd units, or agent hooks. You
@@ -43,6 +43,8 @@ Configuration values referenced throughout are catalogued in
 | [`ignis-gamemode.sh`](#ignis-gamemodesh) | User-facing | Hand the GPU to a game, then hand it back |
 | [`fix-blue-mic.sh`](#fix-blue-micsh) | User-facing | Revive a wedged Blue USB microphone without replugging it |
 | [`ignis-handsfree.py`](#ignis-handsfreepy) | Helper | Always-on wake-word and VAD conversation daemon |
+| [`ignis-web.py`](#ignis-webpy) | Helper | Browser front-end server — session registry, presence gate, VAD segmentation, speech queue |
+| [`ignis_segment.py`](#ignis_segmentpy) | Helper | VAD hysteresis segmenter, shared by `ignis-web.py` (importable library) |
 | [`ignis-job.sh`](#ignis-jobsh) | Helper | Run one dispatched agent job to completion |
 | [`ignis-remind.sh`](#ignis-remindsh) | Helper | Fire one scheduled reminder |
 | [`ignis_noise.py`](#ignis_noisepy) | Helper | Shared media and hallucination heuristic (importable library) |
@@ -60,6 +62,7 @@ Configuration values referenced throughout are catalogued in
 | [`install-voice.sh`](#install-voicesh) | Installer | Claude hooks, OpenCode plugin, ydotoold, KDE hotkeys, state directories |
 | [`install-voicestack-service.sh`](#install-voicestack-servicesh) | Installer | `ignis-voicestack.service` — bring the model stack up at login |
 | [`install-handsfree.sh`](#install-handsfreesh) | Installer | `ignis-handsfree.service` |
+| [`install-web-service.sh`](#install-web-servicesh) | Installer | `ignis-web.service` — the browser front-end, additive and not wired into `install.sh` |
 | [`install-opencode-service.sh`](#install-opencode-servicesh) | Installer | `opencode-server.service` plus its health timer |
 | [`install-dream-timer.sh`](#install-dream-timersh) | Installer | `ignis-dream.timer` — nightly memory consolidation |
 | [`install-bench-timer.sh`](#install-bench-timersh) | Installer | `ignis-bench.timer` — hourly latency benchmark |
@@ -325,7 +328,9 @@ PipeWire socket in `/run/user/<uid>`.
 
 ## `ignis-handsfree.py`
 
-The always-on listener, normally running as `ignis-handsfree.service`. Silero voice
+The always-on listener, formerly running as `ignis-handsfree.service` — retired
+2026-08-07 (`disable`d and stopped) in favor of the browser front-end; the script,
+install path and this description remain for reference. Silero voice
 activity detection segments the microphone stream, each segment goes to the
 speech-to-text daemon, a fuzzy match looks for "Ignis" (optionally followed directly by a
 command), and a match opens a hot-microphone conversation loop with follow-up windows,
@@ -369,6 +374,101 @@ talking, and shells out to `transcribe`, `ignis-ctl.py`, `hush.sh`, `duck.sh` an
 > The echo-cancel module is loaded into the running PipeWire graph. Restarting PipeWire
 > without also restarting WirePlumber leaves the graph silent, and the canceller has to
 > be reloaded either way — restart the service, not the audio stack.
+
+## `ignis-web.py`
+
+The server behind the browser front-end (`docs/web-migration.md`, `docs/web-protocol.md`)
+— a FastAPI/uvicorn app that gives a web page the microphone and speakers instead of
+PipeWire and the desktop listener. It is a **front-end swap, not a rewrite**: it talks to
+the same two daemon sockets `orpheus/speak.py` and `orpheus/transcribe.py` already expose,
+and reuses the hands-free listener's VAD state machine via
+[`ignis_segment.py`](#ignis_segmentpy) rather than reimplementing it.
+
+**Status: acoustically validated (2026-08-07).** Mic in, transcript out, reply audible in
+a tab, and — the biggest open risk going in — the browser's own echo cancellation was
+confirmed with a real talk-over-him test in the room to correctly replace PipeWire's
+hand-tuned `module-echo-cancel`, with no double-processing regression (`docs/web-migration.md`
+§5.1). The mechanism: the browser captures the **raw** Blue mic, not `ignis_aec_source`,
+so only the browser's own AEC touches the signal. `ignis-handsfree.service` has been
+retired — `disable`d and stopped — and PipeWire's `module-echo-cancel` is now orphaned
+(nothing reloads it after a reboot; it is not in this path).
+
+```bash
+.venv/bin/python scripts/ignis-web.py                  # foreground, 127.0.0.1:8787
+.venv/bin/python scripts/ignis-web.py --print-token     # print the session token, exit
+scripts/install-web-service.sh                          # install as ignis-web.service
+```
+
+It runs on the **host**, under the project `.venv` — the same arrangement
+`ignis-handsfree.py` already uses — because it needs numpy and silero for the VAD and must
+reach both Unix sockets directly. `python3` alone will not work; it depends on `fastapi`,
+`uvicorn` and `websockets` (`requirements/runtime.txt`).
+
+| Flag | Effect | Default |
+|---|---|---|
+| `--host` | Bind address | `127.0.0.1` (`IGNIS_WEB_HOST`) |
+| `--port` | Bind port | `8787` (`IGNIS_WEB_PORT`) |
+| `--print-token` | Print the session token from `~/.config/voicemode/web-token` and exit | — |
+
+| Variable | Default | Effect |
+|---|---|---|
+| `IGNIS_WEB_HOST` / `IGNIS_WEB_PORT` | `127.0.0.1` / `8787` | Bind address. Binding anything other than loopback logs a warning at startup rather than refusing — this server can dispatch coding agents, so leaving loopback is meant to be a deliberate act, not an accident |
+| `IGNIS_WEB_ORIGINS` | unset | Comma-separated extra allowed `Origin` values, on top of `http://localhost:8787` / `http://127.0.0.1:8787` |
+| `IGNIS_WEB_HOSTS` | unset | Comma-separated extra allowed `Host` header values, same idea |
+| `IGNIS_WEB_LOG` | `.voice/web.log` | Log path, rotated by rename at 2 MB |
+| `IGNIS_WEB_LEAD` | `0.25` | Seconds of playback lead the server paces TTS sends to, keeping the client's ring buffer near the 150 ms barge-in target |
+| `IGNIS_WEB_DUCK` | `1` | Set `0` to stop ducking other PC audio while the browser speaks |
+| `IGNIS_WEB_IDLE_DEAD` | `75` | Seconds of client silence (no ping, no audio) before the reaper closes a session |
+| `IGNIS_AGENTS_DIR` | `<repo>/.voice/agents` | Where it reads `pending.json` for the confirm-button flow |
+| `STT_ENGINE` | `whisper` | Reported to the page in the `hello` message so it can label confidence correctly |
+
+What it owns, in brief (full contract in `docs/web-protocol.md`): a session registry
+keyed by connection, newest-tab-owns-the-mic semantics, an `asyncio.Queue` speech worker
+that replaces `agentspeak`'s `flock` for anything routed through it, and the presence flag
+(`~/.config/voicemode/enabled`) it creates on first connect and removes on last
+disconnect. It writes STT scratch WAVs to `/dev/shm/ignis-web/` — tmpfs, deliberately never
+this disk, for the same ntfs3 reason logs here rotate by rename (see
+[design rule 1](architecture.md#11-design-rules-that-are-load-bearing)) — and unlinks each
+one immediately after the STT round-trip. It starts the SNAC and STT daemons on demand
+exactly the way `_speak_raw` and `transcribe` already do, and shells out to
+`scripts/ignis-ctl.py handle` in a thread pool, never on the event loop — the controller
+speaks its own reply by POSTing back to this same server's `/speak`, so awaiting it inline
+would deadlock the server against its own child.
+
+> `POST /speak` answers `200 {"queued":false}` when nobody is connected — it does not wait
+> for a tab. That is *why* `_speak_raw`'s web-sink probe (see
+> [cli-reference.md](cli-reference.md#_speak_raw)) can silently swallow speech: the server
+> being up is not the same thing as anyone being able to hear it.
+>
+> The three known, documented gaps (`docs/web-protocol.md` §8): a demoted (read-only) tab
+> in a multi-tab session has no state field telling it to grey itself out; an
+> announcement or reminder with no tab open is dropped, not queued for the next connect;
+> and closing the last tab does not free the ~14 GB of VRAM the voice models hold — no
+> unload-on-disconnect yet.
+
+## `ignis_segment.py`
+
+A library, not an executable — the VAD hysteresis state machine, extracted verbatim from
+`ignis-handsfree.py`'s `Listener.capture_segment` so `ignis-web.py` can drive it from
+pushed WebSocket chunks instead of a pulled `parecord` stream, without a second
+implementation of tuning that cost real evenings to get right (preroll length, silence
+hysteresis, the min-segment retry). It knows nothing about mics, sockets, AEC or barge-in
+policy — the caller feeds it 512-sample int16 chunks and reacts to the events it returns.
+
+```python
+from ignis_segment import Segmenter, SR, CHUNK   # SR=16000, CHUNK=512 (32 ms)
+seg = Segmenter(sil_ms=1400, max_s=25.0, vad=preloaded_silero_or_None)
+for event in seg.feed(chunk):        # chunk: int16 ndarray of exactly CHUNK samples
+    ...                              # {"event": "speech_start"} | {"event": "segment", "samples": ..., "duration": ...}
+seg.reset()                          # drop buffered state, e.g. on barge-in flush
+```
+
+Constants (`SPEECH_ON=0.60`, `SPEECH_OFF=0.35`, `PREROLL_FRAMES=16` — 512 ms,
+`MIN_SEG_S=0.35`) are copied verbatim from `ignis-handsfree.py` and must not drift between
+the two call sites — see [`ignis_noise.py`](#ignis_noisepy) for the same rule applied to
+the noise heuristic. `speech_start` fires on the onset frame, not when the segment closes,
+because it is what drives barge-in on the web path. Full contract: `docs/web-protocol.md`
+§4.
 
 ## `ignis-job.sh`
 
@@ -653,6 +753,12 @@ produces failures that look like unrelated bugs.
 
 Then verify with `validate-voice.sh` and `validate-ignis.sh`.
 
+`install-web-service.sh` is deliberately **not** in this sequence. The browser front-end
+is opt-in and additive — it wants steps 4 and 5 up (it starts Ollama and the SNAC daemon
+the same way `_speak_raw` does) but nothing else depends on it, and nothing above depends
+on it either. Run it whenever you want the browser path; skip it and everything above
+still works exactly as documented.
+
 Three constraints are worth stating separately because they are easy to get wrong:
 
 - **Install the OpenCode service before the first use of `llm.sh`.** `ensure_opencode`
@@ -768,6 +874,27 @@ exist.
 
 Uninstall instructions exist only as a comment in the script's header; there is no
 `--uninstall` flag.
+
+## `install-web-service.sh`
+
+Creates `~/.config/systemd/user/ignis-web.service` for the browser front-end, then
+reloads the daemon and enables and starts it. **Not** part of `install.sh` or the
+`services` stage — this is a separate, opt-in step you run by hand once you want the
+browser path. The installer itself does **not** touch or disable
+`ignis-handsfree.service` — that was a separate, deliberate step (`docs/web-migration.md`
+phase 6), taken 2026-08-07 once the browser's echo cancellation had been validated
+acoustically: `systemctl --user disable --now ignis-handsfree`.
+
+```bash
+scripts/install-web-service.sh
+systemctl --user stop ignis-web              # stop without disabling
+systemctl --user disable --now ignis-web     # stop and disable
+```
+
+The unit declares `After=pipewire.service ignis-voicestack.service` and
+`Wants=ignis-voicestack.service`, runs `ExecStart=<repo>/.venv/bin/python
+<repo>/scripts/ignis-web.py`, restarts on failure after five seconds, and is wanted by
+`default.target`. Idempotent — re-running it rewrites the unit file and reloads.
 
 ## `install-opencode-service.sh`
 
@@ -1019,6 +1146,7 @@ arguments or read environment variables.
 |---|---|
 | 8000 | Ollama — **not** its default 11434 |
 | 4096 | OpenCode server |
+| 8787 | `ignis-web.py`, the browser front-end — `127.0.0.1` only |
 
 | Socket | Purpose |
 |---|---|
@@ -1032,8 +1160,9 @@ arguments or read environment variables.
 Every log in `<repo>/.voice` rotates the same way: when it exceeds 2 MB it is *renamed*
 to `<name>.1` and a fresh file is started. The set is `ignis.log`, `claude-hook.log`,
 `handsfree.log`, `notify-phone.log`, `opencode-health.log`, `bench-history.log`,
-`agentspeak.log` and `speak-debug.log`. Ollama's service log lives in `/tmp` instead,
-and the unsupervised OpenCode fallback logs to `<repo>/.opencode-serve.log`.
+`agentspeak.log`, `speak-debug.log` and `web.log` (`ignis-web.py`). Ollama's service log
+lives in `/tmp` instead, and the unsupervised OpenCode fallback logs to
+`<repo>/.opencode-serve.log`.
 
 > Rotation by rename, and the tmp-file-plus-rename pattern used for every shared state
 > file, are both deliberate. Truncating a file in place on this filesystem can wedge the
@@ -1049,11 +1178,12 @@ and the unsupervised OpenCode fallback logs to `<repo>/.opencode-serve.log`.
 | `~/.config/opencode/plugin/voice.js` | `install-voice.sh` (symlink into the repo) |
 | `~/.config/opencode/opencode.jsonc` | **You** — must define the tool-less `oneshot` agent |
 | `~/.config/voicemode/projects` | `install-voice.sh`, seeded once |
-| `~/.config/voicemode/enabled` | `voicemode on` |
+| `~/.config/voicemode/enabled` | `voicemode on` — and now also `ignis-web.py`, automatically, on first/last browser session |
+| `~/.config/voicemode/web-token` | `ignis-web.py`, on first start (0600, 32 hex chars) |
 | `~/.config/voicemode/ntfy-topic` | **You**, if you want ntfy notifications |
 | `~/.local/share/applications/net.local.voice-listen.desktop` | `install-voice.sh` |
 | `~/.local/share/applications/net.local.ignis.desktop` | `install-voice.sh` |
-| `~/.config/systemd/user/*.service`, `*.timer` | The five unit installers |
+| `~/.config/systemd/user/*.service`, `*.timer` | The five unit installers, plus `install-web-service.sh` if you've run it |
 | `~/.ollama/`, `~/.local/bin/ollama`, `~/.local/lib/ollama/ollama` | `ollama.sh install` |
 
 For how these pieces fit together at runtime, see

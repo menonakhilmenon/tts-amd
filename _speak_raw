@@ -6,16 +6,112 @@ SOCKET="${REPO_DIR}/orpheus/.snac.sock"
 PYTHON="${REPO_DIR}/.venv/bin/python"
 SPEAK_PY="${REPO_DIR}/orpheus/speak.py"
 
+# Overridable so the sink can be exercised against a stub without colliding
+# with a live server on the real port.
+WEB_BASE="${IGNIS_WEB_BASE:-http://127.0.0.1:8787}"
+WEB_TOKEN_FILE="${HOME}/.config/voicemode/web-token"
+
+TTL=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --ttl) TTL="$2"; shift 2 ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+
 if [ $# -gt 0 ]; then
     TEXT="$*"
 elif [ ! -t 0 ]; then
     TEXT="$(cat)"
 else
-    echo "Usage: $(basename "$0") <text>"
+    echo "Usage: $(basename "$0") [--ttl <seconds>] <text>"
     echo "       echo <text> | $(basename "$0")"
     exit 1
 fi
 [ -n "${TEXT// /}" ] || exit 0
+
+# --- Web sink: if scripts/ignis-web.py is up, hand it off there instead of
+# synthesising to local speakers (docs/web-migration.md §4, phase 3). The
+# fallback below (ollama check, ensure_daemon, dbox.sh run) is the CLI path
+# and the safety net, and must keep working byte-for-byte if this fails.
+#
+# Quote-proofing note (see the scar below): the JSON body is built entirely
+# by `python3 -c` via the `json` module reading TEXT from stdin, and posted
+# with `curl --data-binary @<tmpfile>`. TEXT is never string-interpolated
+# into JSON or into a shell command, so quotes/backticks/$()/newlines in the
+# spoken text cannot break the encoding and cannot inject anything.
+# Exit codes are three-way, and the distinction matters:
+#   0 = the server queued it            -> done
+#   2 = server up but NO browser tab    -> drop ON PURPOSE (page-gating is
+#       the whole point of the migration; speaking to an empty room is the
+#       behaviour being removed). Logged, never silent.
+#   1 = server down / unreachable / bad -> fall back to local speakers
+# Collapsing 2 into 0 is the bug this shape exists to prevent: /speak answers
+# HTTP 200 {"queued":false} when no tab is connected, and `curl -sf` calls
+# that success, so a naive check swallows every utterance on the machine and
+# makes the local fallback unreachable the moment the service is installed.
+web_sink_try() {
+    [ -f "$WEB_TOKEN_FILE" ] || return 1
+
+    local health
+    health="$(curl -sf --max-time 1 "${WEB_BASE}/healthz" 2>/dev/null)" || return 1
+    printf '%s' "$health" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if d.get("ok") else 1)
+' || return 1
+
+    local token
+    token="$(cat "$WEB_TOKEN_FILE" 2>/dev/null)"
+    [ -n "$token" ] || return 1
+
+    # Straight pipe into curl — deliberately NO temp file. Every utterance
+    # goes through here, and a per-utterance create+unlink in .voice/ is
+    # exactly the churn that wedged that directory in unkillable ntfs3
+    # D-state before (hence transcribe.py's _probe_voice_writable). With
+    # `set -o pipefail`, a failure in the encoder fails the pipeline and we
+    # fall through to the local path.
+    local resp
+    resp="$(printf '%s' "$TEXT" | IGNIS_SPEAK_TTL="$TTL" IGNIS_SPEAK_SOURCE="${IGNIS_SPEAK_SOURCE:-cli}" python3 -c '
+import json, os, sys
+text = sys.stdin.read()
+ttl_raw = os.environ.get("IGNIS_SPEAK_TTL", "")
+ttl = int(ttl_raw) if ttl_raw.isdigit() else None
+source = os.environ.get("IGNIS_SPEAK_SOURCE") or "cli"
+json.dump({"text": text, "ttl": ttl, "source": source}, sys.stdout)
+' | curl -sf --max-time 5 -X POST "${WEB_BASE}/speak" \
+        -H "X-Ignis-Token: ${token}" \
+        -H "Content-Type: application/json" \
+        --data-binary @- 2>/dev/null)" || return 1
+
+    # curl was happy, but "accepted the request" is not "will say it".
+    printf '%s' "$resp" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if d.get("queued") else 2)
+'
+}
+
+if [ "${IGNIS_WEB_SINK:-1}" != "0" ]; then
+    _sink_rc=0
+    web_sink_try || _sink_rc=$?
+    case "$_sink_rc" in
+        0) exit 0 ;;
+        2) printf '[%s] dropped (no browser session): %.60s\n' \
+               "$(date '+%F %T')" "$TEXT" \
+               >> "${REPO_DIR}/.voice/speak-debug.log" 2>/dev/null
+           exit 0 ;;
+    esac
+fi
+# --- end web sink; fall through to the local-speaker path unchanged ---
 
 if ! curl -sf "http://localhost:8000/api/tags" >/dev/null 2>&1; then
     echo "Ollama not running, starting it..."

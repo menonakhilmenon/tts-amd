@@ -9,7 +9,9 @@ For the concrete surface of each command see [cli-reference.md](cli-reference.md
 [configuration.md](configuration.md); for getting it running see
 [installation.md](installation.md); for the failure modes that shaped the design see
 [troubleshooting.md](troubleshooting.md); for the voice model itself see
-[training.md](training.md).
+[training.md](training.md); for the full interface contract and rationale of the browser
+front-end covered in §6 below see
+[web-protocol.md](web-protocol.md) and [web-migration.md](web-migration.md).
 
 ---
 
@@ -130,6 +132,7 @@ which is almost certainly how the confusion started.
 | STT daemon (`transcribe.py serve`) | faster-whisper or Parakeet, CPU int8, plus hotword biasing and vocabulary correction | **container** | `orpheus/.stt.sock` (mode 0777 so host and container both reach it) | lazily by `./transcribe`, serialized behind `flock` on `.voice/stt-spawn.lock` | All transcription. Cold start genuinely can take two minutes |
 | `opencode serve` | Shared OpenCode server; the only route to the cloud fallback model | host, systemd user unit | `127.0.0.1:4096` | `opencode-server.service` | Cloud fallback for clarify/status/chat, `ignisify`, and the nightly dream's primary author |
 | `ignis --handsfree` | Always-on VAD + wake-word + conversation loop | host (runs the container-built venv python) | none; client of `.stt.sock` | `ignis-handsfree.service` | Hands-free entirely. The Meta+Alt+I push-to-talk hotkey still works |
+| `ignis-web.py` | Browser front-end server: session registry, presence gate, VAD segmentation (`scripts/ignis_segment.py`), speech queue, and the client for both daemon sockets that the browser actually talks to | **host** (runs the same container-built venv python `ignis-handsfree.py` uses) | `127.0.0.1:8787` — never `0.0.0.0` | `scripts/install-web-service.sh` → `ignis-web.service`; **not** wired into `install.sh`, so a fresh clone does not get it automatically | The browser front-end entirely. `ignis-handsfree.service`, the hotkeys, and every CLI path are unaffected — see [§6](#6-the-listen-paths-hands-free-and-the-browser) |
 | `ydotoold` | uinput virtual keyboard daemon | host, systemd user unit | `/run/user/<uid>/.ydotool_socket` | `ydotoold.service` | `listen --type`, i.e. the Meta+Alt+V dictation hotkey, silently does nothing |
 | `tts-amd` container | Ubuntu 22.04 distrobox with `/dev/kfd` and `/dev/dri` passed through and the repo bind-mounted at the same path | podman | — | `scripts/dbox.sh` (auto-creates and auto-starts) | Both audio daemons; anything GPU-side in Python |
 | `ignis-voicestack.service` | One-shot bring-up: retries `ollama.sh start` twelve times while podman and the network settle | host, systemd user unit | — | enabled at login | The stack needs a manual `scripts/ollama.sh start` after every reboot |
@@ -144,7 +147,9 @@ because it must start instantly and therefore must import nothing but the standa
 library. And the hands-free loop is the odd one out — it runs on the **host** but uses
 the **container-built venv interpreter**, because it needs numpy and the Silero VAD that
 ships inside the faster-whisper wheel, while also needing to load PipeWire modules into
-the host's audio graph.
+the host's audio graph. `ignis-web.py` sits in the same odd spot for the same reason
+(numpy, silero, and it needs to reach both Unix sockets), minus the PipeWire modules —
+the browser does its own echo cancellation instead.
 
 ---
 
@@ -167,6 +172,12 @@ one narrow funnel with three coordination mechanisms bolted to it.
                                                     └───────────────┬───────────────┘
                                                                     ▼
                                                              _speak_raw
+                                       ┌─ web sink: token file + /healthz up? ─┐
+                                       │  POST 127.0.0.1:8787/speak, exit 0    │──yes──► queued on ignis-web's
+                                       │  (docs/web-protocol.md §2)            │         speech queue; done —
+                                       └────────────────┬───────────────────────┘         see §6 below
+                                                        │ no (down, no token, or IGNIS_WEB_SINK=0)
+                                                        ▼
                                           (ensure ollama :8000 · ensure .snac.sock)
                                                                     │ base64 across two sh -c layers
                                                                     ▼
@@ -196,11 +207,26 @@ to three spoken sentences, trying the local Qwen first and the cloud model only 
 fails, and if both fail it still speaks a canned line rather than going silent. A voice
 assistant that goes quiet on error is indistinguishable from a broken one.
 
-Below that, `_speak_raw` is the bottom of the stack. It probes Ollama and starts it if
-absent, probes the SNAC socket and spawns the daemon in the container if absent, then
-base64-encodes the text before handing it across. The encoding is not paranoia: the text
-crosses two nested `sh -c` layers on its way into the container, where quoting used to be
-mangled and `$(...)` was a live command-injection seam.
+**The web sink** is the newest thing on this path (`docs/web-migration.md`) and it sits in
+front of everything below it. `_speak_raw` now tries it first: if
+`~/.config/voicemode/web-token` exists and `http://127.0.0.1:8787/healthz` answers, it
+POSTs the text to `ignis-web.py`'s `/speak` endpoint with the token in an
+`X-Ignis-Token` header and exits — synthesis and playback happen in the browser tab from
+there, not on the PC. Everything downstream of `_speak_raw` in this diagram, including
+`paplay` and the PC speakers, only runs when that probe fails: no token file, the server
+unreachable, or `IGNIS_WEB_SINK=0` set explicitly. One consequence worth knowing: the
+probe only checks that the *server* is up, not that a browser tab is *connected* — `POST
+/speak` with zero open sessions still answers `200 {"queued":false}` (docs/web-protocol.md
+§6), which `_speak_raw` treats as success. So if `ignis-web.service` is running with no
+tab open, speech goes silently into that queue and is dropped there, and never falls back
+to the PC speakers. See [§6](#6-the-listen-paths-hands-free-and-the-browser) for what the
+server does with a queued utterance.
+
+Below that, `_speak_raw` is the bottom of the local-speaker stack. It probes Ollama and
+starts it if absent, probes the SNAC socket and spawns the daemon in the container if
+absent, then base64-encodes the text before handing it across. The encoding is not
+paranoia: the text crosses two nested `sh -c` layers on its way into the container, where
+quoting used to be mangled and `$(...)` was a live command-injection seam.
 
 Inside the container, `speak.py` streams from Ollama. The model emits
 `<custom_token_NNN>` text tokens; seven of them make one SNAC frame, deinterleaved into
@@ -322,9 +348,82 @@ confirmation phrases like "go ahead" must clear a confidence floor before they c
 elevate a job's permissions, so a line of television dialogue at grey confidence cannot
 authorize anything.
 
+Everything above this line describes the desktop capture path — `pw-record` or
+`parecord` into a WAV, read by `transcribe`. There is a second capture path with the same
+daemon boundary and the same confidence propagation, but no WAV and no PipeWire capture
+device at all: the browser front-end streams mic frames over a WebSocket straight into a
+segmenter, which hands 16 kHz int16 segments to `_transcribe_blocking` in `ignis-web.py`,
+which writes them to `/dev/shm` (not `.voice/` — see [design rule 1](#11-design-rules-that-are-load-bearing))
+and calls the same `.stt.sock` the same way. See
+[§6](#6-the-listen-paths-hands-free-and-the-browser) for that path.
+
 ---
 
-## 6. The hands-free loop
+## 6. The listen paths: hands-free and the browser
+
+Two independent things could put spoken words in front of the controller without a
+hotkey press. Before 2026-08-07 there was exactly one — the hands-free loop below, a
+single long-lived process that owned the microphone continuously. There is now a second,
+newer one: a browser tab, and it has taken over as the primary path. The decision
+recorded in `docs/web-migration.md` was to make the browser the primary way of talking to
+Ignis and retire the desktop listener once its single biggest risk cleared — whether the
+browser's own echo cancellation actually replaces PipeWire's hand-tuned
+`module-echo-cancel` without a double-processing regression. **That check has now passed**:
+confirmed acoustically by a real talk-over-him test in the room on 2026-08-07
+(`docs/web-migration.md` §5.1). The mechanism is that the browser captures the **raw**
+Blue mic (`alsa_input.usb-...Blue_Microphones...analog-stereo`), not `ignis_aec_source` —
+so the browser's own AEC is the only canceller in the path, no double-processing. That is
+also what makes this reproducible after a reboot: `ignis-handsfree.py:556` was the only
+thing that ever loaded PipeWire's `module-echo-cancel`, and it no longer runs, so the
+module — still resident in the live session from before the retirement — will simply be
+absent once the machine restarts, and nothing needs to load it, because it is not in the
+browser's path. `ignis-handsfree.service` has accordingly been retired: `disable`d and
+stopped.
+
+### The browser front-end
+
+`scripts/ignis-web.py` (FastAPI/uvicorn, host, `.venv/bin/python`, `127.0.0.1:8787` only)
+is the server; `web/index.html`, `web/app.js` and `web/worklet-*.js` are the page. Nothing
+listens and nothing speaks unless a tab is connected — the server touches
+`~/.config/voicemode/enabled` on first connect and removes it on last disconnect, which is
+the same flag every hook, the OpenCode plugin, and every reminder already check (see
+[§9](#9-integration-surface)), so the whole system becomes page-gated without one line
+changed in any of them.
+
+```
+  browser tab                                      scripts/ignis-web.py (host, .venv)
+  getUserMedia @16k ──ws (binary)──► mic frames ──► scripts/ignis_segment.py
+     (echoCancellation:true,                        (Listener.capture_segment,
+      autoGainControl:false)                         lifted verbatim) ──► orpheus/.stt.sock
+  AudioContext @24k ◄──ws (binary)── TTS PCM ◄────── orpheus/.snac.sock ◄── POST /speak
+```
+
+`scripts/ignis_segment.py` is `ignis-handsfree.py`'s VAD state machine (hysteresis, 512 ms
+preroll, min-segment retry) extracted so both paths share one tuned implementation instead
+of two that drift apart — the exact concern [design rule 7](#11-design-rules-that-are-load-bearing)
+raises about the noise heuristic applies here too. What's genuinely different from
+hands-free: no acoustic wake word — the page has a push-to-talk button and an open-mic
+toggle instead, so the wake/noise/media-gate heuristics are bypassed in PTT mode; no
+PipeWire echo-cancel module — the browser's `getUserMedia` constraints on the raw mic do
+that job now, validated acoustically 2026-08-07; and confirming a pending elevation or undo is a
+button click bound to the pending token (`{"t":"confirm","id":…}`) rather than a spoken
+phrase, closing the mishearable-confirmation gap that motivated `IGNIS_CONFIRM_CONF` in
+the first place.
+
+The full interface — WebSocket message shapes, HTTP endpoints, the security model (bind
+`127.0.0.1` only, reject any `Host`/`Origin` that isn't this server, a token in
+`~/.config/voicemode/web-token`), and the honest list of what isn't finished — is
+`docs/web-protocol.md`. The rationale and the phased build plan are in
+`docs/web-migration.md`. Three gaps are open and documented, not silently missing:
+multi-tab handling has no way for a demoted (read-only) tab to show itself as such in the
+UI; a reminder or job completion with no tab open is simply dropped, not queued for the
+next connect; and closing the last tab does not free the ~14 GB of VRAM the voice models
+hold, because model unload on disconnect isn't implemented. `scripts/install-web-service.sh`
+installs `ignis-web.service` — idempotent and purely additive, it does not touch
+`ignis-handsfree.service` — but it is **not** wired into `install.sh`, so a fresh clone
+does not get the web front-end without running it by hand.
+
+### The hands-free loop
 
 Hands-free is what turns the system from a hotkey into an assistant. It is one long-lived
 process that owns the microphone continuously and moves through a small state machine.
@@ -559,6 +658,16 @@ speaking themselves at you. Ignis keeps answering when you address him directly.
 that too, use "be quiet", which hushes the current utterance, or stop the hands-free
 service.
 
+**The web front-end writes this same flag automatically.** `scripts/ignis-web.py`
+(see [§6](#6-the-listen-paths-hands-free-and-the-browser)) creates
+`~/.config/voicemode/enabled` when the first browser tab connects and removes it when the
+last one disconnects — including on an abrupt drop, via a reaper that watches for silent
+sockets, and on server shutdown. This is deliberate and is what makes every existing
+integration in this section page-gated for free. It also means `voicemode status` no
+longer only reflects your last manual toggle: with the web server installed and running,
+it reflects "is a tab open" too, and a manual `voicemode on` can be silently undone the
+next time the last tab closes.
+
 ---
 
 ## 10. State layout
@@ -585,9 +694,11 @@ tree that cannot be regenerated.
 | `.voice/stt-spawn.lock` | Serializes STT daemon spawning | Process lifetime |
 | `.voice/handsfree/` | Pre-rendered acknowledgement WAVs plus temporary segment files | Acks are durable (regenerate from the synthesizer); segments are scratch |
 | `.voice/gamemode.state` | Game-mode flag plus the prior voicemode and hands-free state to restore | Until game mode is turned off |
-| `.voice/*.log` | `ignis`, `claude-hook`, `handsfree`, `agentspeak`, `speak-debug`, `stt-daemon`, `opencode-health`, `notify-phone`, `bench-history` | Rotated by rename at 2 MB; scratch, but useful scratch |
+| `.voice/*.log` | `ignis`, `claude-hook`, `handsfree`, `agentspeak`, `speak-debug`, `stt-daemon`, `opencode-health`, `notify-phone`, `bench-history`, **`web`** (`ignis-web.py`, `IGNIS_WEB_LOG`) | Rotated by rename at 2 MB; scratch, but useful scratch |
 | `.voice/*-recording.wav`, `stt-test.wav`, `validate-tts.wav` | Working audio | Pure scratch, overwritten constantly |
 | `orpheus/.snac.sock`, `orpheus/.stt.sock` | Daemon sockets | Process lifetime |
+| `~/.config/voicemode/web-token` | Session token for the browser front-end (0600, 32 hex chars) — outside `.voice/`, alongside the `enabled` flag it also manages | Created once on first `ignis-web.py` start; permanent until deleted by hand |
+| `/dev/shm/ignis-web/` | Per-segment scratch WAVs for the browser's STT calls — **tmpfs, not `.voice/`, and not this disk at all** | One file per segment, unlinked immediately after the STT round-trip |
 
 Everything except `.voice/agents/memory/` is either regenerable or genuinely
 disposable — the registry and job records will rebuild themselves as agents run, logs
@@ -608,7 +719,10 @@ Each of these looks like a stylistic quirk and is not. Each was paid for.
    lock file is an O_TRUNC on every single invocation, and locks exist precisely because
    invocations are concurrent. The diagnostic signature is processes piling up with a
    truncate wait channel; the response is to stop the spawner, and never to test-truncate a
-   suspect file, which wedges your shell too.
+   suspect file, which wedges your shell too. The browser front-end takes this one step
+   further rather than just following the rule: its per-segment scratch WAV — the
+   highest-churn file in that pipeline — is written to `/dev/shm/ignis-web/` (tmpfs) and
+   never touches this disk at all (`docs/web-migration.md`).
 
 2. **Anything spawned from a hook needs `setsid -f`.** Claude kills a hook's entire process
    group the moment the hook returns, and a twenty-second TTS pipeline must outlive it. The

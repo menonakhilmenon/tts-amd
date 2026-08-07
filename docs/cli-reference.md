@@ -56,19 +56,36 @@ Reads no environment variables.
 
 ## `_speak_raw`
 
-The bottom of the TTS stack: makes sure Ollama and the SNAC decoder daemon are up,
-then pipes text into `orpheus/speak.py` inside the container. `speak` and
-`agentspeak` both end here. You rarely call it directly, but it is the right place
-to test when synthesis is broken.
+The bottom of the TTS stack. `speak` and `agentspeak` both end here, and — since the
+browser front-end migration — so does every browser reply: this is the one place that
+decides whether an utterance goes to a connected tab or to the PC speakers. You rarely
+call it directly, but it is the right place to test when synthesis is broken.
 
 ```bash
 _speak_raw "testing one two three"
+_speak_raw --ttl 10 "only worth hearing right now"
 ```
 
-No flags. Text from arguments or stdin; whitespace-only input exits 0 silently.
+| Flag | Effect |
+|---|---|
+| `--ttl <seconds>` | Forwarded to the web sink as the utterance's TTL; ignored on the local path (the local TTL check lives in `agentspeak`, not here) |
+| `--` | End of options |
+
+Text from arguments or stdin; whitespace-only input exits 0 silently.
 
 What it does, in order:
 
+0. **Web sink** (`docs/web-migration.md` §4, phase 3; contract in
+   `docs/web-protocol.md`). If `~/.config/voicemode/web-token` exists and
+   `http://127.0.0.1:8787/healthz` answers, it POSTs `{"text","ttl","source"}` to
+   `ignis-web.py`'s `POST /speak` with the token in `X-Ignis-Token` and **exits
+   immediately** — synthesis and playback happen in the browser tab, not on the PC, and
+   nothing below this step runs. `IGNIS_SPEAK_SOURCE` (default `cli`; `agentspeak` sets
+   it to its own `--source`) tags the utterance in `ignis-web.py`'s log. Set
+   `IGNIS_WEB_SINK=0` to skip this step unconditionally and always use the local path.
+   The JSON body is built by `python3 -c` reading `TEXT` from stdin, never
+   string-interpolated, so quotes/backticks/`$()`/newlines in spoken text cannot inject
+   anything.
 1. Probes `http://localhost:8000/api/tags`; if Ollama is not answering, runs
    `scripts/ollama.sh start-ollama`.
 2. If `orpheus/.snac.sock` is absent, spawns the SNAC decoder daemon via
@@ -77,16 +94,27 @@ What it does, in order:
 3. Base64-encodes the text and hands it to `orpheus/speak.py` in the container,
    which streams PCM to `paplay`.
 
-The base64 hop is deliberate: the text crosses two `sh -c` layers, where quoting
-used to be mangled and `$(...)` was a command-injection seam.
+The base64 hop in step 3 is deliberate: the text crosses two `sh -c` layers, where
+quoting used to be mangled and `$(...)` was a command-injection seam.
+
+> **With the server up and no tab open, speech is dropped on purpose.** That is
+> page-gating working as designed — the alternative is the machine talking to an empty
+> room. The sink returns three-way (`0` queued, `2` server up but no tab, `1` server
+> unreachable) and only `1` falls through to `paplay`, so a real outage still reaches the
+> speakers while an empty room does not. Drops are logged to `.voice/speak-debug.log`.
+> `IGNIS_WEB_SINK=0` forces the local path when you want the PC speakers back without
+> stopping the service, and `IGNIS_WEB_BASE` points the sink at a different server (used
+> by the tests to avoid colliding with a live one).
 
 Tunables live in `orpheus/speak.py`, not here — `ORPHEUS_FIRST_FRAMES` (3),
 `ORPHEUS_CTX_FRAMES` (4), `ORPHEUS_FADE_MS` (5), `ORPHEUS_STREAM_DUMP` (unset).
 See [configuration.md](configuration.md).
 
-**Requires:** the `tts-amd` container, `.venv`, the `ignis-orpheus`
+**Requires (local path):** the `tts-amd` container, `.venv`, the `ignis-orpheus`
 Ollama model, and a default sink that is actually draining — `speak.py` drops audio
-if the sink stalls (an unplugged HDMI output will do it).
+if the sink stalls (an unplugged HDMI output will do it). **Requires (web path):**
+`ignis-web.py` up and reachable at `127.0.0.1:8787` — see
+[scripts-reference.md](scripts-reference.md#ignis-webpy).
 
 ---
 
@@ -329,7 +357,7 @@ agentspeak --force --ttl 10 --source claude "…"
 | `--plain` | Neutral professional summary, no persona | persona on |
 | `--raw` | Skip the LLM, speak verbatim | off |
 | `--force` | Ignore the `voicemode` kill switch | off |
-| `--ttl <seconds>` | Discard if it waited longer than N seconds for the lock | `0` (never expire) |
+| `--ttl <seconds>` | Discard if it waited longer than N seconds for the lock — and, forwarded to `_speak_raw --ttl`, in the web sink's server-side speech queue too | `0` (never expire) |
 | `--source <name>` | Names the agent in the prompt and the log | `the agent` |
 | `-h`, `--help` | Usage | — |
 | `--` | End of options | — |
@@ -364,6 +392,12 @@ State it owns:
 >
 > `--ttl` exists because the 120 s lock wait can otherwise stall a hook. Acks and
 > murmurs, which are only worth hearing *now*, always pass one.
+>
+> Since the web sink (`_speak_raw`, above), there are two queues an utterance can go
+> stale in, not one: the local `flock` wait covered by this flag, and — if `_speak_raw`
+> routes to the browser — `ignis-web.py`'s own `asyncio.Queue`, which independently drops
+> anything past its TTL before it ever reaches the speech worker. `agentspeak` forwards
+> `--ttl` to `_speak_raw` so both queues honour the same deadline.
 
 ---
 
@@ -371,7 +405,8 @@ State it owns:
 
 ```
 speak ──┬─► ignisify ──► llm.sh (opencode :4096) ──┐
-        └──────────────────────────────────────────┴─► _speak_raw ──► orpheus/speak.py ──► paplay
+        └──────────────────────────────────────────┴─► _speak_raw ─┬─► POST 127.0.0.1:8787/speak (web sink, tried first)
+                                                                    └─► orpheus/speak.py ──► paplay (fallback)
 
 listen ──► hush.sh, duck.sh ──► transcribe ──► orpheus/transcribe.py (daemon)
 
@@ -379,13 +414,21 @@ voice  ──► listen ──► claude | opencode ──► agentspeak
 ignis  ──► listen ──► ignis-ctl.py ──► agentspeak / ignis-job.sh / ignis_memory.py
 
 agentspeak ──► llm.sh (ollama :8000, then opencode :4096) ──► duck.sh ──► _speak_raw
-voicemode  ──► ~/.config/voicemode/enabled  (read by agentspeak and every hook)
+voicemode  ──► ~/.config/voicemode/enabled  (read by agentspeak and every hook;
+                also written automatically by ignis-web.py on connect/disconnect)
+
+browser tab ──ws:8787──► ignis-web.py ──► ignis_segment.py ──► .stt.sock ──► ignis-ctl.py handle
 ```
+
+The browser front-end (`scripts/ignis-web.py`, `web/`) is not a repo-root command — it has
+no CLI surface of its own beyond `--host`/`--port`/`--print-token` — so it is documented in
+[scripts-reference.md](scripts-reference.md#ignis-webpy), not here.
 
 | Port | Service |
 |---|---|
 | 8000 | Ollama — note, **not** the default 11434 |
 | 4096 | OpenCode server |
+| 8787 | `ignis-web.py`, the browser front-end — bound to `127.0.0.1` only |
 
 | Socket | Purpose |
 |---|---|

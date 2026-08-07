@@ -12,6 +12,11 @@ speak [--ignis] "some text"
    |
    +-- no flag -------> _speak_raw
                            |
+                           +--> WEB SINK (tried first): token file + :8787/healthz up?
+                           |      --> POST 127.0.0.1:8787/speak, exit 0 (browser tab
+                           |          does synthesis + playback; PC speakers silent)
+                           |
+                           +-- (else, unchanged local path) -->
                            +--> Ensures Ollama is running (scripts/ollama.sh)
                            +--> Ensures SNAC daemon is running (orpheus/.snac.sock)
                            +--> Calls orpheus/speak.py (via .venv Python)
@@ -21,6 +26,11 @@ speak [--ignis] "some text"
                                     +--> SNAC decoder decodes tokens to 24kHz PCM
                                     +--> paplay streams audio to speakers
 ```
+
+The web sink is new (2026-08-07, `docs/web-migration.md`): every path above that ends in
+`_speak_raw` — `speak`, `agentspeak`, hooks, reminders, jobs — now goes to a connected
+browser tab first if `scripts/ignis-web.py` is up, and only falls back to the local
+`paplay` path when it isn't. See "Browser front-end" below.
 
 ## Voice ↔ Coding-Agent Pipeline
 
@@ -47,7 +57,9 @@ orpheus/transcribe.py daemon (faster-whisper "small", CPU int8, .stt.sock)
          Orpheus on the GPU; cloud GLM only as fallback)
 ```
 
-Spoken-reply integrations (all gated by `voicemode on|off`):
+Spoken-reply integrations (all gated by `voicemode on|off`, and — since the web
+migration — implicitly by whether a browser tab is connected; see "Browser front-end"
+below):
 
 | Integration | Mechanism |
 |---|---|
@@ -55,7 +67,13 @@ Spoken-reply integrations (all gated by `voicemode on|off`):
 | OpenCode | Plugin `opencode-plugin/voice.js` (symlinked to `~/.config/opencode/plugin/`) fires on completed assistant messages → `agentspeak` |
 | Any terminal | Global hotkey Meta+Alt+V toggles `listen --toggle --type --notify`: records, transcribes, types the text into the focused window |
 | Standalone | `voice` — full voice REPL against claude or opencode with session continuity |
-| Hands-free | `ignis-handsfree` systemd user service: always-on wake word ("Ignis[, command]") + VAD auto-stop + follow-up conversation window — no hotkey at all (see below) |
+| Hands-free (retired) | `ignis-handsfree` systemd user service: always-on wake word ("Ignis[, command]") + VAD auto-stop + follow-up conversation window — no hotkey at all. Disabled and stopped 2026-08-07, superseded by the browser front-end (see below); code and install script still present |
+| Browser tab | `scripts/ignis-web.py` + `web/`: push-to-talk or open-mic in a page at `http://127.0.0.1:8787/`, mic and speakers owned by the browser, nothing live while no tab is open (see "Browser front-end" below) |
+
+The browser is now the primary path; `ignis-handsfree.service` (the always-on wake-word
+listener) has been retired — disabled and stopped 2026-08-07 — but the other routes above
+were not removed and still function: the hotkeys, `listen`/`speak`/`ignis --toggle`, and
+the REPLs. See "Browser front-end" for the retirement detail.
 
 ### Voice commands
 
@@ -94,7 +112,7 @@ fallbacks) routes them to intents:
 | "what did the claude task/session say" | Reads the last reply aloud (summarized) — works for active sessions too |
 | "stop task three" | Kills the job's process group |
 | "what did task three change" | Reads the job dir's git state aloud: files edited, brand-new files, commits since start — truthful template, no LLM numbers |
-| "undo task three" | Two-step: reports what would be discarded, then a spoken "confirm" restores tracked files and deletes only the untracked paths recorded at arm time; refuses committed work and >50 files |
+| "undo task three" | Two-step: reports what would be discarded, then the **Confirm button on the page** restores tracked files and deletes only the untracked paths recorded at arm time; refuses committed work and >50 files. Voice cannot confirm — see below |
 | "remind me in 20 minutes to X" / "set a timer for 5 minutes" | Transient systemd-run timer → speaks (`--force`, outranks voicemode) + phone push; word-numbers and clock times parse (`parse_when`) |
 | "what reminders do I have" / "cancel the X reminder" | Lists/cancels pending reminder units (records in `.voice/agents/reminders.jsonl`) |
 | "list projects" | Known projects (`~/.config/voicemode/projects` + learned from sessions) |
@@ -105,9 +123,16 @@ A dispatch that names NO project asks "Which project is that for?"
 instead of silently defaulting to tts-amd (2026-07-20: three other-repo
 tasks failed here and one agent invented a whole feature in the repo
 root). `IGNIS_DISPATCH_DEFAULT=<project>` restores the old default.
-Confirm-shaped phrases ("go ahead", "do it") clearing a pending
-elevation/undo additionally require STT confidence ≥ `IGNIS_CONFIRM_CONF`
-(-0.6) — a TV line at gray confidence can no longer elevate a job.
+**Confirming a pending elevation or undo is button-only** (2026-08-07).
+Voice cannot do it at any confidence: `do_confirm()` refuses spoken
+confirmation and leaves the pending record intact, and the page's Confirm
+button goes through `ignis-ctl.py confirm-id <token>`, keyed on a
+`kind:job:expires` token STT cannot produce. This replaced the old
+`IGNIS_CONFIRM_CONF` (-0.6) confidence bar, which was only ever a
+narrower filter on a category of key — a misheard word — that should
+never have opened that door. Note the button was worthless until this
+landed: it called the same `handle("confirm")` path as speech, so the
+one control a TV cannot operate was not actually a separate route.
 The media/hallucination noise heuristic lives ONCE in
 `scripts/ignis_noise.py` (repetition, hotword salad, conf floor, and
 Whisper's own compression_ratio/no_speech_prob signals — knobs
@@ -115,8 +140,33 @@ Whisper's own compression_ratio/no_speech_prob signals — knobs
 
 Infrastructure:
 
-- **Hands-free mode** (`scripts/ignis-handsfree.py`, systemd user service
-  `ignis-handsfree`): always-on mic → silero VAD segments → quick local
+- **Browser front-end** (2026-08-07, `scripts/ignis-web.py` + `web/`, systemd user
+  service `ignis-web` via `scripts/install-web-service.sh` — additive, **not** wired into
+  `install.sh`): a front-end swap, not a rewrite — both daemon sockets already spoke a
+  transport-agnostic protocol, so this is a second client for them that talks WebSocket
+  instead of PulseAudio. The page owns the mic (`getUserMedia`, browser echo cancellation)
+  and the speakers (`AudioContext`); the server reuses the hands-free listener's exact VAD
+  state machine, extracted into `scripts/ignis_segment.py`, and reuses the
+  `~/.config/voicemode/enabled` presence flag so every existing speech producer becomes
+  page-gated with zero code changes to any of them. **Status: acoustically validated by
+  the user on 2026-08-07.** The browser captures the raw Blue mic (`alsa_input.usb-...
+  Blue_Microphones...analog-stereo`), not `ignis_aec_source` — its own `getUserMedia` AEC
+  is the only canceller in the path, one canceller, no double-processing, exactly the
+  §5.1 design intent (`docs/web-migration.md`). `ignis-handsfree.service` has since been
+  disabled and stopped; PipeWire's `module-echo-cancel` is now orphaned (its only loader
+  was `ignis-handsfree.py:556`) and will not reload after the next reboot, which is
+  expected — it is not in the browser's audio path. Live end-to-end measured 9.5% mean
+  WER over 7 clips through the installed service. `_speak_raw` tries the browser first (POST
+  `127.0.0.1:8787/speak`, token in `~/.config/voicemode/web-token`) and falls back to the
+  local `paplay` path unchanged; `IGNIS_WEB_SINK=0` forces the local path. Three
+  documented gaps: a demoted (observer) tab in a multi-tab session has no UI state for it;
+  a reminder/announcement with no tab open is dropped, not queued; VRAM is not freed on
+  last-tab-close. Full contract: `docs/web-protocol.md`. Rationale and design decisions:
+  `docs/web-migration.md`.
+- **Hands-free mode — retired 2026-08-07** (`scripts/ignis-handsfree.py`, systemd user
+  service `ignis-handsfree`, now `disable`d and stopped, superseded by the browser
+  front-end above; code, install script and description below kept for reference and
+  in case of rollback): always-on mic → silero VAD segments → quick local
   Whisper pass (STT daemon hotwords bias "Ignis") → fuzzy wake check.
   "Ignis, status report" runs immediately; bare "Ignis?" gets a spoken
   "Sir?" and an ack window; commands auto-stop on ~1.4s of silence
@@ -303,7 +353,22 @@ Infrastructure:
   because it speaks replies itself.
 - **Speech is serialized** via a lock (`.voice/speak.lock`) so concurrent
   hooks queue instead of talking over each other. Spoken summaries are
-  logged to `.voice/agentspeak.log`.
+  logged to `.voice/agentspeak.log`. **This is the local path only** — once
+  `_speak_raw`'s web sink routes an utterance to the browser, it queues on
+  `ignis-web.py`'s own `asyncio.Queue` instead, which is why `--ttl` is now
+  forwarded from `agentspeak` through `_speak_raw` to the server: two independent
+  queues, one deadline, honoured in both.
+- **The web sink returns three-way, deliberately**: `0` = the server queued it,
+  `2` = server up but **no tab connected** → drop on purpose (page-gating is the
+  point; speaking to an empty room is the behaviour being removed), `1` = server
+  unreachable → fall back to `paplay`. Only `1` falls back. The distinction is
+  load-bearing: `POST /speak` answers `200 {"queued":false}` when no tab is
+  connected and `curl -sf` calls that success, so collapsing `2` into `0` would
+  make the local fallback unreachable the moment `ignis-web.service` is installed,
+  and every producer on the machine would go quiet by accident rather than by
+  decision. Drops are logged to `.voice/speak-debug.log`; `IGNIS_WEB_SINK=0`
+  forces the local path, `IGNIS_WEB_BASE` retargets the sink for tests. See
+  `docs/troubleshooting.md § Nothing is spoken at all` (cause 8).
 - **One-shot LLM calls (llm.sh) — stall postmortem 2026-07-16**: a day of
   intermittent "server stalls" (clarify/status/dream timeouts while a
   fresh `pong` answered in 3s) had TWO root causes, both fixed. (1) The
@@ -474,6 +539,13 @@ OLLAMA_HOST=localhost:8000 ollama pull \
 ./scripts/ollama.sh stop     # Stop Ollama
 ./scripts/ollama.sh status   # Check what's running
 ./scripts/ollama.sh logs ollama   # Tail Ollama log
+
+# Browser front-end (optional — not installed by install.sh; see docs/web-migration.md)
+scripts/install-web-service.sh              # install + enable ignis-web.service
+systemctl --user status ignis-web
+systemctl --user stop ignis-web             # stop without disabling
+systemctl --user disable --now ignis-web    # stop and disable (does not touch handsfree)
+curl -s localhost:8787/healthz              # {"ok":true,"sessions":N,"speaking":bool}
 ```
 
 ## GPU Notes
@@ -510,6 +582,11 @@ OLLAMA_HOST=localhost:8000 ollama pull \
 | `orpheus/ipc.py` | Shared Unix-socket JSON protocol helpers |
 | `orpheus/run_orpheus.py` | Alternative one-shot WAV generation |
 | `orpheus/Modelfile.ignis` | Ollama model definition for ignis-orpheus |
+| `scripts/ignis-web.py` | Browser front-end server: session registry, presence gate, VAD segmentation, speech queue (`127.0.0.1:8787`) |
+| `scripts/ignis_segment.py` | VAD hysteresis segmenter shared by the browser server, extracted from `ignis-handsfree.py` |
+| `scripts/install-web-service.sh` | Installs `ignis-web.service` — additive, opt-in, not part of `install.sh` |
+| `web/index.html`, `web/app.js`, `web/worklet-*.js` | The browser page: transcript log, PTT/open-mic, confirm buttons |
+| `docs/web-migration.md`, `docs/web-protocol.md` | Rationale/design decisions and the full interface contract for the browser front-end |
 | `opencode-plugin/voice.js` | OpenCode plugin: speak completed replies |
 | `scripts/llm.sh` | Shared one-shot LLM helper (persistent OpenCode server) |
 | `scripts/claude-stop-hook.sh` | Claude Code Stop hook → agentspeak |

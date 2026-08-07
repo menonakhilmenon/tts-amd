@@ -35,3 +35,18 @@ requests
 # scripts/fetch-stt-model.sh.
 # sherpa-onnx
 # soundfile
+
+# --- web front-end server (host) --------------------------------------------
+# scripts/ignis-web.py is the browser front-end's server (docs/web-migration.md,
+# docs/web-protocol.md). It is a HOST process, not a container one — it runs
+# under .venv/bin/python the same way ignis-handsfree.py already does, so it
+# can reach both Unix sockets directly and load silero VAD. Installing these
+# through this file (i.e. inside the container, like everything else here)
+# still works, because .venv is bind-mounted at an identical path on both
+# sides — same file on disk either way.
+# fastapi and uvicorn were already present in this venv when this was written;
+# websockets was the only one actually missing (uvicorn has no WebSocket
+# backend without it).
+fastapi
+uvicorn
+websockets

@@ -25,7 +25,7 @@ busy or unreachable.
 | | |
 |---|---|
 | **Speaks** | A LoRA fine-tuned Orpheus 3B model generates audio tokens; a SNAC codec decodes them to 24 kHz audio. Runs on an AMD GPU through Ollama and ROCm. |
-| **Listens** | Always-on wake word with voice-activity detection, or a global hotkey, or push-to-talk. Local speech-to-text, with echo cancellation so you can talk over it and it stops. |
+| **Listens** | A browser tab (push-to-talk or open-mic, the browser's own mic/speakers) or an always-on desktop wake word with voice-activity detection, or a global hotkey. Local speech-to-text, with echo cancellation so you can talk over it and it stops — see [a note on the browser front-end](#a-note-on-the-browser-front-end) below. |
 | **Understands** | Freely-phrased commands are repaired against context, then routed to intents by a local 30B model. If something essential is missing it asks one clarifying question rather than guessing. |
 | **Works** | Dispatches background jobs to Claude Code or OpenCode, relays follow-ups into already-running sessions, reports what a job changed, and can undo it. |
 | **Remembers** | Three memory tiers with a nightly consolidation pass and embedding-based recall. |
@@ -106,6 +106,29 @@ and say "Ignis, status report" out loud.
 
 ---
 
+## A note on the browser front-end
+
+Ignis now talks to you through a browser front-end: open a page, click "Connect", and the
+page owns the microphone and the speakers instead of PipeWire. It is not installed by
+`./install.sh`; run `scripts/install-web-service.sh` once you want it (that script installs
+and enables `ignis-web.service`, which then starts on boot).
+
+It is a front-end swap, not a rewrite — the same TTS and STT engines underneath, same
+controller. It is **acoustically validated**: confirmed in a real room that the browser's
+own echo cancellation correctly handles playback-into-mic, which was the single biggest
+open risk in the design. The trick is that the browser captures the **raw** Blue mic, not
+the PipeWire `ignis_aec_source` — so the browser's AEC is the only canceller in the path,
+with no double-processing. See [web-migration.md](docs/web-migration.md) §5.1 for the
+detail and why it matters after a reboot, and [web-protocol.md](docs/web-protocol.md) for
+the interface contract.
+
+The old always-on desktop listener with a wake word (`ignis-handsfree.service`) has been
+retired — disabled and stopped, superseded by the browser. The global hotkeys (Meta+Alt+V
+dictation, `listen`, `speak`, `ignis --toggle`) are a separate mechanism and still work
+exactly as written below; they were never part of the retirement.
+
+---
+
 ## Documentation
 
 | | |
@@ -117,6 +140,8 @@ and say "Ignis, status report" out loud.
 | [Configuration](docs/configuration.md) | Every environment variable and config file, plus tuning recipes |
 | [Troubleshooting](docs/troubleshooting.md) | Organized by symptom |
 | [Training a voice](docs/training.md) | Building the voice model from a corpus |
+| [Web migration](docs/web-migration.md) | Why and how the browser front-end was built, phase by phase |
+| [Web protocol](docs/web-protocol.md) | The browser ↔ server ↔ daemon interface contract |
 | [AGENTS.md](AGENTS.md) | Working notes and the full gotcha ledger, aimed at coding agents |
 | [REPRODUCE.md](REPRODUCE.md) | Disaster recovery — what is not in git and how to restore it |
 
@@ -129,6 +154,7 @@ speak, listen, transcribe, voice, ignis, agentspeak, voicemode, ...
                        the user-facing commands
 orpheus/               TTS and STT engines, the training pipeline
 scripts/               helpers, installers, validation, evaluation tools
+web/                   the browser front-end page (optional, see below)
 opencode-plugin/       the OpenCode integration
 requirements/          Python dependency manifests
 docs/                  this documentation

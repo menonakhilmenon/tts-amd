@@ -100,6 +100,36 @@ If both LLM summarizer paths fail, `agentspeak` still speaks a canned fallback l
 rather than going silent — so total silence points at the gate, the lock, or the
 audio path, not at the summarizer.
 
+**8. The web server is running but no browser tab is open.** If you have installed
+`ignis-web.service` (`scripts/install-web-service.sh` — this is opt-in, not part of
+`install.sh`), `_speak_raw` tries it before anything else: it POSTs to
+`http://127.0.0.1:8787/speak` whenever the token file exists and the server answers its
+health check. With the server up and **no tab connected**, the utterance is dropped on
+purpose — page-gating is the point of the migration, and falling through to the PC
+speakers would be the machine talking to an empty room, which is the behaviour being
+removed. So every producer — hooks, reminders, `agentspeak`, everything — goes quiet,
+and that is correct, not a fault.
+
+It is a deliberate decision, not an accident of exit codes: `_speak_raw`'s sink returns
+three-way (`0` queued, `2` server up but no tab, `1` unreachable), and only `1` falls
+back to `paplay`. `POST /speak` answers `200 {"queued":false}` when no tab is connected
+(`docs/web-protocol.md` §6), and `curl -sf` calls that success — collapsing it into
+"delivered" is exactly the trap the three-way return exists to avoid, since it would make
+the local fallback unreachable the moment the service is installed.
+
+Every drop leaves a line, so this is never silent:
+
+```bash
+curl -s localhost:8787/healthz          # sessions:0 means no tab is listening
+tail <repo>/.voice/speak-debug.log      # "dropped (no browser session): ..."
+tail <repo>/.voice/web.log              # server side of the same story
+```
+
+Open a browser tab at `http://127.0.0.1:8787/` and click "Connect", or force the old
+behaviour for one call with `IGNIS_WEB_SINK=0 _speak_raw "..."` — or globally by setting
+`IGNIS_WEB_SINK=0` wherever the speaking process's environment comes from. See
+[configuration.md § the browser front-end](configuration.md#the-browser-front-end).
+
 ---
 
 ## Speech is garbled, cuts off, or plays late
@@ -372,6 +402,84 @@ speaks replies itself; both are load-bearing. Internal LLM calls are titled
 `voicemode-internal` and the OpenCode plugin skips those sessions, and the shared
 server runs with `OPENCODE_TTS_DISABLE=1`. Losing any one of those guards produces
 doubled or looping speech.
+
+---
+
+## The browser page won't connect, has no audio, or hears itself
+
+This is the primary path (`scripts/ignis-web.py`, `web/`, `docs/web-protocol.md`,
+`docs/web-migration.md`) — `ignis-handsfree.service` has been retired. It is built,
+functionally verified, and **acoustically validated** (2026-08-07): the browser's own
+echo cancellation was confirmed in the room to replace PipeWire's hand-tuned
+`module-echo-cancel` correctly, because the browser captures the raw Blue mic rather than
+`ignis_aec_source` — see `docs/web-migration.md` §5.1. Expect this section to grow with
+whatever comes up in normal use.
+
+**The page loads but nothing happens when you click Connect.** Browsers refuse to start
+an `AudioContext` without a user gesture, so this is the intended entry point, not a bug —
+if it does nothing at all, open devtools and look for a mic-permission denial (per-origin,
+persists once granted) or a WebSocket that never opens.
+
+**`403` on the page, or the WebSocket closes immediately (code 1008).** The server rejects
+any request whose `Host` header isn't `localhost:8787` / `127.0.0.1:8787`, and any
+`Origin` that isn't one of those two — deliberately, because `127.0.0.1` is not a trust
+boundary in a browser and this server can dispatch coding agents. Reaching it through a
+different hostname, a reverse proxy, or a port forward that rewrites headers will trip
+this. Check `.voice/web.log` for `rejected ... bad host` / `bad origin` and, if you have a
+legitimate reason to reach it under another name, add it via `IGNIS_WEB_HOSTS` /
+`IGNIS_WEB_ORIGINS` (see [configuration.md](configuration.md#the-browser-front-end))
+rather than loosening the check itself.
+
+```bash
+tail <repo>/.voice/web.log | grep rejected
+```
+
+**The WebSocket closes with code 1008 and a token error.** The page reads its token from
+`window.IGNIS_TOKEN`, injected server-side when it serves `index.html` — it should always
+match. If you're hitting the server with something other than the served page (a
+bookmarked URL with a stale `?token=`, a hand-rolled client), get the current value with:
+
+```bash
+.venv/bin/python <repo>/scripts/ignis-web.py --print-token
+```
+
+**Speech never arrives in the tab.** `curl -s localhost:8787/healthz` — `sessions` must be
+at least 1 (your tab actually connected) for anything to be spoken there at all; see
+[Nothing is spoken at all, cause 8](#nothing-is-spoken-at-all) for the mirror-image problem
+of the server being up with nobody listening.
+
+**He hears himself, hushes mid-sentence, or barges in on his own voice.** This was the
+risk `docs/web-migration.md` §5.1 called out, and it tested clean on 2026-08-07 — talk-
+over-him and a played reply both behaved correctly. `ignis-web.py` does **not** load
+PipeWire's `module-echo-cancel`; the browser is the only echo canceller on this path. If
+you still hit this (e.g. after a config change), check:
+
+- The default input device is actually the **raw** Blue mic
+  (`alsa_input.usb-...Blue_Microphones...analog-stereo`), not `ignis_aec_source`. That is
+  what makes there be exactly one canceller in the path; capturing `ignis_aec_source`
+  instead reintroduces the double-processing hazard §5.1 warned about.
+- The mic constraints actually took (`echoCancellation:true, autoGainControl:false` —
+  `autoGainControl` must stay off, same reason the PipeWire args disable gain control for
+  the (retired) desktop path: it pumps the residual on the fixed-gain Blue mic).
+- Since `ignis-handsfree.service` is retired, `module-echo-cancel` is no longer loaded by
+  anything and will not survive a reboot — that is expected and correct, not a
+  regression to chase.
+
+**A second tab silently takes over.** Newest connection owns the mic and speakers; older
+tabs downgrade to read-only observers and get one `{"t":"log","level":"warn"}` message,
+with no persistent UI indicator that they are now observers (`docs/web-protocol.md` §8 —
+a documented, open gap). If a tab that should be listening looks dead, check whether
+another tab is open somewhere.
+
+**A reminder or job completion never got spoken, and no tab was open at the time.**
+Expected, currently. Announcements with no connected session are dropped, not queued for
+the next connect (`docs/web-protocol.md` §8, §6 of `docs/web-migration.md`) — the phone
+push via `scripts/notify-phone.sh` is the only notification that survives a closed tab.
+
+**Closing the tab didn't free VRAM.** Also expected. `docs/web-migration.md` proposed
+`ollama stop`-ing the voice and smart models on last disconnect; that is not implemented,
+so `ollama ps` will still show them resident after every tab closes. `scripts/ignis-gamemode.sh`
+is still the way to free the GPU deliberately.
 
 ---
 
@@ -944,6 +1052,7 @@ All paths are relative to the repo root. Every one of these rotates by rename at
 | `.voice/opencode-health.log` | Watchdog verdicts and restarts of the OpenCode server |
 | `.voice/bench-history.log` | Per-stage latencies from every bench run, hourly by default |
 | `.voice/notify-phone.log` | Phone push attempts and their outcomes |
+| `.voice/web.log` | Browser front-end (`ignis-web.py`): sessions connecting/leaving, presence flag changes, rejected requests, barge-ins, speech drops |
 | `.opencode-serve.log` | Unsupervised OpenCode server output (event-listener overflow warnings show up here) |
 | `orpheus/.snac-daemon.log` | SNAC decoder daemon startup and errors |
 | `/tmp/ollama-server.log` | The Ollama server, started by `scripts/ollama.sh` |
@@ -975,6 +1084,7 @@ journalctl --user -u ydotoold -n 50
 | `curl -s localhost:8000/api/tags` / `curl -s localhost:4096/global/health` | Ollama and the OpenCode server are answering |
 | `systemctl --user status opencode-server ignis-handsfree ignis-voicestack ydotoold` | The four units that must be up for hands-free operation |
 | `sudo <repo>/scripts/fix-blue-mic.sh` | Prints the live capture peak before attempting anything — a fast hardware verdict |
+| `curl -s localhost:8787/healthz` | Whether the browser front-end is up and, in `sessions`, whether any tab is actually connected — the second number is the one that determines whether `_speak_raw`'s web sink will actually be heard |
 
 Two caveats on the validation suites: neither checks *prerequisites*, only behaviour
 — a missing `jq`, `flock` or `setsid` is not reported — and the registry and inbox

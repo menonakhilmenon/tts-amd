@@ -286,6 +286,10 @@ All under `~/.config/systemd/user/`.
 Reminders are scheduled at runtime as transient `systemd-run` units and clean
 themselves up.
 
+One more unit exists but is **not** created by `install.sh` or the `services` stage:
+`ignis-web.service`, the browser front-end, installed separately with
+`scripts/install-web-service.sh` — see [below](#the-browser-front-end-optional).
+
 ### Files
 
 | Path | What it is |
@@ -400,6 +404,33 @@ echo "ignis-$(openssl rand -hex 8)" > ~/.config/voicemode/ntfy-topic
 
 Subscribe to that topic in the ntfy app. The name is long and random on purpose —
 public ntfy topics are guessable by design.
+
+### The browser front-end (now the primary way to talk to Ignis)
+
+`scripts/ignis-web.py` and the `web/` page are the primary way to talk to Ignis — a
+browser tab owns the microphone and speakers instead of PipeWire. **It is not part of
+`install.sh`.** The `venv` stage already installs its Python dependencies (`fastapi`,
+`uvicorn`, `websockets` are in `requirements/runtime.txt`), but the systemd unit is a
+separate, opt-in step on a fresh clone:
+
+```bash
+scripts/install-web-service.sh
+```
+
+Running it is additive by itself — it does **not** touch or disable
+`ignis-handsfree.service` or the hotkeys. On this machine the always-on desktop listener
+(`ignis-handsfree.service`) has separately been retired (`disable`d and stopped,
+2026-08-07): the browser's own echo cancellation was the biggest open question in the
+design and it has been confirmed with a real talk-over-him test in the room to correctly
+replace PipeWire's hand-tuned `module-echo-cancel`, with no double-processing regression
+(`docs/web-migration.md` §5.1). The hotkeys (`listen --toggle --type`, `listen`, `speak`,
+`ignis --toggle`) were not part of that retirement and still work exactly as before.
+
+Once the service is running, open `http://127.0.0.1:8787/` in a browser on this machine,
+click "Connect" (an `AudioContext` cannot start without a user gesture, so there is no
+auto-connect), and grant the microphone permission prompt on first use. Full interface
+contract: [web-protocol.md](web-protocol.md). Rationale and the phased build that got it
+here: [web-migration.md](web-migration.md).
 
 ### The Parakeet recognition engine (optional)
 

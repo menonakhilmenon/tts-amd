@@ -98,7 +98,16 @@ speak_locked() {
     # 9>&- : _speak_raw may auto-start daemons (ollama, SNAC); they must NOT
     # inherit the lock fd or they hold the speech lock forever (bug 2026-07-15:
     # every hook/ignis utterance silently timed out for hours).
-    "${REPO_DIR}/_speak_raw" "$1" >> "${VOICE_DIR}/speak-debug.log" 2>&1 9>&-
+    # Forward the TTL to the sink. The check above fires when the speech LOCK
+    # is acquired, which was the only queue that existed; on the web path
+    # _speak_raw returns as soon as the POST is accepted, so filler now goes
+    # stale waiting in the SERVER's speech queue instead — where only the
+    # server can drop it. Both checks are wanted: this one covers the local
+    # path, the forwarded one covers the browser path.
+    local -a _sink_args=()
+    if [ "$TTL" -gt 0 ]; then _sink_args=(--ttl "$TTL"); fi
+    IGNIS_SPEAK_SOURCE="$SOURCE" "${REPO_DIR}/_speak_raw" "${_sink_args[@]}" -- "$1" \
+        >> "${VOICE_DIR}/speak-debug.log" 2>&1 9>&-
     echo "[$(date '+%F %T')] _speak_raw rc=$? for: ${1:0:60}" >> "${VOICE_DIR}/speak-debug.log"
     bash "${REPO_DIR}/scripts/duck.sh" off 2>/dev/null || true
 } 9>>"${LOCK}"

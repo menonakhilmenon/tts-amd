@@ -124,31 +124,103 @@ if grep -qi "full permissions" <<<"$OUT" && [ -n "$PJ" ] \
     && [ "$(jq -r .status "$PJ")" = "pending" ] && [ "$(jq -r .perm "$PJ")" = "edits" ]; then
     ok "elevated-pending"
 else bad "elevated-pending" "$OUT"; fi
-# Expire the pending request and check confirm refuses it (never actually runs).
+# Expire the pending request and check the id-keyed path refuses it (never
+# actually runs). Even holding the correct id, a lapsed window is dead.
 jq '.expires = 1' "${IGNIS_AGENTS_DIR}/pending.json" > "${IGNIS_AGENTS_DIR}/pending.json.tmp" \
     && mv "${IGNIS_AGENTS_DIR}/pending.json.tmp" "${IGNIS_AGENTS_DIR}/pending.json"
-OUT="$(python3 "$CTL" handle "confirm" 2>/dev/null)"
+PID_TOK="$(python3 "$CTL" pending-id 2>/dev/null)"
+OUT="$(python3 "$CTL" confirm-id "$PID_TOK" 2>/dev/null)"
 if grep -qiE "lapsed|expired|window closed" <<<"$OUT" && [ "$(jq -r .status "$PJ")" = "pending" ]; then
     ok "confirm-lapse"
-else bad "confirm-lapse" "$OUT"; fi
-rm -f "$PJ" "${PJ%.json}.log"
+else bad "confirm-lapse" "$OUT (id=$PID_TOK)"; fi
+rm -f "$PJ" "${PJ%.json}.log" "${IGNIS_AGENTS_DIR}/pending.json"
 
-# A low-confidence confirm phrase during a live pending elevation must be
-# silently ignored (2026-07-21: FAST_PATH exempted "go ahead"/"do it" from
-# every confidence gate, so a TV line inside the 120s window could have
-# elevated a job to bypassPermissions). The pending request must survive
-# for the user's clean repeat.
+# ---------------------------------------------------------------------------
+# Confirmation is BUTTON ONLY (2026-08-07). These tests are the inversion of
+# the old `confirm-conf-gate`: that one asserted a *threshold* on spoken
+# confirmation (a TV "go ahead" below -0.6 was ignored, above it was honoured
+# — 2026-07-21, after a media line inside the 120s window could elevate a job
+# to bypassPermissions). The threshold only narrowed the hole. These assert
+# the hole is closed: no utterance, at ANY confidence, clears a pending
+# action, while the id-keyed click still does.
+#
+# The elevation half is deliberately never allowed to SUCCEED here — a real
+# confirm spawns a coding agent with full permissions. The executing path is
+# proved on the undo flow below, which touches only a throwaway git repo.
+say "Confirmation is button-only (voice cannot clear a pending action)"
 NOW=$(date +%s)
 cat > "${JOBS_DIR}/job-9996.json" <<EOF
 {"id": 9996, "agent": "claude", "dir": "/tmp", "prompt": "noop", "status": "pending", "perm": "edits", "updated": ${NOW}}
 EOF
-printf '{"job_id":9996,"continue":null,"expires":%s}' "$((NOW + 100))" \
-    > "${IGNIS_AGENTS_DIR}/pending.json"
+arm_9996() {
+    printf '{"job_id":9996,"continue":null,"expires":%s}' "$((NOW + 300))" \
+        > "${IGNIS_AGENTS_DIR}/pending.json"
+    python3 - "${JOBS_DIR}/job-9996.json" <<'PYEOF'
+import json, sys
+j = json.load(open(sys.argv[1])); j["status"] = "pending"
+json.dump(j, open(sys.argv[1] + ".tmp", "w")); import os
+os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+PYEOF
+}
+# Nothing may have survived from the elevation still armed; the job must stay
+# pending and the record must still be on disk for the button.
+survived_9996() {
+    [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] \
+        && [ "$(jq -r .status "${JOBS_DIR}/job-9996.json")" = "pending" ]
+}
+
+# 1. The bare word, at clean confidence — the case the old gate let through.
+arm_9996
+OUT="$(IGNIS_STT_CONF=-0.20 python3 "$CTL" handle "confirm" 2>/dev/null)"
+if survived_9996 && grep -qi "button" <<<"$OUT" \
+    && ! grep -qiE "proceeds with full permissions|^Confirmed" <<<"$OUT"; then
+    ok "confirm-voice-refused"
+else bad "confirm-voice-refused" "out=${OUT:-<empty>} pending=$( [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] && echo yes || echo GONE) job=$(jq -r .status "${JOBS_DIR}/job-9996.json")"; fi
+
+# 2. The overheard-media shape at low confidence: still refused, and the
+#    pending request must survive it untouched (a stray utterance must not
+#    consume the window the button still needs).
+arm_9996
 OUT="$(IGNIS_STT_CONF=-0.85 python3 "$CTL" handle "go ahead" 2>/dev/null)"
-if [ -z "$OUT" ] && [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] \
-    && [ "$(jq -r .status "${JOBS_DIR}/job-9996.json")" = "pending" ]; then
-    ok "confirm-conf-gate"
-else bad "confirm-conf-gate" "out=${OUT:-<empty>} pending=$(ls "${IGNIS_AGENTS_DIR}/pending.json" 2>&1)"; fi
+if survived_9996 && ! grep -qiE "proceeds with full permissions|^Confirmed" <<<"$OUT"; then
+    ok "confirm-voice-refused-lowconf"
+else bad "confirm-voice-refused-lowconf" "out=${OUT:-<empty>} pending=$( [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] && echo yes || echo GONE) job=$(jq -r .status "${JOBS_DIR}/job-9996.json")"; fi
+
+# 3. The button path validates its id: a stale token (right job, wrong
+#    window) is refused and leaves the armed request alone for its own click.
+arm_9996
+OUT="$(python3 "$CTL" confirm-id "elevation:9996:1" 2>/dev/null)"
+if survived_9996 && grep -qiE "out of date|stale|does not match" <<<"$OUT"; then
+    ok "confirm-id-rejects-stale"
+else bad "confirm-id-rejects-stale" "out=${OUT:-<empty>} pending=$( [ -f "${IGNIS_AGENTS_DIR}/pending.json" ] && echo yes || echo GONE)"; fi
+
+# 4. An empty / missing id is refused too — `confirm-id` with no argument
+#    must not be a way to confirm "whatever is pending".
+arm_9996
+OUT="$(python3 "$CTL" confirm-id 2>/dev/null)"
+if survived_9996 && grep -qiE "out of date|stale|does not match" <<<"$OUT"; then
+    ok "confirm-id-rejects-empty"
+else bad "confirm-id-rejects-empty" "out=${OUT:-<empty>}"; fi
+
+# 5. The id the controller demands and the id the web server puts on the
+#    button must be the same string. They are derived independently
+#    (ignis-ctl.py:pending_token vs ignis-web.py:read_pending); if they ever
+#    drift, every click is refused as stale and the ONLY confirm route dies.
+arm_9996
+CTL_ID="$(python3 "$CTL" pending-id 2>/dev/null)"
+WEB_ID="$("${REPO_DIR}/.venv/bin/python" - "$REPO_DIR" <<'PYEOF'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location(
+    "ignis_web", os.path.join(sys.argv[1], "scripts", "ignis-web.py"))
+web = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(web)
+p = web.read_pending()
+print(p["id"] if p else "")
+PYEOF
+)"
+if [ -n "$CTL_ID" ] && [ "$CTL_ID" = "$WEB_ID" ]; then
+    ok "pending-id-agrees"
+else bad "pending-id-agrees" "controller='${CTL_ID}' server='${WEB_ID}'"; fi
 rm -f "${JOBS_DIR}/job-9996.json" "${IGNIS_AGENTS_DIR}/pending.json"
 
 # A dispatch that names no project must ASK, not silently run in the main
@@ -181,12 +253,25 @@ if grep -q "2 files" <<<"$OUT" && grep -qi "confirm" <<<"$OUT" \
     && [ "$(jq -r .action "${IGNIS_AGENTS_DIR}/pending.json" 2>/dev/null)" = "undo" ]; then
     ok "undo-pending"
 else bad "undo-pending" "$OUT"; fi
+# Voice arms an undo but cannot fire it either — same rule as elevation, and
+# the destructive half is the one that matters most here. Nothing may be
+# restored and the pending record must survive for the button.
 OUT="$(python3 "$CTL" handle "confirm" 2>/dev/null)"
+if grep -qi "button" <<<"$OUT" \
+    && [ "$(cat "$UDIR/greeting.txt")" = "vandalized" ] \
+    && [ -f "$UDIR/newfile.txt" ] \
+    && [ "$(jq -r .action "${IGNIS_AGENTS_DIR}/pending.json" 2>/dev/null)" = "undo" ]; then
+    ok "undo-voice-refused"
+else bad "undo-voice-refused" "$OUT greeting=$(cat "$UDIR/greeting.txt" 2>/dev/null)"; fi
+# The button. This is the one place the executing path is exercised end to
+# end, and it touches nothing but the throwaway repo above.
+UNDO_ID="$(python3 "$CTL" pending-id 2>/dev/null)"
+OUT="$(python3 "$CTL" confirm-id "$UNDO_ID" 2>/dev/null)"
 if grep -qi "discarded" <<<"$OUT" && [ "$(cat "$UDIR/greeting.txt")" = "hello" ] \
     && [ ! -f "$UDIR/newfile.txt" ] \
     && [ "$(jq -r .status "${JOBS_DIR}/job-9994.json")" = "undone" ]; then
-    ok "undo-executes"
-else bad "undo-executes" "$OUT greeting=$(cat "$UDIR/greeting.txt" 2>/dev/null)"; fi
+    ok "undo-executes-by-id"
+else bad "undo-executes-by-id" "$OUT (id=$UNDO_ID) greeting=$(cat "$UDIR/greeting.txt" 2>/dev/null)"; fi
 # Committed work is refused — voice never reverts commits.
 echo again > "$UDIR/greeting.txt"
 git -C "$UDIR" add -A && git -C "$UDIR" -c user.email=t@t -c user.name=t commit -qm more
@@ -351,6 +436,121 @@ print("ok")
 PYEOF
 )"
 if [ "$R" = "ok" ]; then ok "fix-vocab"; else bad "fix-vocab" "$R"; fi
+
+# Vocab correction must not eat ordinary English (2026-08-07): the
+# 0.70/0.74 fuzzy bar rewrote "some"/"come"/"hope" -> "home" and "the
+# voice pipeline" -> "the voicemode pipeline". Replaying .voice/
+# stt-history.jsonl through the old code with today's hotwords showed it
+# would corrupt 304 of 15,054 transcripts (2.0%); the fix brings that to
+# 5 (0.03%) and adds no rewrite the old code did not already make.
+# Ratio alone cannot tell a mangle from a word ("orpheu" 0.92 vs "llama"
+# 0.91) — only a real word list can.
+R="$("${REPO_DIR}/.venv/bin/python" - "$REPO_DIR" 2>&1 <<'PYEOF'
+import importlib.util, sys
+sys.path.insert(0, sys.argv[1] + "/orpheus")
+spec = importlib.util.spec_from_file_location(
+    "tr", sys.argv[1] + "/orpheus/transcribe.py")
+tr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tr)
+# "home" and "hyperspace" are exactly the incidental directory names the
+# registry filter now drops — pinned here as hotwords anyway, because
+# fix_vocab must be safe even when something junk-shaped gets in.
+hot = ("claude, opencode, Orpheus, Whisper, ollama, voicemode, "
+       "worktree, distrobox, home, hyperspace, Qwen")
+fix = lambda s: tr.fix_vocab(s, hot)[0]
+for s in ("the voice pipeline", "llama 3.2 is small", "open the code",
+          "i hope so", "come on, people", "some more of that",
+          "the black hole", "70,000 homes", "cloud storage",
+          "her sacred treasure", "Stop task three immediately please."):
+    assert fix(s) == s, "over-matched: %s -> %s" % (s, fix(s))
+# ...but non-words still map back: spacing (exact squashed match),
+# aliases, and genuine character fuzz all keep working.
+assert fix("voice mode is on") == "voicemode is on"
+assert fix("commit the work tree") == "commit the worktree"
+assert fix("Oppencode") == "opencode"
+assert fix("orpheu speaks") == "Orpheus speaks"
+assert fix("claud") == "claude"
+assert fix("run the wisper benchmark") == "run the Whisper benchmark"
+# A missing system word list must degrade, never raise.
+tr.LEXICON_PATHS, tr._lexicon_cache = ("/nonexistent/words",), None
+assert fix("the voice pipeline") == "the voice pipeline"
+assert fix("Oppencode") == "opencode"
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "fix-vocab-overmatch"; else bad "fix-vocab-overmatch" "$R"; fi
+
+# Registry-derived hotwords (2026-08-07): a directory lands in the agent
+# registry only because someone once ran an agent in it, so it must earn
+# its hotword slot — "home" (from /var/home), "akhil" ($HOME) and
+# "Desktop" all reached the live vocabulary, and "home" is what drove the
+# fix_vocab corruption above. Curated sources (job codenames, the
+# projects file, caller extras) are never filtered. Neither signal works
+# alone: .git alone loses non-repo projects, the word list alone loses
+# repos named in plain English.
+R="$("${REPO_DIR}/.venv/bin/python" - "$REPO_DIR" 2>&1 <<'PYEOF'
+import importlib.util, json, os, shutil, sys, tempfile, time
+sys.path.insert(0, sys.argv[1] + "/orpheus")
+spec = importlib.util.spec_from_file_location(
+    "tr", sys.argv[1] + "/orpheus/transcribe.py")
+tr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tr)
+
+home = os.path.expanduser("~")
+root = tempfile.mkdtemp(prefix="ignis-hotwords-")
+try:
+    for d in ("registry", "jobs", "p/live-animation/.git", "p/amd-minimax",
+              "p/hyperspace", "p/ignis-memory"):
+        os.makedirs(root + "/" + d)
+    with open(root + "/p/ignis-memory/.git", "w") as f:
+        f.write("gitdir: /elsewhere\n")   # a worktree's .git is a FILE
+    for i, d in enumerate([home, os.path.dirname(home), home + "/Desktop",
+                           "/var/mnt", "/tmp", root + "/p/live-animation",
+                           root + "/p/amd-minimax", root + "/p/hyperspace",
+                           root + "/p/ignis-memory"]):
+        with open("%s/registry/%d.json" % (root, i), "w") as f:
+            json.dump({"dir": d}, f)
+    tr.AGENTS_DIR, tr.PROJECTS_FILE = root, root + "/none"
+    hot = lambda e="": [w.strip().lower() for w in tr.build_hotwords(e).split(",")]
+
+    # Filesystem furniture and plain English never become hotwords.
+    got = hot()
+    for junk in (os.path.basename(home), os.path.basename(os.path.dirname(home)),
+                 "desktop", "mnt", "tmp", "hyperspace"):
+        assert junk not in got, junk
+    # A git repo keeps its slot even when the name is ordinary English,
+    # whether .git is a directory or a worktree's file.
+    assert "live-animation" in got and "ignis-memory" in got, got
+    # A real project that is NOT a repo survives on its name alone —
+    # that needs a word list, so it is skipped rather than guessed at.
+    assert ("amd-minimax" in got) == tr.lexicon()[1], got
+    for w in tr.STATIC_HOTWORDS:
+        assert w.lower() in got, w
+    assert "some-extra" in hot("some-extra")
+
+    # Curated sources bypass the filter: naming a project gets you it,
+    # ordinary word or not — still deduped case-insensitively.
+    with open(root + "/jobs/j.json", "w") as f:
+        json.dump({"name": "Hyperspace", "project": "home",
+                   "updated": time.time()}, f)
+    with open(root + "/projects", "w") as f:
+        f.write("Documents\t/x\n")
+    tr.PROJECTS_FILE = root + "/projects"
+    got = hot("hyperspace")
+    for w in ("hyperspace", "home", "documents"):
+        assert w in got, w
+    assert got.count("hyperspace") == 1, got
+
+    # A missing registry is not an error, just fewer hotwords, and the
+    # list still respects faster-whisper's cap.
+    tr.AGENTS_DIR = root + "/gone"
+    assert hot()[:2] == ["claude", "opencode"] and len(hot()) <= 40
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "hotword-registry-filter"; else bad "hotword-registry-filter" "$R"; fi
 
 # Gray-band wake demotion (2026-07-20): coherent media lines that clear every
 # noise gate ("Ignis, that's a good one." conf -0.791) must fall back to a
@@ -571,12 +771,73 @@ EOF
     else bad "stt-daemon-history" "txt='$(head -c 60 <<<"$TXT")' hist ${H_BEFORE}->${H_AFTER}"; fi
 
     say "Spoken reply (real speech, requires TTS stack)"
+    # A line in agentspeak.log is NOT evidence that anything was said: it is
+    # written before _speak_raw picks a sink, so with scripts/ignis-web.py
+    # running and no browser tab open the utterance is deliberately dropped
+    # ("dropped (no browser session)" in speak-debug.log) and asserting on
+    # the log alone verifies nothing. Assert the sink instead, on whichever
+    # of the two paths is live:
+    #   browser  — the server accepted it AND went `speaking` (real audio).
+    #   speakers — speak.py reported the audio it synthesised and played.
+    SPEAK_DBG="${REPO_DIR}/.voice/speak-debug.log"
+    WEB_BASE="${IGNIS_WEB_BASE:-http://127.0.0.1:8787}"
+    SESSIONS="$(curl -sf -m2 "${WEB_BASE}/healthz" 2>/dev/null | jq -r '.sessions // empty' 2>/dev/null)"
+    SPEAK_ENV=(env -u IGNIS_NO_SPEAK)
+    SINK="local speakers"
+    WATCH=""
+    if [ -n "${SESSIONS:-}" ] && [ "$SESSIONS" -gt 0 ] 2>/dev/null; then
+        # A page is open: the browser is the sink, and `speaking` going true
+        # is the proof audio was really synthesised for it. Watch from
+        # before the utterance — /speak returns long before the first sample.
+        SINK="browser (${SESSIONS} session(s) open)"
+        WATCH="${IGNIS_AGENTS_DIR}/speaking-seen"
+        # Only an edge we cause counts: let anything already in flight
+        # finish, or a previous utterance answers for ours.
+        for _ in $(seq 1 60); do
+            [ "$(curl -sf -m1 "${WEB_BASE}/healthz" 2>/dev/null \
+                 | jq -r '.speaking // false' 2>/dev/null)" = "false" ] && break
+            sleep 0.5
+        done
+        ( for _ in $(seq 1 600); do
+              [ "$(curl -sf -m1 "${WEB_BASE}/healthz" 2>/dev/null \
+                   | jq -r '.speaking // false' 2>/dev/null)" = "true" ] \
+                  && { : > "$WATCH"; break; }
+              sleep 0.2
+          done ) & WATCH_PID=$!
+    elif [ -n "${SESSIONS:-}" ]; then
+        # The server is up but no tab is open, so the web sink would gate
+        # this on purpose. Force the local path — otherwise the only thing
+        # under test is a deliberate drop.
+        SINK="local speakers (server up, no tab — web sink bypassed)"
+        SPEAK_ENV+=(IGNIS_WEB_SINK=0)
+    fi
     BEFORE="$(wc -l < "$SPEAK_LOG" 2>/dev/null || echo 0)"
-    OUT="$(env -u IGNIS_NO_SPEAK "${REPO_DIR}/ignis" --once "status report" 2>/dev/null)"
+    DBG_AT="$(wc -c < "$SPEAK_DBG" 2>/dev/null || echo 0)"
+    OUT="$("${SPEAK_ENV[@]}" "${REPO_DIR}/ignis" --once "status report" 2>/dev/null)"
     AFTER="$(wc -l < "$SPEAK_LOG" 2>/dev/null || echo 0)"
-    if [ -n "${OUT// /}" ] && [ "$AFTER" -gt "$BEFORE" ]; then
+    SPOKE=0
+    if [ -n "$WATCH" ]; then
+        for _ in $(seq 1 300); do
+            [ -f "$WATCH" ] && break
+            sleep 0.5
+        done
+        [ -f "$WATCH" ] && SPOKE=1
+        kill "$WATCH_PID" 2>/dev/null; wait "$WATCH_PID" 2>/dev/null
+        rm -f "$WATCH"
+    else
+        # speak.py's own report of what it synthesised and played, via
+        # _speak_raw's stdout: "(3.0s audio, 1.0s first-chunk latency, ...)".
+        NEW_DBG="$(tail -c "+$((DBG_AT + 1))" "$SPEAK_DBG" 2>/dev/null)"
+        grep -qE '[0-9]+\.[0-9]+s audio, [0-9]+\.[0-9]+s first-chunk latency' \
+            <<<"$NEW_DBG" && SPOKE=1
+        grep -q "dropped (no browser session)" <<<"$NEW_DBG" && SPOKE=0
+    fi
+    if [ -n "${OUT// /}" ] && [ "$AFTER" -gt "$BEFORE" ] && [ "$SPOKE" -eq 1 ]; then
         ok "ignis-speaks"
-    else bad "ignis-speaks" "out='$(head -c 80 <<<"$OUT")' log ${BEFORE}->${AFTER}"; fi
+    else
+        bad "ignis-speaks" "out='$(head -c 60 <<<"$OUT")' log ${BEFORE}->${AFTER} \
+sink=${SINK} spoke=${SPOKE}"
+    fi
 fi
 
 echo

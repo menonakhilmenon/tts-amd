@@ -60,11 +60,107 @@ STATIC_HOTWORDS = [
     "ollama", "GLM", "Qwen", "voicemode", "distrobox", "worktree",
 ]
 
+# Directories that are filesystem furniture, never a project. $HOME and
+# its ancestors are added per-box by home_paths().
+SYSTEM_DIRS = frozenset((
+    "/", "/etc", "/home", "/media", "/mnt", "/opt", "/root", "/run",
+    "/run/media", "/srv", "/tmp", "/usr", "/var", "/var/home", "/var/mnt",
+    "/var/tmp",
+))
+# xdg-user-dirs' defaults, matched case-insensitively directly under $HOME.
+XDG_USER_DIRS = frozenset(
+    "desktop downloads documents music pictures videos public templates".split())
+
+
+def home_paths():
+    """Every spelling of $HOME this box uses. Fedora Atomic makes /home a
+    symlink to /var/home, and inside the distrobox container both are
+    real directories — so the registry's host-side "/var/home/akhil" must
+    still be recognised as $HOME when the daemon's $HOME reads
+    "/home/akhil". Comparing realpath() alone does not bridge that."""
+    homes = set()
+    h = os.path.expanduser("~")
+    if h and not h.startswith("~"):
+        homes.add(os.path.normpath(h))
+        homes.add(os.path.realpath(h))
+    user = os.environ.get("USER") or os.path.basename(h or "")
+    if user and user != "/":
+        for parent in ("/home", "/var/home", "/Users"):
+            homes.add(parent + "/" + user)
+    return homes
+
+
+def furniture(path, homes):
+    """True for a registry dir that is not a project at all: $HOME, any
+    ancestor of $HOME, an XDG user directory, or a mount/system parent."""
+    for c in (os.path.normpath(path), os.path.realpath(path)):
+        if c in SYSTEM_DIRS or c in homes:
+            return True
+        for h in homes:
+            # Ancestor of $HOME: "/var/home", "/var", "/".
+            if h.startswith(c.rstrip("/") + "/"):
+                return True
+        parent, base = os.path.split(c)
+        if parent in homes and base.lower() in XDG_USER_DIRS:
+            return True
+    return False
+
+
+def is_repo(path):
+    """Worktrees and submodules point at their gitdir with a .git FILE,
+    not a directory — os.path.exists covers both."""
+    try:
+        return os.path.exists(os.path.join(path, ".git"))
+    except (OSError, ValueError):
+        return False
+
+
+def ordinary_name(name):
+    """True if a directory basename is just English ("hyperspace") and so
+    a bad thing to bias speech recognition toward, False if it carries
+    something the dictionary does not have ("amd-minimax", "tts-amd").
+    Separator-joined names are ordinary only when EVERY part is, so
+    "amd-minimax" survives on "amd" and "cryptographic-llm" on "llm".
+
+    Returns None when there is no system word list to judge with — see
+    build_hotwords for what that costs. Shares fix_vocab's lexicon()."""
+    lex, have_dict = lexicon()
+    if not have_dict:
+        return None
+    parts = "".join(c if c.isalnum() else " " for c in name).split()
+    alpha = [p.lower() for p in parts if p.isalpha()]
+    if not alpha:
+        return True  # "2024", "v2" — no word in there to bias toward
+    return all(p in lex for p in alpha)
+
 
 def build_hotwords(extra: str = "") -> str:
     """Assemble the hotword list: static vocab + active job codenames +
     known project names. Fails open — any I/O problem just means fewer
-    hotwords, never a failed transcription."""
+    hotwords, never a failed transcription.
+
+    Curated sources are unconditional: STATIC_HOTWORDS, job codenames and
+    projects, PROJECTS_FILE, and the caller's `extra`. Someone naming a
+    project gets it, dictionary word or not.
+
+    The agent-registry harvest is not curated — a directory lands there
+    because someone once ran a coding agent in it, so it shipped `home`
+    (from /var/home), `akhil`, `Desktop` and `hyperspace` as hotwords.
+    `home` is what drove fix_vocab's "some"/"come" -> "home" rewrites.
+    Two signals filter it, because neither works alone: .git alone drops
+    real non-repo projects (amd-minimax, cryptographic-llm), the word
+    list alone drops repos with ordinary-word names (live-animation,
+    ignis-memory) and still admits "home". So: never filesystem
+    furniture, then a git repo passes, then a name the dictionary does
+    not know passes.
+
+    With no system word list installed, an unjudgeable directory is
+    SKIPPED rather than admitted: it is the low-trust source, the cap is
+    40 and a bloated list dilutes the bias — and the same missing
+    dictionary also weakens fix_vocab's ordinary() guard, which is the
+    only thing standing between a junk hotword and rewritten speech. The
+    cost is real (non-repo projects go missing), so a box in that state
+    wants a word list installed; PROJECTS_FILE is the manual override."""
     words = list(STATIC_HOTWORDS)
     seen = {w.lower() for w in words}
 
@@ -93,6 +189,7 @@ def build_hotwords(extra: str = "") -> str:
         pass
     reg_dir = os.path.join(AGENTS_DIR, "registry")
     try:
+        homes = home_paths()
         for f in sorted(os.listdir(reg_dir)):
             if not f.endswith(".json"):
                 continue
@@ -101,8 +198,15 @@ def build_hotwords(extra: str = "") -> str:
                     d = json.load(fh).get("dir", "")
             except (OSError, ValueError):
                 continue
-            if d:
-                add(os.path.basename(d.rstrip("/")))
+            if not d:
+                continue
+            try:
+                base = os.path.basename(os.path.normpath(d))
+                if base and not furniture(d, homes) and (
+                        is_repo(d) or ordinary_name(base) is False):
+                    add(base)
+            except (OSError, ValueError):
+                continue
     except OSError:
         pass
     try:
@@ -129,6 +233,99 @@ STATIC_ALIASES = {
 }
 ALIASES_FILE = os.path.join(REPO_ROOT, ".voice", "stt-aliases.json")
 
+# What separates a mangled hotword from a word the user meant: the
+# mangles fix_vocab exists to repair ("orpheu", "Oppencode", "wisper")
+# are not English, while the words it used to eat ("some", "come",
+# "hope", "cloud", "voice", "llama") are. stt-mine.py already leans on
+# the same signal to decide what counts as a mishear candidate.
+#
+# Case matters, so entries are NOT folded: the system lexicon lists
+# proper nouns capitalised ("Claud", "Occam", "Rome"), and that is
+# exactly where mishears of a jargon vocabulary land — folding case
+# would block "claud" -> "claude". Lowercase entries only.
+LEXICON_PATHS = (
+    "/usr/share/dict/words",
+    "/usr/share/dict/american-english",
+    "/usr/share/dict/british-english",
+    "/usr/dict/words",
+    # The distrobox container (where the daemon actually runs) ships an
+    # EMPTY /usr/share/dict, so every path above misses there and both
+    # consumers silently degrade in production while looking fine on the
+    # host: fix_vocab falls back to ~440 words and a stricter 0.85 floor,
+    # and build_hotwords can no longer judge a non-repo directory name so
+    # it drops real projects (amd-minimax, cryptographic-llm). distrobox
+    # mounts the host filesystem at /run/host, where the full list lives —
+    # 479,823 words, verified readable from inside the container.
+    "/run/host/usr/share/dict/words",
+    "/run/host/usr/share/dict/american-english",
+)
+
+# Degraded mode only — used when no system word list is installed. Too
+# small to catch everything, so the fuzzy bar is also raised to
+# LEXICON_ABSENT_THR there (observed mangles score 0.90+, while the
+# ordinary words this function used to destroy sit at 0.71-0.80).
+FALLBACK_WORDS = frozenset("""
+about after again all also always an and another any are around as ask at away
+back bad be because been before being best better between big both but buy by
+call came can care case change check clean clear clod close cloud code cold come
+comes coming could country course cut day did different do does doing done down
+draw drive each early easy end enough even ever every eye face fact fall family
+far feel few file find fine first five follow food for form found four free from
+front full fun game gave get give go goes going gone good got great green ground
+group grow had half hand happen hard has have he head hear help her here high him
+his hold hole home homes hope hot hour house how however i idea if important in
+into is it its job join jump just keep kept kind knew know land large last late
+later laugh lead learn leave left less let letter life light like line list
+listen little live long look lot love low made make man many may maybe me mean
+men might mind mine minute miss mode money month more morning most mother move
+much must my name near need never new next nice night no not note nothing now
+number of off often oh old on once one only open or order other our out over own
+page paper part pass past people perhaps pick piece place plan play please point
+possible power probably problem program public put question quick quite rather
+reach read ready real really reason remember rest right rome room run safe
+said same saw say school sea second see seem seen sense set several shall she
+short should show side simple since sing sit six small so some someone something
+sometimes soon sound space speak special stand start state stay step still stop
+story street strong such sure table take talk tell ten than that the their them
+then there these they thing think this those though thought three through time
+to today together told too took top toward town tree true try turn two under
+until up upon us use used usually very voice wait walk want war was watch water
+way we week well went were what when where whether which while white who whole
+whom whose why will wind window wish with within without woman word work world
+would write year yes yet you young your
+""".split() + """
+brown chrome clause clone cloned distro dog fox ignite ignore lama lazy linear
+llama lock locked locker look minimax network octopus olive queen quick quinn
+rework rock sacred whispered whispers
+""".split())  # ...plus stt-mine.py's SAFE list: ordinary words that sit
+# within edit distance 2 of this vocabulary and are almost never mishears.
+LEXICON_ABSENT_THR = 0.85
+
+_lexicon_cache = None
+
+
+def lexicon():
+    """The system word list, read once and cached — fix_vocab runs on
+    every transcription and the file is ~350k lines. Returns
+    (words, from_system_dict); a missing word list is not an error, it
+    just drops us to FALLBACK_WORDS and a stricter fuzzy bar."""
+    global _lexicon_cache
+    if _lexicon_cache is None:
+        words, from_dict = set(FALLBACK_WORDS), False
+        for path in LEXICON_PATHS:
+            try:
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        w = line.strip()
+                        if 2 <= len(w) <= 24 and w.isalpha() and w.islower():
+                            words.add(w)
+                from_dict = True
+                break
+            except OSError:
+                continue
+        _lexicon_cache = (frozenset(words), from_dict)
+    return _lexicon_cache
+
 
 def fix_vocab(text: str, hotwords: str):
     """Post-ASR vocabulary correction: map mangled forms of the hotword
@@ -142,6 +339,22 @@ def fix_vocab(text: str, hotwords: str):
     its squashed form is a close fuzzy match for a hotword (or an exact
     match for a known alias of one), so plain speech passes through
     untouched. Returns (corrected_text, n_fixes).
+
+    Three ways a window may be rewritten, in descending order of trust:
+
+      1. an explicit alias ("Occam code") — curated, always honoured;
+      2. an exact squashed match ("voice mode" -> voicemode, "work
+         tree" -> worktree) — a spacing difference, not a guess;
+      3. a fuzzy match — and only if the window is NOT ordinary English.
+
+    (3) is the guard this function lacked. Character similarity alone
+    cannot separate a mangled hotword from a real word: "orpheu" scores
+    0.92 against "Orpheus" but "llama" scores 0.91 against "ollama" and
+    "clade" 0.91 against "claude", so no threshold splits them. What
+    does split them is that "llama" and "clade" are English and "orpheu"
+    is not. Before this guard the 0.70/0.74 bar rewrote "some"/"come"/
+    "hope"/"hole" -> "home" (0.75 each) and "the voice pipeline" ->
+    "the voicemode pipeline" (0.71) on real transcripts.
     """
     from difflib import SequenceMatcher
 
@@ -173,6 +386,24 @@ def fix_vocab(text: str, hotwords: str):
     def ratio(a, b):
         return SequenceMatcher(None, a, b).ratio() if a else 0.0
 
+    lex, have_dict = lexicon()
+    floor = 0.0 if have_dict else LEXICON_ABSENT_THR
+
+    def ordinary(chunk):
+        """True if every word in the window is something the user could
+        plausibly have meant. Tokens with no letters ("3.2", "-") are
+        neutral: they are not English, but they are not evidence of a
+        mangled hotword either, so they must not unlock a rewrite."""
+        seen_word = False
+        for w in chunk:
+            w = squash(w)
+            if not w:
+                continue
+            seen_word = True
+            if any(c.isalpha() for c in w) and w not in lex:
+                return False
+        return seen_word
+
     words = text.split()
     out, fixes, i = [], 0, 0
     while i < len(words):
@@ -180,7 +411,8 @@ def fix_vocab(text: str, hotwords: str):
         for span in (1, 2, 3):
             if i + span > len(words):
                 break
-            sq = squash("".join(words[i:i + span]))
+            chunk = words[i:i + span]
+            sq = squash("".join(chunk))
             if len(sq) < 4:
                 continue
             if sq in amap:
@@ -189,10 +421,22 @@ def fix_vocab(text: str, hotwords: str):
             for surface, tsq in terms:
                 # Squashed-form similarity; short vocab needs a near
                 # match, longer words can absorb more damage.
-                thr = 0.74 if len(tsq) < 6 else 0.70
-                r = 1.0 if sq == tsq else ratio(sq, tsq)
-                if r < thr:
-                    continue
+                thr = max(0.74 if len(tsq) < 6 else 0.70, floor)
+                if sq == tsq:
+                    r = 1.0  # spacing only — never a guess, always taken
+                else:
+                    r = ratio(sq, tsq)
+                    if r < thr:
+                        continue
+                    # A window that is just a shorter piece of the
+                    # hotword is the user saying the shorter thing:
+                    # "voice" (in voicemode), "work" (in worktree),
+                    # "code" (in opencode). One character short is still
+                    # a mishear, though — "orpheu" -> Orpheus.
+                    if sq in tsq and len(tsq) - len(sq) >= 2:
+                        continue
+                    if ordinary(chunk):
+                        continue
                 if span > 1:
                     # Both edge words must earn their place — otherwise
                     # a window that merely CONTAINS the term swallows

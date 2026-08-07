@@ -12,8 +12,20 @@ CLI (used by the `ignis` wrapper and the validation suite):
   ignis-ctl.py stop-job <id>            stop a job directly
   ignis-ctl.py jobs                     list jobs as JSON
   ignis-ctl.py status                   print (and speak) the status report
+  ignis-ctl.py confirm-id <pending-id>  clear the pending elevation/undo
+                                        (BUTTON ONLY — see below)
 
 Intents: status, dispatch, send, read, stop, projects, voicemode, silence, chat.
+
+Confirmation is click-only (2026-08-07). Arming an elevated dispatch or an
+undo by voice is unchanged, but NOTHING spoken or typed can clear it: the
+`confirm` intent now returns a refusal that points at the button. The only
+route that executes a pending action is `confirm-id <id>`, where <id> is the
+content-derived token from `pending_token()` — a value the user never utters
+and STT can therefore never produce. This closes the top finding of the
+2026-07 audit (docs/web-migration.md §5.8): confirm-shaped phrases were
+FAST_PATH-exempt from the confidence gate, so a TV line inside the 120 s
+pending window could elevate a job to bypassPermissions.
 """
 import json
 import os
@@ -75,18 +87,22 @@ FAST_PATH = re.compile(
     r")[.!?]?$",
     re.I)
 
-# The subset of FAST_PATH that can clear a pending permission elevation.
-# These are the one thing overheard media can weaponize: too short for
-# the repetition/salad gates and FAST_PATH-exempt from the confidence
-# discard, a TV "go ahead" during the 120s pending window used to run a
-# bypassPermissions job. Elevation demands clean audio (real commands
-# score >= -0.6; the 2026-07-20 media leaks all sat below it).
-CONFIRMISH = re.compile(
-    r"^(confirm|yes|okay|ok|"
-    r"yes,? (please )?(proceed|go ahead|do it)|(please )?(proceed|go ahead)|"
-    r"do it|yes please)[.!?]?$",
-    re.I)
-CONFIRM_CONF = float(os.environ.get("IGNIS_CONFIRM_CONF", "-0.6"))
+# NOTE (2026-08-07): CONFIRMISH and CONFIRM_CONF are DELIBERATELY GONE.
+#
+# They were a confidence floor on the subset of FAST_PATH that could clear a
+# pending elevation — the one thing overheard media could weaponize, because
+# those phrases are too short for the repetition/salad gates and FAST_PATH
+# exempted them from the confidence discard, so a TV "go ahead" inside the
+# 120 s window once ran a bypassPermissions job. A threshold only narrows
+# that window; it cannot close it, because the attack surface is confirming
+# by voice at all.
+#
+# Confirmation is now click-only (see the module docstring and do_confirm):
+# no utterance, at any confidence, on any code path, can clear a pending
+# action. There is therefore nothing left for a confidence gate to protect,
+# and re-adding one would be a second, weaker route into do_confirm_id.
+# `scripts/validate-ignis.sh` asserts the refusal, at both high and low
+# confidence, so the removal cannot silently regress.
 
 # References the clarifier exists to resolve ("tell him", "stop that
 # task") — their presence disqualifies a transcript from the confident
@@ -1067,12 +1083,39 @@ def set_pending(job_id, continue_text):
 
 
 def pending_elevation():
-    """True while an unexpired elevation awaits its spoken Confirm."""
+    """True while an unexpired elevation or undo awaits its confirming
+    click."""
     try:
         p = json.load(open(PENDING))
         return time.time() <= p.get("expires", 0)
     except Exception:
         return False
+
+
+def pending_token(p):
+    """The id that `confirm-id` is keyed on, derived from the pending
+    record's own content.
+
+    Two properties do the security work, and both come from the content
+    derivation rather than from any secret:
+
+    * It is not a phrase. STT cannot produce "elevation:41:1754563200", so
+      the room cannot confirm anything however clean the audio is.
+    * It changes whenever the pending record does, so a click on a *stale*
+      button (an expired request, or one superseded by a newer elevation)
+      cannot confirm the request that replaced it — the mismatch is refused.
+
+    `scripts/ignis-web.py:read_pending` derives the same string for the
+    button it renders. Keep the two in step; `validate-ignis.sh`
+    (pending-id-agrees) fails if they drift."""
+    kind = "undo" if p.get("action") == "undo" else "elevation"
+    return "%s:%s:%s" % (kind, p.get("job_id", "?"), p.get("expires", 0))
+
+
+# The one sentence every "you cannot say this" path ends with. Voice arms a
+# confirmation; only a click clears one.
+CONFIRM_BY_BUTTON = ("Use the Confirm button on the page — I no longer take "
+                     "that by voice.")
 
 
 def canned(*variants):
@@ -1082,12 +1125,54 @@ def canned(*variants):
 
 
 def do_confirm():
+    """The spoken/typed `confirm` intent — a deliberate dead end.
+
+    This function no longer executes anything. It is what a confirm-shaped
+    utterance reaches, and its only job is to say so out loud: refusing
+    silently would look like a hang and send the user round the loop
+    repeating himself at the room. The pending record is left EXACTLY as it
+    was — the utterance must not consume the window the button still needs.
+    """
+    if pending_elevation():
+        log("confirm refused: voice cannot clear a pending action")
+        return canned(
+            "That one needs your hand, not your voice. " + CONFIRM_BY_BUTTON,
+            "I have it armed and waiting, but I will not act on a spoken "
+            "confirmation. " + CONFIRM_BY_BUTTON,
+            "Not by voice, I'm afraid — a misheard word is far too cheap a "
+            "key for that one. " + CONFIRM_BY_BUTTON)
+    return canned("There is nothing awaiting confirmation.",
+                  "Nothing is awaiting your confirmation at present.",
+                  "I have nothing pending for you to confirm.")
+
+
+def do_confirm_id(given_id):
+    """Execute the pending elevation or undo — the ONLY route that does.
+
+    Reached from exactly one place: `ignis-ctl.py confirm-id <id>`, which
+    `scripts/ignis-web.py` runs when the page's Confirm button is clicked
+    (`{"t":"confirm","id":…}`). It is deliberately not an intent, so
+    `route()` cannot produce it and no transcript can reach it.
+
+    The id must match `pending_token()` for the record on disk right now.
+    That is what makes a stale button harmless: the elevation the user is
+    looking at is not necessarily the one that is armed."""
     try:
         p = json.load(open(PENDING))
     except Exception:
         return canned("There is nothing awaiting confirmation.",
                       "Nothing is awaiting your confirmation at present.",
                       "I have nothing pending for you to confirm.")
+    want = pending_token(p)
+    if not given_id or given_id != want:
+        # Refuse WITHOUT consuming the pending record: the user clicked a
+        # button belonging to a different request, and the armed one is
+        # still legitimately waiting for its own click.
+        log("confirm-id rejected: got %r, current %r" % (given_id, want))
+        return canned("That confirmation is out of date — it belongs to a "
+                      "different request.",
+                      "That button is stale, I'm afraid. It does not match "
+                      "what is actually pending.")
     try:
         os.remove(PENDING)
     except OSError:
@@ -1147,8 +1232,9 @@ def _confirm_undo(p, job):
 
 def do_undo(intent):
     """Two-step, like elevation: report what would be thrown away, arm
-    pending, and only a spoken Confirm executes. Working-tree changes
-    only — committed work is refused (that needs his hands)."""
+    pending, and only a CLICKED Confirm executes (do_confirm_id — voice
+    can arm this but never fire it). Working-tree changes only — committed
+    work is refused (that needs his hands)."""
     job = resolve_job_target(intent.get("target"))
     if job is None:
         return canned("I have no task on record to undo.",
@@ -1196,8 +1282,8 @@ def do_undo(intent):
     atomic_write_json(PENDING, {
         "job_id": job["id"], "action": "undo", "untracked": untracked,
         "expires": int(time.time()) + 120})
-    return ("%s touched %d file%s — %d edited, %d new. Say 'confirm' "
-            "within two minutes and I will discard the lot."
+    return ("%s touched %d file%s — %d edited, %d new. Press Confirm on the "
+            "page within two minutes and I will discard the lot."
             % (label, total, "s" if total != 1 else "",
                len(modified), len(untracked)))
 
@@ -1248,8 +1334,9 @@ def do_dispatch(intent):
     name, d = proj
     jid = next_job_id()
     # Permission policy (akhil, 2026-07-15): tasks may edit files autonomously
-    # (acceptEdits); full permissions require the two-step spoken confirmation
-    # below — never granted directly off one routed utterance.
+    # (acceptEdits); full permissions require the two-step confirmation below,
+    # which since 2026-08-07 is a CLICK — never granted directly off one
+    # routed utterance, and never off a second utterance either.
     codename = assign_name()
     job = {"id": jid, "agent": agent, "project": name, "dir": d,
            "prompt": instruction, "status": "starting", "perm": "edits",
@@ -1261,8 +1348,8 @@ def do_dispatch(intent):
         save_job(job)
         set_pending(jid, None)
         return ("%s — task %d, %s on %s — would run with FULL permissions: "
-                "edits and commands, unattended. The task: %s. Say 'confirm' "
-                "within two minutes to proceed."
+                "edits and commands, unattended. The task: %s. Press Confirm "
+                "on the page within two minutes to proceed."
                 % (codename, jid, agent, name, instruction))
     spawn_job(job)
     log("dispatch job %d (%s): %s @ %s: %s"
@@ -1301,7 +1388,8 @@ def do_send(intent):
         save_job(job)
         set_pending(job["id"], instruction)
         return ("That follow-up for %s would run with FULL permissions. "
-                "Say 'confirm' within two minutes to proceed." % job_label(job))
+                "Press Confirm on the page within two minutes to proceed."
+                % job_label(job))
     job["status"] = "starting"
     spawn_job(job, continue_text=instruction)
     return "Understood. %s shall hear of it." % job_label(job)
@@ -1848,8 +1936,7 @@ def handle(text, do_speak=True):
     # missed). handsfree gates too — this one also covers hotkey/CLI
     # entry points. Shape and model-signal checks apply to everything;
     # only the raw confidence floor exempts FAST_PATH (short
-    # stereotyped phrases score noisily), and elevation confirms lose
-    # even that exemption below.
+    # stereotyped phrases score noisily).
     conf0, comp0, nos0 = stt_signals(text)
     if ignis_noise.looks_like_noise(text, None, comp0, nos0):
         log("noise gate: shape/model-signal, discarded %r" % text[:80])
@@ -1858,16 +1945,10 @@ def handle(text, do_speak=True):
             and not FAST_PATH.match(text.strip()):
         log("noise gate: stt conf %.2f, discarded %r" % (conf0, text[:80]))
         return ""
-    # Elevation confirms don't get the FAST_PATH exemption above: while
-    # an elevation is pending, a confirm-shaped phrase must ALSO be
-    # clean audio, or a TV's "go ahead" runs a bypassPermissions job.
-    # Silent discard — answering the room is how phantom conversations
-    # start, and his own repeat will score above the bar.
-    if (conf0 is not None and conf0 < CONFIRM_CONF
-            and CONFIRMISH.match(text.strip()) and pending_elevation()):
-        log("confirm gate: conf %.2f too low to elevate, ignored %r"
-            % (conf0, text[:80]))
-        return ""
+    # There is no confirm-confidence gate here any more, and its absence is
+    # the point: a confirm-shaped phrase can no longer do anything at ANY
+    # confidence, so the audio quality of one stopped mattering. See the
+    # CONFIRMISH note near the top of this file before reinstating one.
     # Barge-in: if the user starts talking while this command is still being
     # processed, its spoken output is stale — mute it (text still logged).
     epoch0 = speak_epoch()
@@ -2001,6 +2082,8 @@ def handle(text, do_speak=True):
     elif kind == "voicemode":
         reply = do_voicemode(intent)
     elif kind == "confirm":
+        # Refuses and says why; never executes. The ONLY executing route is
+        # the `confirm-id` verb in main(), keyed on pending_token().
         reply = do_confirm()
     elif kind == "silence":
         hush()
@@ -2055,6 +2138,20 @@ def main(argv):
         print(do_diff({"intent": "diff", "target": args[0] if args else None}))
     elif cmd == "undo":
         print(do_undo({"intent": "undo", "target": args[0] if args else None}))
+    elif cmd == "confirm-id":
+        # The button. Not an intent, so route() can never produce it and no
+        # transcript can reach it; the id is content-derived, so nothing the
+        # user could say would match it even if a route existed. Speaks the
+        # outcome like `status` does — a click deserves an audible answer.
+        reply = do_confirm_id(args[0] if args else "")
+        speak(reply)
+        print(reply)
+    elif cmd == "pending-id":
+        # Debug/validation: what confirm-id currently expects, or nothing.
+        try:
+            print(pending_token(json.load(open(PENDING))))
+        except Exception:
+            return 1
     elif cmd == "parse-when":
         secs = parse_when(args[0] if args else "")
         print(-1 if secs is None else secs)

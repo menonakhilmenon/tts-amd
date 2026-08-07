@@ -79,7 +79,8 @@ IGNIS_NO_SPEAK=1 ignis --once "status report"
 
 | File | Purpose | Format | Written by |
 |---|---|---|---|
-| `~/.config/voicemode/enabled` | Global kill switch for spoken agent replies | Zero-byte file — its **existence** is the entire value | `voicemode on` / `voicemode off` |
+| `~/.config/voicemode/enabled` | Global kill switch for spoken agent replies | Zero-byte file — its **existence** is the entire value | `voicemode on` / `voicemode off`, **and** `scripts/ignis-web.py` automatically on first/last browser session |
+| `~/.config/voicemode/web-token` | Session token the browser front-end's page and `_speak_raw`'s web sink authenticate with | Single line, 32 hex chars, mode 0600 | `scripts/ignis-web.py`, on first start |
 | `~/.config/voicemode/projects` | Maps spoken project names to directories | One `name<TAB>/absolute/dir` per line | Seeded by `scripts/install-voice.sh`, edited by hand |
 | `~/.config/voicemode/ntfy-topic` | Topic for phone push notifications | Single line, the topic name | By hand |
 | `~/.claude/settings.json` | Registers four Claude Code hook events (`Stop`, `Notification`, `SessionStart`, `SessionEnd`) across three hook scripts | JSON | `scripts/install-voice.sh` (`jq` merge, backup at `.bak-voice`) |
@@ -92,9 +93,33 @@ Read by `agentspeak` before every utterance and by `scripts/ignis-gamemode.sh`
 when it parks and restores state. `agentspeak --force` bypasses it, which is how
 reminders and the `voice` REPL still speak while it is off.
 
+**Since the browser front-end, this file has a second writer.** `scripts/ignis-web.py`
+creates it when the first browser session connects and removes it when the last one
+disconnects — including on an abrupt drop (a reaper watches for silent sockets) and on
+server shutdown. This is deliberate: it is what makes every hook, the OpenCode plugin and
+every reminder page-gated without a line changed in any of them (`docs/web-protocol.md`
+§6). The practical effect is that `voicemode status` no longer purely reflects your last
+manual toggle if `ignis-web.service` is installed and running: closing the last browser
+tab silently turns it off again, even if you ran `voicemode on` yourself a minute earlier.
+
 **Without it:** every hook-driven and plugin-driven reply is a silent exit 0 —
 no error, no log line you would notice. This is the single most common "why is
 it not talking". Run `voicemode status` first, always.
+
+### `~/.config/voicemode/web-token`
+
+Created by `scripts/ignis-web.py` on its first start (mode 0600, 32 hex chars,
+written tmp-then-rename so it is never briefly world-readable). Two things read it: the
+browser page, injected into `index.html` as `window.IGNIS_TOKEN` when the server serves
+it, and `_speak_raw`'s web sink, which reads the file directly and sends it as
+`X-Ignis-Token` on `POST /speak`. `127.0.0.1` is not a trust boundary in a browser — any
+page you visit can attempt a request to this port — so every write path this server has
+(`/speak`, the WebSocket) requires it. Contract: `docs/web-protocol.md` §2. Rationale:
+`docs/web-migration.md` §5.9.
+
+**Without it:** `ignis-web.py` creates it on first launch; there is nothing to configure.
+Deleting it forces a new token on next start, which invalidates any page that has the old
+one cached — reload the page.
 
 ### `~/.config/voicemode/projects`
 
@@ -252,6 +277,34 @@ first-audio latency against seam artefacts in the streamed audio.
 | `IGNIS_CONV_IDLE_S` | `90` | Seconds of idle before an open conversation closes and the wake word is required again. |
 | `PULSE_SINK` | unset | Set to `ignis_aec_sink` for child processes once echo cancellation is up, so Ignis's own speech becomes the cancellation reference. |
 
+### The browser front-end
+
+Read by `scripts/ignis-web.py` (the server) and, for the sink-selection variables, by
+`_speak_raw` (the client every other speech producer already goes through). Full
+contract: [docs/web-protocol.md](web-protocol.md). Status: acoustically validated
+(2026-08-07) — see
+[architecture.md §6](architecture.md#6-the-listen-paths-hands-free-and-the-browser).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `IGNIS_WEB_HOST` | `127.0.0.1` | Bind address. Anything other than loopback logs a startup warning rather than refusing — this server can dispatch coding agents, so leaving loopback has to be a deliberate choice |
+| `IGNIS_WEB_PORT` | `8787` | Bind port |
+| `IGNIS_WEB_ORIGINS` | unset | Comma-separated extra allowed `Origin` header values, beyond `http://localhost:8787` / `http://127.0.0.1:8787` |
+| `IGNIS_WEB_HOSTS` | unset | Comma-separated extra allowed `Host` header values, same idea — the DNS-rebinding defence |
+| `IGNIS_WEB_LOG` | `<repo>/.voice/web.log` | Server log, rotated by rename at 2 MB |
+| `IGNIS_WEB_LEAD` | `0.25` | Seconds of playback lead the server paces TTS sends to, so a barge-in throws away as little already-streamed audio as possible |
+| `IGNIS_WEB_DUCK` | `1` | Set `0` to stop ducking other PC audio while the browser speaks |
+| `IGNIS_WEB_IDLE_DEAD` | `75` | Seconds of client silence (no ping, no audio, no anything) before the reaper closes a session and, if it was the last one, clears the presence flag |
+| `IGNIS_WEB_SINK` | `1` | Read by `_speak_raw`, not the server. Set `0` to skip the web-sink probe unconditionally and always use the local `paplay` path, even if `ignis-web.py` is up |
+| `IGNIS_SPEAK_SOURCE` | `cli` | Read by `_speak_raw`'s web sink; tags the utterance's origin in `ignis-web.py`'s queue and log. `agentspeak` sets it to its own `--source` |
+
+> `IGNIS_WEB_SINK=0` is the practical escape hatch when `ignis-web.service` is running
+> with no browser tab open: without it, every speech producer on the machine — hooks,
+> reminders, `agentspeak`, everything — silently drops into the server's empty speech
+> queue instead of falling back to the PC speakers, because `POST /speak` still answers
+> `200` with zero sessions connected (`docs/web-protocol.md` §6). See
+> [troubleshooting.md](troubleshooting.md) if speech has gone quiet after installing this.
+
 ### Noise and confidence gating
 
 The listener will not act on everything it hears. Two families of setting decide
@@ -267,7 +320,7 @@ that tightens those floors while the room is noisy.
 | `IGNIS_MEDIA_WAKE_CONF` | `-0.6` | Ceiling of the gray band. While media is judged to be playing, a wake word between `IGNIS_NOISE_CONF` and this value is demoted to a bare confirmation prompt instead of being obeyed. |
 | `IGNIS_MEDIA_WINDOW` | `120` | Seconds of transcript history the media detector looks back over. |
 | `IGNIS_MEDIA_CHATTER_MIN` | `3` | Non-wake speech events within that window before the room counts as "media playing". Raise it to make the gray-band demotion rarer. |
-| `IGNIS_CONFIRM_CONF` | `-0.6` | Minimum confidence for a spoken "yes" to clear a pending elevated action. A confirmation is worth more than an ordinary command, so it is held to a higher bar. |
+| ~~`IGNIS_CONFIRM_CONF`~~ | — | **Removed 2026-08-07.** It set a confidence bar for a spoken "yes" to clear a pending elevated action. Confirmation is now **button-only** — voice is refused at any confidence — so the knob no longer exists. See [architecture.md](architecture.md) and the controller's `CONFIRMISH` note. |
 | `IGNIS_STT_CONF` | unset | This utterance's average log-probability, injected by the listener into the controller's environment. Overrides whatever is on disk in `stt-last.json`. |
 | `IGNIS_STT_COMP` | unset | This utterance's compression ratio, injected the same way. |
 | `IGNIS_STT_NO_SPEECH` | unset | This utterance's no-speech probability, injected the same way. |
@@ -555,9 +608,11 @@ borderline utterances are dropped silently rather than confirmed. Move
 ### `STT_ENGINE=parakeet` and every confidence gate
 
 Parakeet emits no confidence, no compression ratio and no no-speech probability.
-`IGNIS_NOISE_CONF`, `IGNIS_NOISE_COMP`, `IGNIS_NOISE_NO_SPEECH`,
-`IGNIS_MEDIA_WAKE_CONF` and `IGNIS_CONFIRM_CONF` all **fail open** with no
-values to compare against. The listener becomes considerably more credulous, and
+`IGNIS_NOISE_CONF`, `IGNIS_NOISE_COMP`, `IGNIS_NOISE_NO_SPEECH` and
+`IGNIS_MEDIA_WAKE_CONF` all **fail open** with no values to compare
+against. (Confirming an elevation is no longer among the things a
+confidence gate protects — that is button-only now, so it is unaffected
+by the engine choice.) The listener becomes considerably more credulous, and
 the media gate stops working entirely. Keep `whisper` unless you have measured
 the trade for your own room.
 
@@ -570,3 +625,5 @@ the trade for your own room.
 - [scripts-reference.md](scripts-reference.md) — per-script detail, including the units and timers
 - [architecture.md](architecture.md) — why the local-first, cloud-fallback shape exists
 - [troubleshooting.md](troubleshooting.md) — when a setting looks right and behaviour still does not
+- [web-protocol.md](web-protocol.md) — the browser front-end's interface contract in full
+- [web-migration.md](web-migration.md) — why the browser front-end is built the way it is
