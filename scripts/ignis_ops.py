@@ -494,24 +494,28 @@ class Ctx(object):
     `caller` is one of cli/ui/voice and is checked against the op's caller
     flags before the body runs.
 
-    `confirmed` is a TRANSITIONAL escape hatch:
-    it says the caller has already satisfied this op's confirmation
-    requirement through a mechanism outside this module — today that is
-    ignis-web.py's in-memory `hub.agent_confirms`, redeemed in `on_text`
-    before `_run_agent_op` is ever reached (ignis-web.py:1924-1935). Phase 3
-    moves the page onto `{"t":"op"}` with a token from this module's store and
-    DELETES this flag. Nothing else may set it, and no op may ever set it for
-    itself — an op that performs its own confirmation inline instead of arming
-    is exactly what docs/command-protocol.md §3.4 forbids."""
+    THERE IS NO `confirmed` ESCAPE HATCH ANY MORE, and its removal is the
+    point of Phase 3. Phase 1a added one because ignis-web.py kept its row
+    confirmations in a second store (`hub.agent_confirms`, in memory) and
+    redeemed them in `on_text` before the op was ever reached, so an op that
+    armed a token of its own would have double-gated every dismiss. Phase 3
+    put the page's row actions on THIS store, deleted the in-memory one, and
+    with it the only thing that ever set this flag.
 
-    __slots__ = ("caller", "invocation", "log", "confirmed")
+    Nothing may bring it back. A flag that says "some other code already took
+    the confirmation" is indistinguishable, at the point execute() reads it,
+    from a caller asserting its own permission — and it skipped the branch
+    that hands `captured` to a body, which is the only thing standing between
+    `elevated: true` and `perm: "full"` (§5.4). A transport that gates an op
+    the op layer does not gate arms and redeems a REAL record through arm()
+    and take(); see §2.9 and ignis-web.py's `UI_CONFIRM_OPS`."""
 
-    def __init__(self, caller="cli", invocation=None, logger=None,
-                 confirmed=False):
+    __slots__ = ("caller", "invocation", "log")
+
+    def __init__(self, caller="cli", invocation=None, logger=None):
         self.caller = caller if caller in CALLERS else "cli"
         self.invocation = invocation
         self.log = logger or _default_log
-        self.confirmed = bool(confirmed)
 
 
 # ------------------------------------------------------------------ registry
@@ -954,7 +958,7 @@ def execute(name, args=None, ctx=None, confirm=None):
                 return envelope(name, refusal)
 
         record = None
-        if spec.confirm_class(bound) == "token" and not ctx.confirmed:
+        if spec.confirm_class(bound) == "token":
             if confirm:
                 record, err = take(confirm, name, bound)
                 if err is not None:
@@ -1654,7 +1658,7 @@ def _send_prepare(ctx, job_id, instruction, elevated):
     is the ONLY thing that tells the body a token was really redeemed.
     execute() passes `captured` from the redeemed record and from nowhere
     else, so `perm: "full"` cannot be reached by an `elevated: true` argument
-    alone, nor by the `ctx.confirmed` escape hatch (§5.4)."""
+    alone (§5.4)."""
     job, err = _send_target(ctx, job_id)
     if err is not None:
         return err
@@ -1699,9 +1703,9 @@ def job_send(ctx, job_id, instruction, elevated, captured=None):
     `{"t":"op", ..., "confirm": <token>}` redeems by re-executing THIS op
     (§4.2) and never passes through `confirm.redeem` at all.
 
-    An elevated call that reaches the body WITHOUT a redeemed record — the
-    ctx.confirmed escape hatch — still spawns with "edits". Failing safe is
-    the direction to fail in."""
+    An elevated call that reaches the body WITHOUT a redeemed record still
+    spawns with "edits" — the branch is guarded by `captured`, not by the
+    argument. Failing safe is the direction to fail in."""
     job, err = _send_target(ctx, job_id)
     if err is not None:
         return err
@@ -1878,9 +1882,9 @@ def job_dispatch(ctx, agent, project_dir, instruction, elevated,
     THIS IS WHERE `perm: "full"` IS WRITTEN, and the branch it is written in
     is reachable from exactly one place: `captured` is non-empty only when
     execute() redeemed a real confirm record for this invocation (`record`,
-    execute() above). Not from `elevated` alone, which would also be true on
-    the `ctx.confirmed` escape hatch; not from a caller's say-so, which is
-    not a thing this signature can express. §5.4 said the write belongs in
+    execute() above). Not from `elevated` alone, which any caller can assert;
+    not from a caller's say-so, which is not a thing this signature can
+    express. §5.4 said the write belongs in
     `confirm.redeem` and that is now corrected in the document, because
     `{"t":"op", ..., "confirm": <token>}` (§4.2) redeems by re-executing THIS
     op with the token — a redeem route that never passes through
@@ -2031,9 +2035,8 @@ def job_undo(ctx, job_id, captured=None):
 
     Voice may ARM this (it is the whole point of the two-step) and may never
     fire it: `confirm="token"` with no `confirm_if`, so the body is
-    unreachable without a redeemed record. Called without one — the
-    ctx.confirmed escape hatch, which no caller sets for this op — `captured`
-    is None and nothing is deleted at all."""
+    unreachable without a redeemed record. Called without one, `captured` is
+    None and nothing is deleted at all."""
     job = load_job_exact(job_id)
     if job is None:
         return Err("no_such_job", "no job %s on record" % job_id,
@@ -2123,18 +2126,17 @@ def confirm_redeem(ctx, id, op=None, args=None):
     if args is not None and rec.get("args") != args:
         return Err("mismatch", "that confirmation was for something else",
                    id=id, armed_for=rec.get("op"))
-    # ctx.confirmed is CLEARED for the inner call, and that is not tidiness.
-    # It is the transitional escape hatch that says "some store outside this
-    # module already took the confirmation" (ignis-web.py's in-memory
-    # `hub.agent_confirms`), and it makes execute() skip the confirm rule
-    # entirely — which here would mean the token is never consumed, `captured`
-    # never reaches the body, and an elevated dispatch allocates a SECOND task
-    # with "edits" while the reserved one sits `pending` on the board for ever
-    # and the token stays armed. Every one of those is wrong, and all four
-    # come from one flag. Redeeming a token IS the confirmation; nothing may
-    # stand in for the record this op was handed the id of.
+    # The inner call carries the caller and nothing else. It once had to
+    # explicitly clear `ctx.confirmed`, because a caller holding that flag
+    # would have made execute() skip the confirm rule here — leaving the
+    # token unconsumed, `captured` never reaching the body, and an elevated
+    # dispatch allocating a SECOND task with "edits" while the reserved one
+    # sat `pending` on the board for ever. Phase 3 deleted the flag outright
+    # (see `Ctx`), so there is nothing left to clear; the rule it protected
+    # stands either way. Redeeming a token IS the confirmation, and nothing
+    # may stand in for the record this op was handed the id of.
     inner_ctx = Ctx(caller=ctx.caller, invocation=ctx.invocation,
-                    logger=ctx.log, confirmed=False)
+                    logger=ctx.log)
     inner = execute(rec["op"], rec["args"], inner_ctx, confirm=id)
     if not inner["ok"]:
         err = dict(inner["error"])
