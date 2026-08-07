@@ -124,37 +124,46 @@ CALLERS = ("cli", "ui", "voice")
 
 EXACT_TYPES = frozenset(("integer", "session", "path", "array", "object"))
 
+# Declaration order is PROMPT order: the fields of an op are rendered in the
+# order they appear here, so "agent, project, instruction, elevated" and
+# "when, text" read the way the hand-written prompt they replaced did. A
+# model reads a field list as a checklist, and a reshuffled one is a reworded
+# prompt whether anyone meant it or not.
+#
+# `help` is the parenthetical each field gets in the generated prompt. It has
+# to be as dense as the hand-written version was: dropping "null for a bare
+# timer" from `text` cost the reminder its words within one test run.
 SPOKEN_SLOTS = {
-    "target": {
-        "type": ["string", "null"],
-        "help": "the words identifying WHICH task or session, verbatim from "
-                "the user (\"task three\", \"the clock task\", \"Prompto\", "
-                "\"the claude session in tts amd\", \"all\"); null when the "
-                "user named none"},
-    "project": {
-        "type": ["string", "null"],
-        "help": "the project or directory name as the user said it; null if "
-                "none was named"},
-    "instruction": {
-        "type": ["string", "null"],
-        "help": "what the agent is to do, imperative"},
-    "text": {
-        "type": ["string", "null"],
-        "help": "free text the user supplied — a reminder's words, or their "
-                "own remark copied VERBATIM (never your answer to it)"},
-    "when": {
-        "type": ["string", "null"],
-        "help": "the time phrase VERBATIM (\"in 20 minutes\", \"at 6 pm\")"},
     "agent": {
         "type": ["string", "null"],
-        "help": "which agent, when the user named one"},
-    "setting": {
-        "type": ["string", "null"], "enum": ["on", "off"],
-        "help": "on or off"},
+        "help": "which agent, null if the user did not say"},
+    "project": {
+        "type": ["string", "null"],
+        "help": "the project/directory name mentioned, null if none"},
+    "target": {
+        "type": ["string", "null"],
+        # Terse on purpose: eight ops carry this slot, so every word here is
+        # paid for eight times in a prompt the router reads on every command.
+        # The worked examples below it are where the density belongs.
+        "help": "the user's own words for WHICH one, verbatim; null = the "
+                "latest"},
+    "instruction": {
+        "type": ["string", "null"],
+        "help": "the task, imperative"},
     "elevated": {
         "type": ["boolean", "null"],
-        "help": "true ONLY if the user explicitly grants full or all "
-                "permissions"},
+        "help": "true ONLY if the user explicitly grants full/all "
+                "permissions, e.g. \"with full permissions\""},
+    "when": {
+        "type": ["string", "null"],
+        "help": "the time phrase VERBATIM, e.g. \"in 20 minutes\", "
+                "\"at 6 pm\""},
+    "text": {
+        "type": ["string", "null"],
+        "help": "what to say, null for a bare timer"},
+    "setting": {
+        "type": ["string", "null"], "enum": ["on", "off"],
+        "help": "\"on\" or \"off\""},
 }
 
 # The closed error vocabulary of docs/command-protocol.md §1.2. Adding a code
@@ -703,6 +712,14 @@ def catalog(for_caller=None):
     return out
 
 
+def voice_fields(name):
+    """[(slot, arg)] for one op, in SPOKEN_SLOTS declaration order — which is
+    prompt order (see the note there)."""
+    declared = REGISTRY[name].voice_args or {}
+    return [(slot, declared[slot]) for slot in SPOKEN_SLOTS
+            if slot in declared]
+
+
 def voice_schema(extra_ops=()):
     """The router's JSON schema, GENERATED from catalog("voice").
 
@@ -729,7 +746,7 @@ def voice_schema(extra_ops=()):
         spec = REGISTRY[name]
         if not spec.voice:
             continue
-        for slot, arg in sorted((spec.voice_args or {}).items()):
+        for slot, arg in voice_fields(name):
             shape = {k: v for k, v in SPOKEN_SLOTS[slot].items()
                      if k != "help"}
             declared = spec.args.get(arg) or {}

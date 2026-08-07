@@ -228,69 +228,122 @@ INTENT_OPS = {
 # that only hold if everybody agrees which file it is.
 REMINDERS_FILE = ignis_ops.REMINDERS_FILE
 
-ROUTER_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "intent": {"type": "string", "enum": sorted(INTENTS)},
-        "agent": {"type": ["string", "null"], "enum": ["claude", "opencode", None]},
-        "project": {"type": ["string", "null"]},
-        "target": {"type": ["string", "null"]},
-        "instruction": {"type": ["string", "null"]},
-        "setting": {"type": ["string", "null"],
-                    "enum": ["on", "off", "cancel", None]},
-        "text": {"type": ["string", "null"]},
-        "when": {"type": ["string", "null"]},
-        "elevated": {"type": ["boolean", "null"]},
-    },
-    "required": ["intent"],
+# The two verbs the router may emit that are deliberately NOT ops
+# (docs/command-protocol.md §0.2, §3.4). `chat` IS the absence of a verb —
+# conversation, recollection, character — and `confirm` is a refusal that says
+# so out loud. Both are named in the generated enum rather than left to a
+# fallback, because a model that has no word for "the user just said hello"
+# reaches for the nearest op instead.
+#
+# Their prompt lines are hand-written — including the field clause, because
+# `chat`'s `text` means something different from `reminder.create`'s and the
+# hand-written prompt these replaced said so.
+NON_OPS = {
+    "chat": ("anything else — greetings, questions, remarks, and "
+             "memory/recollection questions (\"do you remember ...\", "
+             "\"what happened yesterday/last week\", \"what did we do ...\").",
+             "text (the user's words copied VERBATIM — never your own "
+             "answer)"),
+    "confirm": ("the user confirms/approves a pending request (\"confirm\", "
+                "\"yes do it\", \"approved\").", ""),
 }
 
-ROUTER_PROMPT = """You route voice commands for Ignis, a controller of coding agents (claude and opencode) on one machine. Reply ONLY with a JSON object, no prose.
+# Which ops the router may name. GENERATED — `catalog("voice")` filters on the
+# registry's own `voice` flag, so `confirm.redeem` is not in this list and the
+# model is never told the op exists (docs/command-protocol.md §3.4). Adding a
+# voice=True op puts it here, in the schema and in the prompt at once.
+ROUTER_OPS = sorted(ignis_ops.catalog("voice")) + sorted(NON_OPS)
 
-Intents:
-- "status": user asks what the agents are doing, progress, anything running, a report.
-- "dispatch": start a NEW task. Fields: agent ("claude" or "opencode", null if unspecified), project (the project/directory name mentioned, null if none), instruction (the task, imperative), elevated (true ONLY if the user explicitly grants full/all permissions, e.g. "with full permissions").
-- "send": give a follow-up instruction to an EXISTING/most recent task, or to an active agent SESSION ("tell the claude session in tts amd to ..."). Fields: target (words identifying which task or session, null = latest), instruction.
-- "read": read out / repeat what a task, session, or agent SAID (its reply). Fields: target. NOT for memory/recollection questions.
-- "diff": what a task CHANGED on disk — files touched, edits, commits ("what did task three change", "what files did it touch", "show me the diff"). Fields: target.
-- "undo": throw away / revert a task's changes ("undo task three", "revert what Rydia did"). Fields: target. NOT for stopping a running task (that is "stop").
-- "reminder": remind or timer at a future time ("remind me in 20 minutes to stretch", "set a timer for five minutes"). Fields: when (the time phrase VERBATIM, e.g. "in 20 minutes", "at 6 pm"), text (what to say, null for a bare timer).
-- "reminders": list pending reminders, or cancel one/all. Fields: setting ("cancel" to cancel, null to list), target (which reminder by its words, "all", or null).
-- "stop": stop/cancel/kill a task. Fields: target.
-- "projects": list known projects.
-- "voicemode": mute/unmute spoken agent replies. Fields: setting ("on"/"off").
-- "silence": stop speaking right now / be quiet.
-- "confirm": the user confirms/approves a pending request ("confirm", "yes do it", "approved").
-- "chat": anything else — greetings, questions, remarks, and memory/recollection questions ("do you remember ...", "what happened yesterday/last week", "what did we do ..."). Fields: text (the user's words copied VERBATIM — never your own answer).
+# The schema the model answers, generated from the same catalogue. Its
+# properties are SPOKEN SLOTS — descriptions — and never an op's exact
+# arguments: `ignis_ops.op()` refuses at import to let a slot share a name
+# with an argument of an EXACT type, so there is no `job_id`, `session`,
+# `project_dir`, `seconds` or `units` in here for a model to invent. Turning
+# "task three" into 42 is bind()'s, below.
+ROUTER_SCHEMA = ignis_ops.voice_schema(extra_ops=sorted(NON_OPS))
 
-Examples:
-"what are you all working on" -> {"intent":"status"}
-"have claude add unit tests in the blog project" -> {"intent":"dispatch","agent":"claude","project":"blog","instruction":"add unit tests"}
-"start an open code task in tts amd to clean up the readme" -> {"intent":"dispatch","agent":"opencode","project":"tts amd","instruction":"clean up the readme"}
-"have claude rebase the blog repo with full permissions" -> {"intent":"dispatch","agent":"claude","project":"blog","instruction":"rebase the repo","elevated":true}
-"tell task two to also update the docs" -> {"intent":"send","target":"task two","instruction":"also update the docs"}
-"what did the claude task say" -> {"intent":"read","target":"claude"}
-"what did task three change" -> {"intent":"diff","target":"task three"}
-"what files did the opencode task touch" -> {"intent":"diff","target":"opencode"}
-"undo what task two did" -> {"intent":"undo","target":"task two"}
-"remind me in 20 minutes to stretch" -> {"intent":"reminder","when":"in 20 minutes","text":"stretch"}
-"set a timer for five minutes" -> {"intent":"reminder","when":"in five minutes","text":null}
-"remind me at 6 pm to check the oven" -> {"intent":"reminder","when":"at 6 pm","text":"check the oven"}
-"what reminders do i have" -> {"intent":"reminders"}
-"cancel the stretch reminder" -> {"intent":"reminders","setting":"cancel","target":"stretch"}
-"cancel all reminders" -> {"intent":"reminders","setting":"cancel","target":"all"}
-"cancel the opencode task" -> {"intent":"stop","target":"opencode"}
-"stop task three" -> {"intent":"stop","target":"task three"}
-"what projects do you know" -> {"intent":"projects"}
-"mute the agents" -> {"intent":"voicemode","setting":"off"}
-"be quiet" -> {"intent":"silence"}
-"confirm" -> {"intent":"confirm"}
-"yes go ahead" -> {"intent":"confirm"}
-"can you confirm that it works" -> {"intent":"chat","text":"can you confirm that it works"}
-"good morning ignis" -> {"intent":"chat","text":"good morning ignis"}
-"do you remember the qwen branch from yesterday" -> {"intent":"chat","text":"do you remember the qwen branch from yesterday"}
-"what happened last week with the blog project" -> {"intent":"chat","text":"what happened last week with the blog project"}
-"""
+# Reverse of INTENT_OPS, plus the two non-ops. `route()` still reports an
+# `intent` beside the op it chose: every caller that reads a routed dict —
+# `ignis-ctl.py route`, `plan`, the log line in handle(), the validation suite
+# — has always keyed on it, and derived from one table it cannot disagree with
+# the ops. It is a LABEL now, not a decision: nothing dispatches on it.
+OP_INTENT = {name: intent for intent, names in INTENT_OPS.items()
+             for name in names}
+OP_INTENT.update({name: name for name in NON_OPS})
+
+
+def _router_prompt():
+    """The routing prompt, GENERATED from the catalogue and SPOKEN_SLOTS.
+
+    Every op line is its own `speech=` string and its own `voice_args`, so a
+    new op becomes speakable without anyone editing prose here — which is the
+    whole point of Phase 4's first half. The examples below stay hand-written
+    and hand-tuned: they teach the model which words mean which verb, which is
+    knowledge the registry does not have.
+
+    The one instruction that is NOT generated is the prohibition. The schema
+    already makes an invented task number unexpressible; saying so as well
+    costs nothing and stops the model padding a target with one."""
+    lines = [
+        "You route voice commands for Ignis, a controller of coding agents "
+        "(claude and opencode) on one machine. Reply ONLY with a JSON "
+        "object, no prose.",
+        "",
+        "Choose exactly one \"op\" and fill only the fields it lists:",
+    ]
+    cat = ignis_ops.catalog("voice")
+    for name in ROUTER_OPS:
+        if name in NON_OPS:
+            desc, fields = NON_OPS[name]
+        else:
+            desc = cat[name]["speech"]
+            fields = ", ".join(
+                "%s (%s)" % (slot, ignis_ops.SPOKEN_SLOTS[slot]["help"])
+                for slot, _ in ignis_ops.voice_fields(name))
+        lines.append('- "%s": %s%s' % (
+            name, desc, (" Fields: %s." % fields) if fields else ""))
+    lines += [
+        "",
+        "NEVER invent a task number, a session id, a file path or a count. "
+        "You do not know which task \"the clock task\" is and you are not "
+        "being asked: copy the user's own words into \"target\" and they "
+        "will be resolved for you.",
+        "",
+        "Examples:",
+        '"what are you all working on" -> {"op":"status.facts"}',
+        '"have claude add unit tests in the blog project" -> {"op":"job.dispatch","agent":"claude","project":"blog","instruction":"add unit tests"}',
+        '"start an open code task in tts amd to clean up the readme" -> {"op":"job.dispatch","agent":"opencode","project":"tts amd","instruction":"clean up the readme"}',
+        '"have claude rebase the blog repo with full permissions" -> {"op":"job.dispatch","agent":"claude","project":"blog","instruction":"rebase the repo","elevated":true}',
+        '"tell task two to also update the docs" -> {"op":"job.send","target":"task two","instruction":"also update the docs"}',
+        '"tell the claude session in tts amd to run the tests" -> {"op":"session.send","target":"the claude session in tts amd","instruction":"run the tests"}',
+        '"what did the claude task say" -> {"op":"job.read","target":"claude"}',
+        '"what did the session in the blog project say" -> {"op":"session.read","target":"the session in the blog project"}',
+        '"what did task three change" -> {"op":"job.diff","target":"task three"}',
+        '"what files did the opencode task touch" -> {"op":"job.diff","target":"opencode"}',
+        '"undo what task two did" -> {"op":"job.undo","target":"task two"}',
+        '"remind me in 20 minutes to stretch" -> {"op":"reminder.create","when":"in 20 minutes","text":"stretch"}',
+        '"set a timer for five minutes" -> {"op":"reminder.create","when":"in five minutes","text":null}',
+        '"remind me at 6 pm to check the oven" -> {"op":"reminder.create","when":"at 6 pm","text":"check the oven"}',
+        '"what reminders do i have" -> {"op":"reminder.list"}',
+        '"cancel the stretch reminder" -> {"op":"reminder.cancel","target":"stretch"}',
+        '"cancel all reminders" -> {"op":"reminder.cancel","target":"all"}',
+        '"cancel the opencode task" -> {"op":"job.stop","target":"opencode"}',
+        '"stop task three" -> {"op":"job.stop","target":"task three"}',
+        '"what projects do you know" -> {"op":"projects.list"}',
+        '"mute the agents" -> {"op":"voicemode.set","setting":"off"}',
+        '"be quiet" -> {"op":"speech.cancel"}',
+        '"confirm" -> {"op":"confirm"}',
+        '"yes go ahead" -> {"op":"confirm"}',
+        '"can you confirm that it works" -> {"op":"chat","text":"can you confirm that it works"}',
+        '"good morning ignis" -> {"op":"chat","text":"good morning ignis"}',
+        '"do you remember the qwen branch from yesterday" -> {"op":"chat","text":"do you remember the qwen branch from yesterday"}',
+        '"what happened last week with the blog project" -> {"op":"chat","text":"what happened last week with the blog project"}',
+        "",
+    ]
+    return "\n".join(lines)
+
+
+ROUTER_PROMPT = _router_prompt()
 
 WORD_NUMS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
              "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
@@ -895,7 +948,38 @@ def save_clarify_pending(original, question):
 
 # --------------------------------------------------------------------- router
 
+def _routed(parsed, text):
+    """One model answer as a SPOKEN dict, or None if it named nothing usable.
+
+    The router's entire output is an op name and a handful of descriptions.
+    Everything outside the generated schema is dropped rather than passed on:
+    the local calls are schema-constrained and cannot produce a stray key, but
+    the cloud fallback goes through `extract_json` and could — and a key the
+    schema never declared is, by construction, one nobody validated.
+
+    `intent` is added, not read: it is the label OP_INTENT gives this op so
+    that every existing reader of a routed dict keeps working (§4.1's
+    one-release promise covers `ignis-ctl.py route`, which the suite asserts
+    on). Nothing dispatches on it."""
+    if not isinstance(parsed, dict) or parsed.get("op") not in ROUTER_OPS:
+        return None
+    spoken = {k: v for k, v in parsed.items()
+              if k in ROUTER_SCHEMA["properties"]}
+    spoken["intent"] = OP_INTENT[spoken["op"]]
+    if spoken["op"] == "chat" and not (spoken.get("text") or "").strip():
+        # The local router sometimes writes its own answer into `text`, or
+        # nothing at all; do_chat prefers the user's actual words anyway.
+        spoken["text"] = text
+    return spoken
+
+
 def route(text):
+    """An utterance -> an op and the words that describe its arguments.
+
+    This is the STOCHASTIC half and the whole of it: a model chooses the verb
+    and copies out the descriptions, and it never performs the verb, never
+    names an identity, and never sees an op it may not invoke. bind() below is
+    what turns "the clock task" into `{"job_id": 42}`."""
     user = 'Command: "%s"' % text
     # Smart local model first (routes better than the 3B and stays off the
     # cloud); 3B as the quick local fallback; cloud only as a last resort.
@@ -905,19 +989,20 @@ def route(text):
             ("local", lambda: llm_local(ROUTER_PROMPT, user,
                                         schema=ROUTER_SCHEMA))):
         try:
-            parsed = json.loads(call())
-            if parsed.get("intent") in INTENTS:
-                return parsed
-            raise ValueError("bad intent")
+            spoken = _routed(json.loads(call()), text)
+            if spoken is not None:
+                return spoken
+            raise ValueError("bad op")
         except Exception as e:
             log("%s route failed (%s)" % (name, e))
     try:
-        parsed = extract_json(llm_cloud(ROUTER_PROMPT + "\n" + user))
-        if parsed and parsed.get("intent") in INTENTS:
-            return parsed
+        spoken = _routed(extract_json(llm_cloud(ROUTER_PROMPT + "\n" + user)),
+                         text)
+        if spoken is not None:
+            return spoken
     except Exception as e:
         log("cloud route failed (%s)" % e)
-    return {"intent": "chat", "text": text}
+    return {"op": "chat", "intent": "chat", "text": text}
 
 
 # ------------------------------------------------------------------- speaking
@@ -1140,44 +1225,309 @@ def private_session_named(target):
     return sess if named else None
 
 
-def send_to_session(sess, instruction, caller="voice"):
-    """phrase() over `session.send` — and the privacy refusal in front of it.
+# ------------------------------------------------------------------- bind()
+#
+# THE ONLY THING LEFT THAT MAY GUESS, and the only place any of it happens.
+#
+# route() hands over an op and a handful of SPOKEN descriptions — "the clock
+# task", "in twenty minutes", "tts amd". bind() turns those into the exact
+# arguments an op will accept: a `job_id`, a `{kind, id}`, a directory, a
+# count of seconds, a list of unit names. Everything fuzzy in this file lives
+# under here — resolve_job_target, _match_session, resolve_project,
+# parse_when, the conversation focus, the job-or-session preference, the
+# named-private refusal and IGNIS_DISPATCH_DEFAULT — and nothing fuzzy lives
+# anywhere else.
+#
+# IT IS PURE. It reads job records, the registry, the projects file, the
+# focus, the reminder ledger and the environment; it writes nothing, spawns
+# nothing, arms nothing and speaks nothing. That is what makes
+# `ignis-ctl.py plan "<utterance>"` an honest report of what WOULD happen
+# rather than a rehearsal of it — the clarify-pending write that a question
+# needs is the CALLER's, in perform(), not bind()'s.
+#
+# It returns exactly one of four shapes, and never a sentence:
+#
+#   {"kind": "op",      "op": ..., "args": {...}}   ready for execute()
+#   {"kind": "ask",     "question": ..., "remember": ...}
+#   {"kind": "refuse",  "op": ..., "code": ...}     phrase() words it
+#   {"kind": "chat"|"confirm"}                      the two non-ops
+#
+# A refusal carries a CODE, not prose, for the same reason an op's Err does:
+# the sentence belongs to phrase(), so rewording one can never change what
+# bind decided (docs/command-protocol.md §1.2).
 
-    That check stays on THIS side of the boundary even though the op now
-    carries `private_guard=True`, because the two answer different questions:
-    the op refuses, the wrapper says what the refusal means, and this is the
-    sentence the user has always heard. It is the third of four locks on that
-    door (every caller filters, agent-registry.sh withdraws, this refuses,
-    execute() refuses again) and all four stay — writing the file at all is
-    the thing to avoid.
 
-    The running/idle distinction is phrasing, so it lives here: the op
-    returns the session's `status` and lets the caller decide what it means
-    (docs/command-protocol.md §2.12)."""
-    if session_is_private(sess):
-        log("refused inbox write to private session %s"
-            % (sess.get("session_id") or "?")[:12])
-        return ("%s is private — you asked me to leave it be, so I shall."
-                % session_label(sess).capitalize())
-    label = session_label(sess)
-    r = ignis_ops.execute("session.send",
+def _bound(op, args, spoken, **extra):
+    plan = {"kind": "op", "op": op, "args": args, "spoken": spoken}
+    plan.update(extra)
+    return plan
+
+
+def _refuse(op, code, spoken, **fields):
+    """A refusal bind() reached on its own — before any op ran.
+
+    `op` is which op it would have been, because that is what phrase() keys
+    on: "I have no task on record to undo" and "There is no task on my books
+    to diff" are the same refusal worded for two different verbs, and they
+    have always been."""
+    plan = {"kind": "refuse", "op": op, "code": code, "args": None,
+            "spoken": spoken}
+    plan.update(fields)
+    return plan
+
+
+def _ask(question, spoken, remember=None):
+    """One clarifying question. `remember` is the command to merge the answer
+    back into — the caller writes the pending record, because bind() is
+    pure and `plan` must be able to call it without arming anything."""
+    return {"kind": "ask", "op": None, "args": None, "spoken": spoken,
+            "question": question, "remember": remember}
+
+
+def _bind_nothing(spoken):
+    """status.facts, projects.list, reminder.list, speech.cancel — the ops
+    with no arguments at all. Nothing to resolve, and the binder exists so
+    that `_BINDERS` covers the catalogue rather than nearly covering it."""
+    return _bound(spoken["op"], {}, spoken)
+
+
+def _bind_job_target(spoken):
+    """job.stop / job.diff / job.undo — one spoken target, one exact id.
+
+    resolve_job_target guesses on purpose: it is interpreting speech, and it
+    falls through to the most plausible task when the words match nothing,
+    which is right for "stop the clock task" and catastrophic for a button
+    (docs/command-protocol.md §5.3). What it hands the op is an integer that
+    came off a job record on disk — never a number a model produced."""
+    job = resolve_job_target(spoken.get("target"))
+    if job is None:
+        return _refuse(spoken["op"], "no_job", spoken)
+    return _bound(spoken["op"], {"job_id": job["id"]}, spoken, job=job)
+
+
+def _bind_dispatch(spoken):
+    """job.dispatch — and the one question this layer is required to ask.
+
+    NEVER SILENTLY DEFAULT THE PROJECT. On 2026-07-20 three dispatches about
+    work living in OTHER repos landed in the main one, all failed, and one
+    agent invented an entire feature in the repo root rather than admit the
+    mismatch. The op answers a missing project with `project_required`;
+    turning that into a question — and honouring IGNIS_DISPATCH_DEFAULT,
+    which is a resolution POLICY and not a fact — is bind()'s
+    (docs/command-protocol.md §5.2)."""
+    instruction = (spoken.get("instruction") or "").strip()
+    if not instruction:
+        return _refuse("job.dispatch", "no_instruction", spoken)
+    agent = spoken.get("agent") or "claude"
+    proj = resolve_project(spoken.get("project"))
+    if proj is None:
+        if spoken.get("project"):
+            return _refuse("job.dispatch", "unknown_project", spoken,
+                           project=spoken["project"])
+        default = resolve_project(os.environ.get("IGNIS_DISPATCH_DEFAULT", ""))
+        if default is None:
+            return _ask("Which project is that for — tts-amd, or another? "
+                        "Say the name.", spoken,
+                        remember="have %s %s%s"
+                                 % (agent, instruction,
+                                    " with full permissions"
+                                    if spoken.get("elevated") else ""))
+        proj = default
+    name, d = proj
+    return _bound("job.dispatch",
+                  {"agent": agent, "project_dir": d,
+                   "instruction": instruction,
+                   "elevated": bool(spoken.get("elevated"))},
+                  spoken, project=name)
+
+
+def _bind_send(spoken):
+    """job.send OR session.send — and BIND CHOOSES, not the router.
+
+    The router may name either sibling, and its choice is advisory: which of
+    the two an utterance means depends on what the target turns out to
+    identify, which is an identity question and therefore this layer's. The
+    rule is the one do_send has always applied — "the session" prefers a live
+    interactive session, anything else prefers Ignis's own tasks, with
+    sessions as the fallback when no task matches — and it is deliberately
+    NOT widened to trust the model's pick: a mis-picked session.send would
+    relay the instruction into whichever session is newest, which is the one
+    failure the whole layer exists to prevent.
+
+    The named-private refusal comes BEFORE any fuzzy match. Filtering marked
+    sessions out of the candidates is what makes them hands-off, and that same
+    filtering is exactly what would let a loose match carry the instruction
+    into some OTHER session."""
+    instruction = (spoken.get("instruction") or "").strip()
+    if not instruction:
+        return _refuse("job.send", "no_instruction", spoken)
+    target = spoken.get("target") or ""
+    prefer_session = "session" in target.lower()
+    job = None if prefer_session else resolve_job_target(target)
+    if job is None:
+        hands_off = private_session_named(target)
+        if hands_off is not None:
+            return _refuse("session.send", "private_named", spoken,
+                           session=hands_off)
+        sess = resolve_session_target(target)
+        if sess is not None:
+            if session_is_private(sess):
+                # The third of four locks on that door (every caller filters,
+                # agent-registry.sh withdraws, this refuses, execute()
+                # refuses again from `private_guard`). All four stay: writing
+                # the inbox file at all is the thing to avoid, and this is
+                # the one that keeps the refusal in the user's own words.
+                return _refuse("session.send", "private_session", spoken,
+                               session=sess)
+            return _bound("session.send",
                           {"session": {"kind": sess.get("kind"),
                                        "id": sess.get("session_id")},
-                           "instruction": instruction}, _ctx(caller))
-    if not r["ok"]:
-        e = r["error"]
-        if e["code"] == "private_session":
-            # The fourth lock, reached only if the mark landed between the
-            # check above and the op. Same sentence: the user asked for it.
-            return ("%s is private — you asked me to leave it be, so I shall."
-                    % label.capitalize())
-        if e["code"] == "no_such_session":
-            return "%s is no longer on my books." % label.capitalize()
-        return "I could not queue that for %s: %s" % (label, e["message"])
-    if r["data"]["status"] == "running":
-        return "Relayed to %s — it will take it up as it wraps its current step." % label
-    return ("Noted for %s. It is %s just now, so it will hear of it the "
-            "next time it works a turn." % (label, r["data"]["status"] or "idle"))
+                           "instruction": instruction},
+                          spoken, session=sess)
+        if prefer_session:
+            job = resolve_job_target(target)
+    if job is None:
+        return _refuse("job.send", "no_job", spoken)
+    return _bound("job.send",
+                  {"job_id": job["id"], "instruction": instruction,
+                   "elevated": bool(spoken.get("elevated"))},
+                  spoken, job=job)
+
+
+def _bind_read(spoken):
+    """job.read OR session.read — same sibling rule as _bind_send.
+
+    Note the fall-through: a task that exists but has said nothing is NOT the
+    end of the search, and the sessions are still asked. do_read used to
+    discover that by CALLING job.read and reading its `nothing_to_do`; here
+    it is decided from the record bind already holds, which keeps the whole
+    decision on this side of execute() — the op is still what reads the
+    message, applies the guards and moves the focus."""
+    target = spoken.get("target") or ""
+    prefer_session = "session" in target.lower()
+    job = None if prefer_session else resolve_job_target(target)
+    if job is not None and job.get("last_message"):
+        return _bound("job.read", {"job_id": job["id"]}, spoken, job=job)
+    hands_off = private_session_named(target)
+    if hands_off is not None:
+        return _refuse("session.read", "private_named", spoken,
+                       session=hands_off)
+    sess = resolve_session_target(target)
+    if sess is None:
+        # No live session matched: the newest one that ever said anything.
+        # last_reply is the full reply captured by the Stop hook;
+        # last_message is whatever a notification last clobbered it with.
+        marks = ignis_agents.load_private()
+        sessions = [x for x in load_registry()
+                    if (x.get("last_reply") or x.get("last_message"))
+                    and not ignis_agents.is_private(
+                        x.get("kind"), x.get("session_id"), marks)]
+        sessions.sort(key=lambda x: x.get("updated", 0), reverse=True)
+        sess = sessions[0] if sessions else None
+    if sess is None:
+        return _refuse("job.read", "nothing_to_read", spoken)
+    return _bound("session.read",
+                  {"session": {"kind": sess.get("kind"),
+                               "id": sess.get("session_id")}},
+                  spoken, session=sess)
+
+
+def _bind_reminder_create(spoken):
+    """reminder.create — parse_when is the resolver, and it keeps its right
+    to say nothing. "in twenty five minutes" becomes an integer; anything it
+    cannot read becomes a question rather than a guess. The op takes seconds
+    and clamps them on its schema."""
+    when = spoken.get("when") or ""
+    text = (spoken.get("text") or spoken.get("instruction") or "").strip()
+    secs = parse_when(when)
+    if secs is None:
+        # The router sometimes leaves the phrase in the text ("timer for five
+        # minutes") — one more chance before asking.
+        secs = parse_when(text)
+    if secs is None:
+        return _refuse("reminder.create", "no_when", spoken)
+    return _bound("reminder.create", {"seconds": secs, "text": text or None},
+                  spoken)
+
+
+def _bind_reminder_cancel(spoken):
+    """reminder.cancel — spoken words to EXACT unit names.
+
+    "cancel the stretch reminder" and "cancel all" are resolved here against
+    the live ledger; the op takes only unit names, which is the same rule
+    job_id follows (docs/command-protocol.md §2.19)."""
+    active = active_reminders()
+    if not active:
+        return _refuse("reminder.cancel", "none_pending", spoken)
+    target = (spoken.get("target") or "all").lower()
+    if target in ("all", "everything", "them all", ""):
+        victims = active
+    else:
+        want = set(norm(target))
+        victims = [r for r in active if want & set(norm(r["text"]))]
+        if not victims:
+            return _refuse("reminder.cancel", "no_match", spoken,
+                           target=target)
+    return _bound("reminder.cancel", {"units": [v["unit"] for v in victims]},
+                  spoken, victims=victims)
+
+
+def _bind_voicemode(spoken):
+    """voicemode.set — a free-text setting to a boolean, and no further.
+
+    The mapping is deliberately NOT `on = setting == "on"` applied to
+    everything. `~/.config/voicemode/enabled` is also the web server's
+    presence flag, and removing it silences every speech producer on the
+    machine (docs/command-protocol.md §2.15) — so an unrecognised setting
+    reaches no op at all rather than being folded into `off`. The generated
+    schema no longer offers the model anything but on/off, which is drift #22
+    closed at the source; this stays for the callers that are not the
+    router."""
+    setting = spoken.get("setting") or "on"
+    if setting not in ("on", "off"):
+        return _refuse("voicemode.set", "bad_setting", spoken, setting=setting)
+    return _bound("voicemode.set", {"on": setting == "on"}, spoken,
+                  setting=setting)
+
+
+# One binder per speakable op. `validate-ignis.sh` (bind-covers-the-catalogue)
+# pins this against `catalog("voice")`, so an op made speakable without a
+# resolver fails a test instead of silently falling through to chat.
+_BINDERS = {
+    "status.facts": _bind_nothing,
+    "projects.list": _bind_nothing,
+    "reminder.list": _bind_nothing,
+    "speech.cancel": _bind_nothing,
+    "job.stop": _bind_job_target,
+    "job.diff": _bind_job_target,
+    "job.undo": _bind_job_target,
+    "job.read": _bind_read,
+    "session.read": _bind_read,
+    "job.send": _bind_send,
+    "session.send": _bind_send,
+    "job.dispatch": _bind_dispatch,
+    "reminder.create": _bind_reminder_create,
+    "reminder.cancel": _bind_reminder_cancel,
+    "voicemode.set": _bind_voicemode,
+}
+
+
+def bind(spoken, caller="voice"):
+    """A routed utterance -> an exact invocation, a question, or a refusal.
+
+    Pure. See the section header above for the contract and for why the
+    purity is load-bearing."""
+    name = (spoken or {}).get("op") or "chat"
+    if name in NON_OPS:
+        return {"kind": name, "op": None, "args": None, "spoken": spoken}
+    binder = _BINDERS.get(name)
+    if binder is None:
+        # An op with no binder cannot be reached by voice, and chat is what
+        # the absence of a verb has always meant. Logged rather than
+        # swallowed: it means the registry and this table have drifted.
+        log("bind: no resolver for op %r, falling back to chat" % name)
+        return {"kind": "chat", "op": None, "args": None, "spoken": spoken}
+    return binder(spoken)
 
 
 def pending_elevation():
@@ -1228,8 +1578,8 @@ def do_confirm():
                   "I have nothing pending for you to confirm.")
 
 
-def do_undo(intent, caller="voice"):
-    """phrase() over `job.undo`, with `resolve_job_target` as its bind().
+def _phrase_undo(plan, r):
+    """One job.undo envelope, as the sentence Ignis says.
 
     Two-step, like elevation: the op reports what would be thrown away and
     arms a token; only a CLICKED Confirm executes it. Voice can arm this and
@@ -1240,12 +1590,7 @@ def do_undo(intent, caller="voice"):
     exactly that list, so a file the user creates while deciding survives
     (docs/command-protocol.md §2.11). This function's job is only to say
     what was captured."""
-    job = resolve_job_target(intent.get("target"))
-    if job is None:
-        return canned("I have no task on record to undo.",
-                      "There is no task on my books to revert, I'm afraid.")
-    label = job_label(job)
-    r = ignis_ops.execute("job.undo", {"job_id": job["id"]}, _ctx(caller))
+    label = job_label(plan["job"])
     if not r["ok"]:
         e = r["error"]
         if e["code"] == "needs_confirm":
@@ -1297,58 +1642,34 @@ def do_undo(intent, caller="voice"):
 spawn_job = ignis_ops.spawn_job
 
 
-# ------------------------------------------------------------------ intents
+# ------------------------------------------------------------------ phrase()
+#
+# One op envelope -> the sentence Ignis says. The other half of the boundary:
+# ops return FACTS and never prose, so every word the user hears is chosen
+# here, from `data` and from `error.code` — never from `error.message`, which
+# is a diagnostic for the log so that rewording one can never change what
+# Ignis says (docs/command-protocol.md §1.2).
+#
+# WHERE TRUTH MATTERS IT STAYS A TEMPLATE. `phrase_diff` renders numbers that
+# came out of git a moment ago and a model rephrasing it could not be caught
+# by anyone listening. Where warmth matters the smart model composes from
+# facts — `_phrase_status` keeps the three-sentence report, the delta against
+# the last one and the digit guard, and `do_chat` keeps its streaming — and
+# the composition rules in AGENTS.md are product requirements, not
+# implementation details: rounded ages, aggregated sessions, reported speech,
+# varied stock lines.
 
-def do_dispatch(intent, caller="voice"):
-    """phrase() over `job.dispatch`, with bind() in front of it.
 
-    Everything above execute() guesses on purpose and therefore stays here:
-    `resolve_project` is fuzzy, `IGNIS_DISPATCH_DEFAULT` is a resolution
-    policy rather than a fact, and the clarifying question is a question. The
-    op takes a PATH and refuses — `project_required` — to invent one
-    (docs/command-protocol.md §5.2).
+def _phrase_dispatch(plan, r):
+    """One job.dispatch envelope.
 
     Permission policy (akhil, 2026-07-15): tasks may edit files autonomously
     (acceptEdits); full permissions require the two-step confirmation, which
     since 2026-08-07 is a CLICK — never granted off one routed utterance, and
     never off a second utterance either. The op is what enforces that; this
     function only says what happened."""
-    instruction = (intent.get("instruction") or "").strip()
-    if not instruction:
-        return "I need to know what the task is. Do say it again with the instruction."
-    agent = intent.get("agent") or "claude"
-    proj = resolve_project(intent.get("project"))
-    if proj is None:
-        if intent.get("project"):
-            return ("I do not know a project called %s. Ask me to list projects."
-                    % intent["project"])
-        # NEVER silently default to the main repo: on 2026-07-20 three
-        # dispatches about work living in OTHER repos landed here, all
-        # failed ("there's nothing in this project..."), and one agent
-        # invented an entire feature in the repo root rather than admit
-        # the mismatch. Ask instead — the answer merges with the
-        # original command via the clarify-pending flow. Restore the
-        # old behavior with IGNIS_DISPATCH_DEFAULT=<project> if the
-        # question grates.
-        default = resolve_project(os.environ.get("IGNIS_DISPATCH_DEFAULT", ""))
-        if default is not None:
-            proj = default
-        else:
-            question = ("Which project is that for — tts-amd, or another? "
-                        "Say the name.")
-            save_clarify_pending(
-                "have %s %s%s" % (agent, instruction,
-                                  " with full permissions"
-                                  if intent.get("elevated") else ""),
-                question)
-            log("dispatch: no project named, asking: %r" % instruction[:80])
-            return question
-    name, d = proj
-    r = ignis_ops.execute("job.dispatch",
-                          {"agent": agent, "project_dir": d,
-                           "instruction": instruction,
-                           "elevated": bool(intent.get("elevated"))},
-                          _ctx(caller))
+    spoken = plan["spoken"]
+    instruction = (spoken.get("instruction") or "").strip()
     if not r["ok"]:
         e = r["error"]
         if e["code"] == "needs_confirm":
@@ -1369,7 +1690,7 @@ def do_dispatch(intent, caller="voice"):
             # resolver was bypassed. The same sentence an unknown project
             # name gets: the user's next move is the same either way.
             return ("I do not know a project called %s. Ask me to list projects."
-                    % (intent.get("project") or name))
+                    % (spoken.get("project") or plan.get("project")))
         # bad_args, io_error, and anything execute() catches on the way out.
         # It must not be the "I do not know that project" line — the project
         # is fine and saying otherwise sends the user looking in the wrong
@@ -1382,48 +1703,11 @@ def do_dispatch(intent, caller="voice"):
                                   j["project"]))
 
 
-def do_send(intent, caller="voice"):
-    """Relay an instruction to a task or a session.
-
-    Everything above the op is bind(), and all of it guesses on purpose: the
-    job-or-session preference ("the session" prefers a live interactive
-    session, anything else prefers Ignis's own tasks), the named-private
-    refusal, and the fuzzy session fallback. The op layer has two ops,
-    `job.send` and `session.send`, and by the time either is called this
-    function has already chosen (docs/command-protocol.md §2.8)."""
-    instruction = (intent.get("instruction") or "").strip()
-    if not instruction:
-        return "What shall I tell it? Do repeat the instruction."
-    target = intent.get("target") or ""
-    # "the session" targets a live interactive/background session (inbox
-    # relay); anything else prefers Ignis's own tasks, with sessions as
-    # the fallback when no task matches.
-    prefer_session = "session" in target.lower()
-    job = None if prefer_session else resolve_job_target(target)
-    if job is None:
-        # A named private session is answered BEFORE any fuzzy match is
-        # attempted. Filtering it out of the candidates is what makes it
-        # hands-off, but that filtering is also exactly what would let a
-        # loose match carry the instruction into some OTHER session — the
-        # one failure this mark exists to prevent.
-        hands_off = private_session_named(target)
-        if hands_off is not None:
-            return ("%s is private — you asked me to leave it be. Say the "
-                    "word and I shall, but not before."
-                    % session_label(hands_off).capitalize())
-        sess = resolve_session_target(target)
-        if sess is not None:
-            return send_to_session(sess, instruction, caller=caller)
-        if prefer_session:
-            job = resolve_job_target(target)
-    if job is None:
-        return canned("I have no tasks on record to send that to.",
-                      "There is no task on my books to receive that, "
-                      "I'm afraid.")
-    r = ignis_ops.execute("job.send",
-                          {"job_id": job["id"], "instruction": instruction,
-                           "elevated": bool(intent.get("elevated"))},
-                          _ctx(caller))
+def _phrase_job_send(plan, r):
+    """One job.send envelope. bind() has already chosen between this and
+    `session.send`, because which of the two an utterance means depends on
+    what the target identifies (docs/command-protocol.md §2.8)."""
+    job = plan["job"]
     if not r["ok"]:
         e = r["error"]
         if e["code"] == "needs_confirm":
@@ -1457,63 +1741,55 @@ def do_send(intent, caller="voice"):
         {"id": d["job_id"], "name": d.get("name")})
 
 
-def do_read(intent, caller="voice"):
-    """Read back what a task or a session last said.
+def _phrase_session_send(plan, r):
+    """One session.send envelope.
 
-    phrase() over `job.read`, plus bind() for everything in front of it: the
-    job-or-session guess, the fuzzy resolvers, the "newest session that said
-    anything" fallback. All of that guesses on purpose, and none of it may
-    cross into an op.
+    The running/idle distinction is phrasing, so it lives here: the op
+    returns the session's `status` and lets the caller decide what it means
+    (docs/command-protocol.md §2.12)."""
+    label = session_label(plan["session"])
+    if not r["ok"]:
+        e = r["error"]
+        if e["code"] == "private_session":
+            # The fourth lock, reached only if the mark landed between
+            # bind()'s check and the op. Same sentence: the user asked for it.
+            log("refused inbox write to private session %s"
+                % (plan["session"].get("session_id") or "?")[:12])
+            return ("%s is private — you asked me to leave it be, so I shall."
+                    % label.capitalize())
+        if e["code"] == "no_such_session":
+            return "%s is no longer on my books." % label.capitalize()
+        return "I could not queue that for %s: %s" % (label, e["message"])
+    if r["data"]["status"] == "running":
+        return "Relayed to %s — it will take it up as it wraps its current step." % label
+    return ("Noted for %s. It is %s just now, so it will hear of it the "
+            "next time it works a turn." % (label, r["data"]["status"] or "idle"))
 
-    Note the fall-through: a task that exists but has said nothing is NOT
-    the end of the search — the sessions are still asked. That is why the op
-    answers `nothing_to_do` rather than an empty message."""
-    target = intent.get("target") or ""
-    prefer_session = "session" in target.lower()
-    job = None if prefer_session else resolve_job_target(target)
-    msg = None
-    label = None
-    r = (ignis_ops.execute("job.read", {"job_id": job["id"]}, _ctx(caller))
-         if job else None)
-    if r is not None and r["ok"]:
-        msg = r["data"]["message"]
+
+def _phrase_read(plan, r):
+    """job.read and session.read, spoken as REPORTED SPEECH.
+
+    THIS IS WHERE do_read's BESPOKE EARLY RETURN WENT. `do_read` used to
+    speak from inside itself and `handle()` needed a branch of its own to
+    stop the reply being spoken a second time; the op stopped speaking in
+    Phase 1b and this is the layer that took the speaking over. It is
+    declared, in `_PHRASE` below, as a phraser that speaks for itself — so
+    handle() skips its own `speak()` from a table rather than from an `elif`
+    (docs/command-protocol.md §2.5).
+
+    "Locke reports: ..." — the condenser then speaks it as Ignis relaying the
+    agent, not as raw agent-transcript playback."""
+    msg = r["data"]["message"] if r["ok"] else ""
+    if not msg:
+        # A refusal the op reached (private_session, no_such_session,
+        # nothing_to_do) lands here, and so does bind()'s own miss. Not
+        # spoken, exactly as today: handle() has never spoken this line.
+        return "There is nothing on record to read back yet."
+    if plan["op"] == "job.read":
         label = job_label({"id": r["data"]["job_id"],
                            "name": r["data"].get("name")})
     else:
-        # Same rule as do_send: a named private session is refused outright
-        # rather than quietly resolving to whichever session is nearest.
-        hands_off = private_session_named(target)
-        if hands_off is not None:
-            return ("%s is private. I have kept no record of what it said."
-                    % session_label(hands_off).capitalize())
-        # Active sessions: last_reply is the full reply captured by the
-        # Stop hook (last_message gets clobbered by notifications).
-        s = resolve_session_target(target)
-        if s is None:
-            marks = ignis_agents.load_private()
-            sessions = [x for x in load_registry()
-                        if (x.get("last_reply") or x.get("last_message"))
-                        and not ignis_agents.is_private(
-                            x.get("kind"), x.get("session_id"), marks)]
-            sessions.sort(key=lambda x: x.get("updated", 0), reverse=True)
-            s = sessions[0] if sessions else None
-        if s is not None:
-            # bind() has settled on one record; the op re-reads it by exact
-            # identity and applies the privacy guard. Every resolver above
-            # already filters marked sessions out, so this is the fourth
-            # lock on that door — and the first one that is declared rather
-            # than remembered.
-            rs = ignis_ops.execute(
-                "session.read",
-                {"session": {"kind": s.get("kind"),
-                             "id": s.get("session_id")}}, _ctx(caller))
-            if rs["ok"]:
-                msg = rs["data"]["message"]
-                label = session_label(s)
-    if not msg:
-        return "There is nothing on record to read back yet."
-    # Reported speech: "Locke reports: ..." — the condenser then speaks it
-    # as Ignis relaying the agent, not as raw agent-transcript playback.
+        label = session_label(plan["session"])
     speak("%s reports the following. %s" % (label, msg), summarize=True)
     return "%s reports: %s" % (label, msg[:500])
 
@@ -1571,27 +1847,15 @@ def parse_when(s):
     return None
 
 
-def do_reminder(intent):
-    """phrase() over `reminder.create`, with parse_when as its bind().
+# Pending reminders, soonest first. It moved to ignis_ops with the ops that
+# depend on it: `reminder.list` IS this list, and `_bind_reminder_cancel`
+# needs the same rows to match spoken words against before it can name an
+# exact unit. Aliased rather than re-exported by hand, so there is one
+# definition.
+active_reminders = ignis_ops.active_reminders
 
-    The resolver stays on this side of the boundary and keeps its right to
-    say nothing: "in twenty five minutes" becomes an integer, and anything
-    it cannot read becomes a question rather than a guess. The op takes
-    seconds and clamps them on its schema, so the `max(10, min(...))` that
-    used to live here is now declared rather than coded."""
-    when = intent.get("when") or ""
-    text = (intent.get("text") or intent.get("instruction") or "").strip()
-    secs = parse_when(when)
-    if secs is None:
-        # The router sometimes leaves the phrase in text ("timer for five
-        # minutes") — one more chance before asking.
-        secs = parse_when(text)
-    if secs is None:
-        return ("When shall I remind you? Say something like 'in twenty "
-                "minutes' or 'at six pm'.")
-    r = ignis_ops.execute("reminder.create",
-                          {"seconds": secs, "text": text or None},
-                          _ctx("voice"))
+
+def _phrase_reminder_create(plan, r):
     if not r["ok"]:
         return "I could not schedule that — systemd declined the timer."
     d = r["data"]
@@ -1602,50 +1866,22 @@ def do_reminder(intent):
         time.strftime("%H:%M", time.localtime(d["due"])), d["text"])
 
 
-# Pending reminders, soonest first. It moved to ignis_ops with the ops that
-# depend on it: `reminder.list` IS this list, and `reminder.cancel`'s bind()
-# below needs the same rows to match spoken words against before it can name
-# an exact unit. Aliased rather than re-exported by hand, so there is one
-# definition.
-active_reminders = ignis_ops.active_reminders
+def _phrase_reminder_list(plan, r):
+    rows = r["data"]["reminders"] if r["ok"] else []
+    if not rows:
+        return "No reminders pending."
+    parts = ["at %s, %s" % (time.strftime(
+        "%H:%M", time.localtime(row["due"])), row["text"]) for row in rows]
+    return "%d reminder%s pending: %s." % (
+        len(rows), "s" if len(rows) != 1 else "", "; ".join(parts))
 
 
-def do_reminders(intent, caller="voice"):
-    """List or cancel pending reminders — phrase() over `reminder.list` and
-    `reminder.cancel`, with the word matching in between kept here.
-
-    "cancel the stretch reminder" / "cancel all" is bind(): it turns spoken
-    words into exact unit names, and the op takes only those. Same rule as
-    job_id (docs/command-protocol.md §2.19)."""
-    if intent.get("setting") != "cancel":
-        r = ignis_ops.execute("reminder.list", {}, _ctx(caller))
-        rows = r["data"]["reminders"] if r["ok"] else []
-        if not rows:
-            return "No reminders pending."
-        parts = ["at %s, %s" % (time.strftime(
-            "%H:%M", time.localtime(r["due"])), r["text"]) for r in rows]
-        return "%d reminder%s pending: %s." % (
-            len(rows), "s" if len(rows) != 1 else "", "; ".join(parts))
-    active = active_reminders()
-    if not active:
-        return "There is nothing to cancel — no reminders pending."
-    target = (intent.get("target") or "all").lower()
-    if target in ("all", "everything", "them all", ""):
-        victims = active
-    else:
-        want = set(norm(target))
-        victims = [r for r in active if want & set(norm(r["text"]))]
-        if not victims:
-            return ("No pending reminder matches %r. Say 'cancel all "
-                    "reminders' to clear the lot." % target)
-    r = ignis_ops.execute("reminder.cancel",
-                          {"units": [v["unit"] for v in victims]},
-                          _ctx(caller))
+def _phrase_reminder_cancel(plan, r):
     # `victims` is the fallback for the one case the op can refuse that
     # bind() cannot see coming: every named timer expiring between the two
     # reads. Nothing was stopped, but nothing will ring either, and the
     # sentence is the one this branch has always produced.
-    done = r["data"]["cancelled"] if r["ok"] else victims
+    done = r["data"]["cancelled"] if r["ok"] else plan["victims"]
     if len(done) == 1:
         return "Cancelled: %s." % done[0]["text"]
     return "Cancelled %d reminders." % len(done)
@@ -1695,19 +1931,6 @@ def phrase_diff(r):
         return ("%s has changed nothing on disk — no edits, no commits."
                 % label)
     return "%s: %s." % (label, ". ".join(bits))
-
-
-def do_diff(intent, caller="voice"):
-    """What a task actually changed on disk — the thing do_read can't
-    answer (it only replays the agent's prose)."""
-    # resolve_job_target is bind(), and it keeps guessing on purpose: it is
-    # interpreting speech. What it hands the op is an exact id.
-    job = resolve_job_target(intent.get("target"))
-    if job is None:
-        return canned("I have no task on record to inspect.",
-                      "There is no task on my books to diff, I'm afraid.")
-    return phrase_diff(
-        ignis_ops.execute("job.diff", {"job_id": job["id"]}, _ctx(caller)))
 
 
 # One job by its literal id, or None. No fuzzy matching, ever — and since
@@ -1770,18 +1993,6 @@ def do_focus_id(job_id):
                                           "name": d.get("name")})
 
 
-def do_stop(intent, caller="voice"):
-    # resolve_job_target is bind(), and it keeps guessing on purpose: it is
-    # interpreting speech. What it hands the op is an exact id.
-    job = resolve_job_target(intent.get("target"))
-    if job is None:
-        return canned("I have no tasks on record.",
-                      "My books are empty — no tasks to speak of.")
-    return phrase_stop(
-        ignis_ops.execute("job.stop", {"job_id": job["id"]}, _ctx(caller)),
-        job["id"])
-
-
 # The wording of one fact moved to ignis_ops with the op that produces it:
 # status.facts returns the SENTENCES do_status composes from, so the helpers
 # that word them cannot live on this side of the boundary. Aliased rather
@@ -1820,8 +2031,19 @@ def last_status(max_age=3600):
     return None
 
 
-def do_status(caller="voice"):
-    facts = gather_status_facts(caller)
+def _phrase_status(plan, r):
+    """One status.facts envelope, composed in Ignis's voice.
+
+    THE COMPOSITION STAYS STOCHASTIC ON PURPOSE and so do its guards. The
+    delta against the last report (a human answers "anything new?" with what
+    changed), the smart local model, the cloud fallback and the DIGIT GUARD
+    are all properties of composing prose, not of gathering facts — the op
+    returns the facts and nothing here can add one (docs/command-protocol.md
+    §2.1).
+
+    An empty list on a refusal is the same answer this already handles ("All
+    is quiet"), and execute() has already logged why."""
+    facts = r["data"]["facts"] if r["ok"] else []
     if not facts:
         return canned("All is quiet. No tasks running, nothing awaiting "
                       "your attention.",
@@ -1903,49 +2125,235 @@ def do_status(caller="voice"):
     return fallback
 
 
-def do_projects(caller="voice"):
-    r = ignis_ops.execute("projects.list", {}, _ctx(caller))
+def _phrase_projects(plan, r):
     names = [p["name"] for p in r["data"]["projects"]] if r["ok"] else []
     if not names:
         return "I know no projects yet. Dispatch a task or run an agent somewhere first."
     return "I know these projects: %s." % ", ".join(names)
 
 
-def do_voicemode(intent):
-    """phrase() over `voicemode.set`, and the bind() in front of it is one
-    line: the router hands over a free-text `setting`, the op takes a boolean.
-
-    The mapping is deliberately NOT `on = setting == "on"` applied to
-    everything. ROUTER_SCHEMA's `setting` enum also admits "cancel" (it is
-    shared with the reminders intent), and today a mis-routed
-    voicemode/cancel runs `voicemode cancel`, which exits 1 and changes
-    nothing on disk while Ignis says "the agents are muted" — drift #22.
-    Folding that into `on=False` would make the mis-route actually mute the
-    machine, which is a behaviour change in the one direction this file
-    cannot afford: ~/.config/voicemode/enabled is also the web server's
-    presence flag, and removing it silences every speech producer on the box
-    (docs/command-protocol.md §2.15). So an unrecognised setting reaches no
-    op at all — the same on-disk outcome a failed `voicemode cancel` has
-    today — and the sentence is still chosen by the setting, byte for byte."""
-    setting = intent.get("setting") or "on"
-    if setting in ("on", "off"):
-        ignis_ops.execute("voicemode.set", {"on": setting == "on"},
-                          _ctx("voice"))
-    else:
-        log("voicemode: no usable setting in %r, nothing toggled" % setting)
+def _phrase_voicemode(plan, r):
+    """The sentence is chosen by the SETTING, not by the envelope, and that is
+    deliberate: it is what the user asked for, and it is byte for byte what
+    Ignis has always said."""
     return ("Voice mode is on. The agents may speak."
-            if setting == "on" else "Very well — the agents are muted.")
+            if plan.get("setting") == "on"
+            else "Very well — the agents are muted.")
 
 
-def do_silence():
-    """phrase() over `speech.cancel` — a full hush: kill the current
-    utterance AND flush the queue/in-flight speech via the barge-in epoch,
-    because "be quiet" means all of it.
+def _phrase_silence(plan, r):
+    """A full hush: `speech.cancel` kills the current utterance AND flushes
+    the queue/in-flight speech via the barge-in epoch, because "be quiet"
+    means all of it.
 
-    The sentence is a marker, not speech: `handle()` prints it and returns
-    without speaking, which is the whole point of the intent."""
-    ignis_ops.execute("speech.cancel", {}, _ctx("voice"))
+    The sentence is a MARKER, not speech — declared `silent` in `_PHRASE`, so
+    handle() prints it and speaks nothing, which is the whole point."""
     return "(silenced)"
+
+
+# ---------------------------------------------------------------- the tables
+#
+# handle()'s fifteen-way if/elif over INTENTS is gone: an op is phrased by
+# looking it up here. `mode` is the speech decision, and it belongs to the
+# phrase layer rather than to a branch in handle():
+#
+#   "speak"   handle() speaks the reply (the default, and almost everything)
+#   "spoken"  the phraser has already spoken — job.read and session.read go
+#             through the agentspeak condenser, and this is what replaced
+#             do_read's bespoke early return (docs/command-protocol.md §2.5)
+#   "silent"  nothing is spoken at all: speech.cancel's reply is a marker
+#
+# A refusal bind() reached is phrased by _phrase_refusal but keeps its op's
+# mode, so a read that found nothing stays as unspoken as it has always been.
+
+_PHRASE = {
+    "status.facts": (_phrase_status, "speak"),
+    "projects.list": (_phrase_projects, "speak"),
+    "job.dispatch": (_phrase_dispatch, "speak"),
+    "job.send": (_phrase_job_send, "speak"),
+    "session.send": (_phrase_session_send, "speak"),
+    "job.stop": (lambda plan, r: phrase_stop(r, plan["args"]["job_id"]),
+                 "speak"),
+    "job.diff": (lambda plan, r: phrase_diff(r), "speak"),
+    "job.undo": (_phrase_undo, "speak"),
+    "job.read": (_phrase_read, "spoken"),
+    "session.read": (_phrase_read, "spoken"),
+    "reminder.create": (_phrase_reminder_create, "speak"),
+    "reminder.list": (_phrase_reminder_list, "speak"),
+    "reminder.cancel": (_phrase_reminder_cancel, "speak"),
+    "voicemode.set": (_phrase_voicemode, "speak"),
+    "speech.cancel": (_phrase_silence, "silent"),
+}
+
+
+# Every refusal bind() can reach, as the sentence it has always produced.
+# Keyed by (op, code) because the same miss is worded for the verb that asked:
+# "I have no task on record to undo" and "There is no task on my books to
+# diff" are one refusal in two voices, and always have been.
+_REFUSALS = {
+    ("job.stop", "no_job"):
+        lambda p: canned("I have no tasks on record.",
+                         "My books are empty — no tasks to speak of."),
+    ("job.diff", "no_job"):
+        lambda p: canned("I have no task on record to inspect.",
+                         "There is no task on my books to diff, I'm afraid."),
+    ("job.undo", "no_job"):
+        lambda p: canned("I have no task on record to undo.",
+                         "There is no task on my books to revert, I'm afraid."),
+    ("job.send", "no_job"):
+        lambda p: canned("I have no tasks on record to send that to.",
+                         "There is no task on my books to receive that, "
+                         "I'm afraid."),
+    ("job.send", "no_instruction"):
+        lambda p: "What shall I tell it? Do repeat the instruction.",
+    ("session.send", "private_named"):
+        lambda p: ("%s is private — you asked me to leave it be. Say the "
+                   "word and I shall, but not before."
+                   % session_label(p["session"]).capitalize()),
+    ("session.send", "private_session"):
+        lambda p: ("%s is private — you asked me to leave it be, so I shall."
+                   % session_label(p["session"]).capitalize()),
+    ("session.read", "private_named"):
+        lambda p: ("%s is private. I have kept no record of what it said."
+                   % session_label(p["session"]).capitalize()),
+    ("job.read", "nothing_to_read"):
+        lambda p: "There is nothing on record to read back yet.",
+    ("job.dispatch", "no_instruction"):
+        lambda p: ("I need to know what the task is. Do say it again with "
+                   "the instruction."),
+    ("job.dispatch", "unknown_project"):
+        lambda p: ("I do not know a project called %s. Ask me to list "
+                   "projects." % p["project"]),
+    ("reminder.create", "no_when"):
+        lambda p: ("When shall I remind you? Say something like 'in twenty "
+                   "minutes' or 'at six pm'."),
+    ("reminder.cancel", "none_pending"):
+        lambda p: "There is nothing to cancel — no reminders pending.",
+    ("reminder.cancel", "no_match"):
+        lambda p: ("No pending reminder matches %r. Say 'cancel all "
+                   "reminders' to clear the lot." % p["target"]),
+    ("voicemode.set", "bad_setting"):
+        lambda p: _phrase_voicemode(p, None),
+}
+
+
+def plan_mode(plan):
+    """Whether handle() should speak this plan's reply. See _PHRASE."""
+    entry = _PHRASE.get(plan.get("op"))
+    return entry[1] if entry else "speak"
+
+
+def phrase(plan, env):
+    """One bound plan and its op's envelope, as the sentence Ignis says."""
+    entry = _PHRASE.get(plan["op"])
+    if entry is None:
+        # Unreachable while _BINDERS and _PHRASE agree, which the suite pins.
+        log("phrase: no phraser for op %r" % plan["op"])
+        return "That is done." if env["ok"] else "I could not do that."
+    return entry[0](plan, env)
+
+
+def _phrase_refusal(plan):
+    """A refusal bind() reached before any op ran."""
+    fn = _REFUSALS.get((plan["op"], plan["code"]))
+    if fn is None:
+        log("phrase: no sentence for refusal %s/%s"
+            % (plan["op"], plan["code"]))
+        return "I could not work out what you meant there."
+    return fn(plan)
+
+
+def perform(plan, caller="voice", original=None, reflex=None):
+    """One bound plan -> the reply, executing the op if there is one.
+
+    The whole of the deterministic path in five lines, and the shape every
+    caller of the voice layer now takes: bind() decided, execute() acts,
+    phrase() speaks. The clarify-pending write lives HERE rather than in
+    bind(), because bind() is pure and `plan` has to be able to call it
+    without arming anything."""
+    kind = plan["kind"]
+    if kind == "chat":
+        spoken = plan.get("spoken") or {}
+        return do_chat(spoken, original if original is not None
+                       else spoken.get("text"), already_said=reflex)
+    if kind == "confirm":
+        # Refuses and says why; never executes. The ONLY executing route is
+        # re-running the armed op with its token — `op … --confirm <id>` here,
+        # `{"t":"op", …, "confirm": …}` from the page — and that token is a
+        # content-derived hash no utterance can produce.
+        return do_confirm()
+    if kind == "ask":
+        if plan.get("remember"):
+            # The answer merges with the original command through the
+            # clarify-pending flow, which is why the question is remembered
+            # rather than merely spoken.
+            save_clarify_pending(plan["remember"], plan["question"])
+            log("dispatch: no project named, asking: %r"
+                % (plan["spoken"].get("instruction") or "")[:80])
+        return plan["question"]
+    if kind == "refuse":
+        return _phrase_refusal(plan)
+    return phrase(plan, ignis_ops.execute(plan["op"], plan["args"],
+                                          _ctx(caller)))
+
+
+def _spoken_verb(op, spoken, caller):
+    """One CLI verb, through the same bind -> execute -> phrase the voice path
+    takes. §4.1 promises every verb one release, and the promise is only worth
+    something if they keep saying what they said."""
+    return perform(bind(dict(spoken, op=op), caller), caller=caller)
+
+
+def do_status(caller="voice"):
+    return _spoken_verb("status.facts", {}, caller)
+
+
+def do_projects(caller="voice"):
+    return _spoken_verb("projects.list", {}, caller)
+
+
+def do_dispatch(intent, caller="voice"):
+    return _spoken_verb("job.dispatch", intent, caller)
+
+
+def do_send(intent, caller="voice"):
+    return _spoken_verb("job.send", intent, caller)
+
+
+def do_read(intent, caller="voice"):
+    return _spoken_verb("job.read", intent, caller)
+
+
+def do_stop(intent, caller="voice"):
+    return _spoken_verb("job.stop", intent, caller)
+
+
+def do_diff(intent, caller="voice"):
+    return _spoken_verb("job.diff", intent, caller)
+
+
+def do_undo(intent, caller="voice"):
+    return _spoken_verb("job.undo", intent, caller)
+
+
+def do_reminder(intent, caller="voice"):
+    return _spoken_verb("reminder.create", intent, caller)
+
+
+def do_reminders(intent, caller="voice"):
+    """List or cancel. The router now names the op outright; this maps the
+    older `setting` shape onto it for the CLI verb and the suite."""
+    return _spoken_verb(
+        "reminder.cancel" if intent.get("setting") == "cancel"
+        else "reminder.list", intent, caller)
+
+
+def do_voicemode(intent, caller="voice"):
+    return _spoken_verb("voicemode.set", intent, caller)
+
+
+def do_silence(caller="voice"):
+    return _spoken_verb("speech.cancel", {}, caller)
 
 
 def do_chat(intent, original, already_said=None):
@@ -2130,55 +2538,30 @@ def handle(text, do_speak=True):
         if res["command"].strip() and res["command"] != text:
             log("clarified %r -> %r" % (text, res["command"]))
             text = res["command"]
-    intent = route(text)
-    log("handle %r -> %s" % (text, json.dumps(intent)))
-    kind = intent["intent"]
-    if kind == "status":
-        reply = do_status()
-    elif kind == "dispatch":
-        reply = do_dispatch(intent)
-    elif kind == "send":
-        reply = do_send(intent)
-    elif kind == "read":
-        # do_read speaks the message itself (summarized); don't double-speak.
+    # ------------------------------------------------------------------
+    # THE BOUNDARY. Everything above this line may guess and does: the noise
+    # gates, the clarifier, the confidence floor, the reflexes. Everything
+    # below it is route -> bind -> execute -> phrase, and the fifteen-way
+    # if/elif that used to sit here is now three tables — INTENT_OPS is not
+    # one of them, because nothing dispatches on an intent any more.
+    spoken = route(text)
+    log("handle %r -> %s" % (text, json.dumps(spoken)))
+    plan = bind(spoken, caller="voice")
+    mode = plan_mode(plan)
+    if mode != "speak":
+        # A phraser that speaks for itself (read) or one that must not speak
+        # at all (silence): clear the murmur watchdog BEFORE it runs, exactly
+        # as the two bespoke branches here did.
         hush()
-        reply = do_read(intent)
-        print(reply)
-        append_context(spoken_input, reply)
-        return reply
-    elif kind == "stop":
-        reply = do_stop(intent)
-    elif kind == "diff":
-        reply = do_diff(intent)
-    elif kind == "undo":
-        reply = do_undo(intent)
-    elif kind == "reminder":
-        reply = do_reminder(intent)
-    elif kind == "reminders":
-        reply = do_reminders(intent)
-    elif kind == "projects":
-        reply = do_projects()
-    elif kind == "voicemode":
-        reply = do_voicemode(intent)
-    elif kind == "confirm":
-        # Refuses and says why; never executes. The ONLY executing route is
-        # re-running the armed op with its token — `op … --confirm <id>` here,
-        # `{"t":"op", …, "confirm": …}` from the page — and that token is a
-        # content-derived hash no utterance can produce.
-        reply = do_confirm()
-    elif kind == "silence":
-        hush()
-        reply = do_silence()
-        print(reply)
-        return reply
-    else:
-        reply = do_chat(intent, text, already_said=reflex)
+    reply = perform(plan, caller="voice", original=text, reflex=reflex)
     hush()
-    if may_speak() and not _stream_spoke[0]:
+    if mode == "speak" and may_speak() and not _stream_spoke[0]:
         speak(reply)
     full = ("%s %s" % (reflex, reply)) if reflex else reply
     print(full)
-    append_context(spoken_input, full)
+    if mode != "silent":
+        # "(silenced)" is a marker, not a turn in the conversation.
+        append_context(spoken_input, full)
     return full
 
 
@@ -2354,41 +2737,45 @@ def do_ops(argv):
 
 
 def do_plan(argv):
-    """`plan "<utterance>"` — route WITHOUT executing. Partial, and says so.
+    """`plan "<utterance>"` — route AND BIND, without executing.
 
-    docs/command-protocol.md §4.1 specifies `plan` as "bind, do not execute",
-    printing `{"op": …, "args": {…}}`. HALF OF THAT DOES NOT EXIST YET.
-    bind() is Phase 4: the resolvers it will be assembled from
-    (`resolve_job_target`, `_match_session`, `resolve_project`, `parse_when`,
-    `get_focus`) are still scattered through this file and still called from
-    inside the `do_*` wrappers, so there is no function that turns an
-    utterance into an exact (op, args) pair, and writing one here would BE
-    Phase 4 rather than report on it.
+    Phase 2 shipped the routing half and marked it `partial: true`, honestly,
+    because bind() did not exist and a `plan` that guessed an id would have
+    been exactly the fake this layer exists to delete. It exists now, so the
+    marker is gone and `op`/`args` are filled in: the same keys, no longer
+    null.
 
-    So this prints what honestly exists — the routed intent, and the ops that
-    intent can reach — with `op: null`, `args: null` and `partial: true`
-    stating the rest plainly. The target shape's keys are present and
-    truthfully empty rather than absent, so a Phase 4 caller can fill them in
-    without the output changing shape underneath it.
+    `stage` says how far the utterance got — "op" when it bound to an
+    invocation, "ask"/"refuse" when bind answered instead, "chat"/"confirm"
+    for the two verbs that are deliberately not ops. THAT is the primary test
+    surface Phase 4 was after: an utterance's exact invocation, asserted
+    without dispatching a real agent.
 
-    PURE: `route()` calls a model and writes a log line, and nothing else
-    here touches state. No focus moves, no record is written, nothing is
-    armed and nothing is spawned — which `plan-no-side-effects` asserts."""
+    STILL PURE, and now it means something: `route()` calls a model and
+    writes a log line, `bind()` reads records and resolves, and nothing here
+    touches state. No focus moves, no record is written, nothing is armed and
+    nothing is spawned — which `plan-binds-no-side-effects` asserts. The
+    clarify-pending write that a question needs belongs to perform(), which
+    is precisely why it is not in bind()."""
     text = " ".join(argv).strip()
     if not text:
         raise _Usage('plan "<utterance>"')
-    intent = route(text)
-    print(json.dumps({
+    spoken = route(text)
+    plan = bind(spoken, caller="voice")
+    out = {
         "utterance": text,
-        "partial": True,
-        "stage": "route",
-        "intent": intent,
-        "op": None,
-        "args": None,
-        "candidate_ops": INTENT_OPS.get(intent.get("intent"), []),
-        "note": "route only — bind() lands in Phase 4, so no identity has "
-                "been resolved, no argument is bound, and nothing ran",
-    }, indent=1, sort_keys=True))
+        "stage": plan["kind"],
+        "intent": spoken,
+        "op": plan.get("op"),
+        "args": plan.get("args"),
+        "candidate_ops": INTENT_OPS.get(spoken.get("intent"), []),
+        "speaks": plan_mode(plan),
+    }
+    if plan["kind"] == "ask":
+        out["question"] = plan["question"]
+    if plan["kind"] == "refuse":
+        out["refusal"] = plan["code"]
+    print(json.dumps(out, indent=1, sort_keys=True))
     return 0
 
 
@@ -2455,7 +2842,7 @@ def _v_ops(args):
 
 
 @verb("plan", "<utterance>",
-      "route without executing (PARTIAL — bind() is Phase 4)")
+      "route and bind without executing; prints the exact invocation")
 def _v_plan(args):
     return do_plan(args)
 
