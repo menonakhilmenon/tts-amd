@@ -338,7 +338,7 @@ The "no target → newest session that said anything" fallback (`:1535-1541`) is
 
 | | |
 | --- | --- |
-| **args** | `agent: "claude"\|"opencode"` (optional, default `"claude"`) · `project_dir: path` (**required**) · `instruction: string` (required, non-empty) · `elevated: boolean` (optional, default `false`) |
+| **args** | `agent: "claude"\|"opencode"` (optional, default `"claude"`) · `project_dir: path` (**required in effect**, see below) · `instruction: string` (required, non-empty) · `elevated: boolean` (optional, default `false`) |
 | **data** | `{"job_id", "name", "agent", "project", "dir", "perm": "edits"\|"full", "status"}` |
 | **confirm** | `none` when `elevated` is false; **`token`, ttl 120 s** when true |
 | **callers** | cli, ui, voice |
@@ -348,6 +348,14 @@ The "no target → newest session that said anything" fallback (`:1535-1541`) is
 Note that the op takes `project_dir`, a path — not a project *name*.
 `resolve_project()` (`:1017`) is fuzzy and belongs to `bind()`. The name in
 `data["project"]` is derived from the directory, for display only.
+
+`project_dir` is declared **optional on the schema** and answered with
+`project_required` in the body, which looks like a contradiction and is not:
+`required: True` would answer a missing project with `bad_args`, the same
+refusal a malformed argument gets, and §5.2's whole point is that "you did not
+say where" is a *distinct* and recoverable answer — it is what `bind()` turns
+into the clarifying question. A code in the closed vocabulary that no code
+path can produce is worse than no code at all.
 
 Two things Phase 1 must carry across without "improving" them:
 
@@ -908,8 +916,34 @@ akhil's policy, unchanged (`ignis-ctl.py:1443-1446`, `AGENTS.md:388-392`):
 - `perm: "full"` requires **both** `elevated: true` in the args **and** a
   redeemed token (§3). Never one routed utterance; never two.
 - The window is 120 s, and it lapses rather than persisting.
-- Only `confirm.redeem` may set `perm: "full"` (`:1302-1303`). No op writes it
-  directly.
+- `perm: "full"` is written by **`job.dispatch` and `job.send`, and only on
+  the branch `execute()` reaches by redeeming a token** — the branch where
+  the body is handed the record's `captured` blob.
+
+That last bullet said "only `confirm.redeem` may set `perm: "full"`
+(`:1302-1303`); no op writes it directly", describing `do_confirm_id`, and
+Phase 1c found it wrong in a way that had already cost the elevation:
+
+- **`confirm.redeem` is not the only redeem route, by this document's own
+  design.** §4.2 has the page redeem by re-sending the op with
+  `confirm: "<token>"`, which reaches `execute()` and the op body without
+  passing through `confirm.redeem` at all. A grant that lived in
+  `confirm.redeem` would silently downgrade that route to `edits` — which is
+  exactly what Phase 1b-ii shipped: `job.send` armed an elevation that
+  nothing ever granted.
+- **`confirm.redeem` cannot write it without knowing about jobs.** It would
+  need `if rec["op"] in ("job.dispatch", "job.send")` hard-coded into the
+  generic redeem route — the cross-op knowledge this layer exists to delete.
+- **`captured` is the stronger gate anyway.** `elevated: true` in the args is
+  *not* sufficient to reach the branch, because the `ctx.confirmed` escape
+  hatch (§1.4, `Ctx`) also skips the confirm rule; `captured` is populated
+  only from a record `take()` has just redeemed. An op invoked with
+  `ctx.confirmed` and `elevated: true` therefore spawns with `edits`. It
+  fails safe, and safe is down.
+
+The invariant is unchanged and is now enforced structurally rather than by
+where the line happens to sit: **no `perm: "full"` without a redeemed
+record.**
 
 ### 5.5 ntfs3 write discipline
 

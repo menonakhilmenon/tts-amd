@@ -447,26 +447,12 @@ def extract_json(text):
 
 # Codenames for dispatched tasks — Ignis refers to each agent as a Final
 # Fantasy character ("Prompto has finished") because "task 3" is miserable
-# to say and to hear. "Cloud" is deliberately absent: STT/clarifier would
-# tangle it with "claude"/"cloud". Numbers remain the canonical handle.
-FF_NAMES = [
-    "Noctis", "Gladiolus", "Prompto", "Lunafreya", "Aranea", "Cor", "Iris",
-    "Tifa", "Aerith", "Barret", "Yuffie", "Vincent", "Squall", "Rinoa",
-    "Quistis", "Zell", "Tidus", "Yuna", "Auron", "Wakka", "Lulu", "Rikku",
-    "Terra", "Locke", "Celes", "Edgar", "Sabin", "Setzer", "Vivi", "Zidane",
-    "Garnet", "Steiner", "Freya", "Balthier", "Fran", "Ashe", "Vaan",
-    "Penelo", "Lightning", "Vanille", "Sazh", "Fang", "Hope", "Cecil",
-    "Kain", "Rydia", "Bartz", "Faris", "Galuf",
-]
-
-
-def assign_name():
-    """Pick a codename not used by any recent job."""
-    now = time.time()
-    used = {j.get("name") for j in load_jobs()
-            if j.get("name") and now - j.get("updated", 0) < 48 * 3600}
-    avail = [n for n in FF_NAMES if n not in used]
-    return random.choice(avail or FF_NAMES)
+# to say and to hear. The list and the picker moved to ignis_ops with
+# `job.dispatch`: naming a task is part of CREATING one, and creating one is
+# a mutation. Aliased rather than re-derived, so a sandboxed run cannot draw
+# from one list while numbering out of another directory.
+FF_NAMES = ignis_ops.FF_NAMES
+assign_name = ignis_ops.assign_name
 
 
 # "Rydia (task 4)" — how a task is NAMED, everywhere. It lives in ignis_ops
@@ -948,8 +934,9 @@ job_path = ignis_ops.job_path
 save_job = ignis_ops.save_job
 
 
-def next_job_id():
-    return max([j["id"] for j in load_jobs()] or [0]) + 1
+# One more than the highest id on record. It moved with `job.dispatch`, the
+# only thing that may allocate one.
+next_job_id = ignis_ops.next_job_id
 
 
 # ------------------------------------------------------------------- projects
@@ -1400,30 +1387,44 @@ def do_dispatch(intent):
             log("dispatch: no project named, asking: %r" % instruction[:80])
             return question
     name, d = proj
-    jid = next_job_id()
-    # Permission policy (akhil, 2026-07-15): tasks may edit files autonomously
-    # (acceptEdits); full permissions require the two-step confirmation below,
-    # which since 2026-08-07 is a CLICK — never granted directly off one
-    # routed utterance, and never off a second utterance either.
-    codename = assign_name()
-    job = {"id": jid, "agent": agent, "project": name, "dir": d,
-           "prompt": instruction, "status": "starting", "perm": "edits",
-           "name": codename,
-           "started": int(time.time()), "updated": int(time.time())}
-    set_focus(jid)
-    if intent.get("elevated"):
-        job["status"] = "pending"
-        save_job(job)
-        set_pending(jid, None)
-        return ("%s — task %d, %s on %s — would run with FULL permissions: "
-                "edits and commands, unattended. The task: %s. Press Confirm "
-                "on the page within two minutes to proceed."
-                % (codename, jid, agent, name, instruction))
-    spawn_job(job)
-    log("dispatch job %d (%s): %s @ %s: %s"
-        % (jid, codename, agent, name, instruction))
+    r = ignis_ops.execute("job.dispatch",
+                          {"agent": agent, "project_dir": d,
+                           "instruction": instruction,
+                           "elevated": bool(intent.get("elevated"))},
+                          _ctx(caller))
+    if not r["ok"]:
+        e = r["error"]
+        if e["code"] == "needs_confirm":
+            # The op has armed a token and reserved the task (status
+            # "pending", on disk and on the board). The BUTTON, however,
+            # still redeems through the legacy singleton: do_confirm_id reads
+            # pending.json and ignis-web.py renders its Confirm from the same
+            # file. So the pending record is written here, unchanged, until
+            # Phase 3 moves the page onto ignis_ops' store and deletes both
+            # this line and set_pending.
+            s = r["confirm"]["summary"]
+            set_pending(s["job_id"], None)
+            return ("%s — task %d, %s on %s — would run with FULL permissions: "
+                    "edits and commands, unattended. The task: %s. Press Confirm "
+                    "on the page within two minutes to proceed."
+                    % (s["name"], s["job_id"], s["agent"], s["project"],
+                       instruction))
+        if e["code"] in ("project_required", "no_such_project"):
+            # bind() resolved a directory and it has gone since, or the
+            # resolver was bypassed. The same sentence an unknown project
+            # name gets: the user's next move is the same either way.
+            return ("I do not know a project called %s. Ask me to list projects."
+                    % (intent.get("project") or name))
+        # bad_args, io_error, and anything execute() catches on the way out.
+        # It must not be the "I do not know that project" line — the project
+        # is fine and saying otherwise sends the user looking in the wrong
+        # place (docs/command-protocol.md §1.3.5).
+        return "I could not start that task: %s" % (e.get("detail")
+                                                    or e["message"])
+    j = r["data"]
     return ("Very well. %s takes it — task %d, %s on %s. I shall report "
-            "when it is done." % (codename, jid, agent, name))
+            "when it is done." % (j["name"], j["job_id"], j["agent"],
+                                  j["project"]))
 
 
 def do_send(intent, caller="voice"):
@@ -2264,7 +2265,8 @@ def main(argv):
                 opts[a[2:]] = next(it, "")
         print(do_dispatch({"intent": "dispatch", "agent": opts.get("agent"),
                            "project": opts.get("project"),
-                           "instruction": opts.get("instruction")}))
+                           "instruction": opts.get("instruction")},
+                          caller="cli"))
     elif cmd == "stop-job":
         print(do_stop({"intent": "stop", "target": args[0] if args else None},
                       caller="cli"))

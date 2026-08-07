@@ -38,6 +38,7 @@ Standalone check (prints the catalogue):
 import hashlib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -250,6 +251,41 @@ def load_jobs():
     from IGNIS_AGENTS_DIR so a sandboxed validation run cannot depend on when
     the shared module happened to be imported (ignis-ctl.py:923-928)."""
     return ignis_agents.load_jobs(JOBS_DIR)
+
+
+def next_job_id():
+    """The next task number. One more than the highest on record — never a
+    count, so a deleted record cannot make two live tasks share an id."""
+    return max([j["id"] for j in load_jobs()] or [0]) + 1
+
+
+# Codenames for dispatched tasks — Ignis refers to each agent as a Final
+# Fantasy character ("Prompto has finished") because "task 3" is miserable
+# to say and to hear. "Cloud" is deliberately absent: STT/clarifier would
+# tangle it with "claude"/"cloud". Numbers remain the canonical handle.
+FF_NAMES = [
+    "Noctis", "Gladiolus", "Prompto", "Lunafreya", "Aranea", "Cor", "Iris",
+    "Tifa", "Aerith", "Barret", "Yuffie", "Vincent", "Squall", "Rinoa",
+    "Quistis", "Zell", "Tidus", "Yuna", "Auron", "Wakka", "Lulu", "Rikku",
+    "Terra", "Locke", "Celes", "Edgar", "Sabin", "Setzer", "Vivi", "Zidane",
+    "Garnet", "Steiner", "Freya", "Balthier", "Fran", "Ashe", "Vaan",
+    "Penelo", "Lightning", "Vanille", "Sazh", "Fang", "Hope", "Cecil",
+    "Kain", "Rydia", "Bartz", "Faris", "Galuf",
+]
+
+
+def assign_name():
+    """Pick a codename not used by any recent job.
+
+    It lives here with `next_job_id` because naming a task is part of
+    CREATING one, and `job.dispatch` is the only thing that may do that. Both
+    read `load_jobs()` through this module's JOBS_DIR, so a sandboxed run
+    numbers and names its jobs out of its own sandbox."""
+    now = time.time()
+    used = {j.get("name") for j in load_jobs()
+            if j.get("name") and now - j.get("updated", 0) < 48 * 3600}
+    avail = [n for n in FF_NAMES if n not in used]
+    return random.choice(avail or FF_NAMES)
 
 
 def load_registry():
@@ -1672,6 +1708,153 @@ def session_send(ctx, session, instruction):
             % (session["id"][:12], instruction[:80]))
     return Ok(session=session, queued=True, status=rec.get("status") or "",
               coalesced=bool(prev))
+
+
+# Phase 1c moves the last three, and they are the ones every safety rule in
+# this file converges on: one can spawn a process with bypassPermissions, one
+# deletes files out of a user's working tree, and one is the only route that
+# clears a confirmation. They went last on purpose — the pattern is proven on
+# seventeen ops that cannot do any of that.
+
+
+def _dispatch_target(project_dir):
+    """(project display name, None) or (None, Err) for a dispatch target.
+
+    NEVER SILENTLY DEFAULT THE PROJECT. On 2026-07-20 three dispatches about
+    work living in OTHER repos landed in the main one, all failed, and one
+    agent invented an entire feature in the repo root rather than admit the
+    mismatch (ignis-ctl.py:1381-1388). So a dispatch that names no project is
+    `project_required` and the op stops there; turning that into the
+    clarifying question the voice path asks — and honouring
+    IGNIS_DISPATCH_DEFAULT, which is a resolution policy — is bind()'s, in
+    front of execute() (§5.2).
+
+    `project_dir` is therefore declared OPTIONAL on the schema rather than
+    required: a missing one has to reach this function to be answered with
+    `project_required`, and `required: True` would answer it with `bad_args`
+    — the same refusal a malformed argument gets, which is exactly the
+    distinction the caller needs to tell "you forgot to say where" from "that
+    is not a path"."""
+    if not project_dir:
+        return None, Err("project_required",
+                         "a dispatch must name the project it is for")
+    if not os.path.isdir(project_dir):
+        return None, Err("no_such_project", "%s is not a directory"
+                         % project_dir, dir=project_dir)
+    # Display only, and derived from the directory rather than taken as an
+    # argument: the spoken name went through resolve_project(), which is
+    # fuzzy, and a fuzzy string must not ride into the record a job is
+    # identified by (§2.7, §5.3).
+    return os.path.basename(project_dir.rstrip("/")), None
+
+
+def _dispatch_prepare(ctx, agent, project_dir, instruction, elevated):
+    """Arm-time half of an ELEVATED dispatch: reserve the task, write its
+    record, and let the board show what is waiting on the user.
+
+    ARMING IS NOT SIDE-EFFECT FREE HERE, deliberately. `do_dispatch` has
+    always written job-N.json with status "pending" BEFORE the confirmation
+    (ignis-ctl.py:1414-1417); `ignis_agents` counts `pending` as active and
+    the board renders it, so an unconfirmed elevation is a real row the user
+    can look at while deciding. The reservation is the point (§2.7, §3.1),
+    and §3.1's "arming changes nothing" does not cover it.
+
+    THE RESERVED ID GOES INTO `captured`, and that is what makes the redeem
+    re-use this task rather than allocate a second one — an id allocated
+    twice would leave the reservation on the board for ever. `captured` is
+    covered by the token (§3.3) and execute() hands it to the body ONLY when
+    a token was actually redeemed, which is the whole of how `perm: "full"`
+    stays out of every other path."""
+    name, err = _dispatch_target(project_dir)
+    if err is not None:
+        return err
+    jid = next_job_id()
+    codename = assign_name()
+    now = int(time.time())
+    job = {"id": jid, "agent": agent, "project": name, "dir": project_dir,
+           "prompt": instruction, "status": "pending", "perm": "edits",
+           "name": codename, "started": now, "updated": now}
+    # Focus moves the moment the task is named, confirmed or not: the user
+    # has just told us which task the conversation is about, and "it is
+    # waiting on your click" is an answer about that task.
+    set_focus(jid, ctx.log)
+    save_job(job)
+    return {"captured": {"job_id": jid, "elevation": True},
+            "summary": {"job_id": jid, "name": codename, "agent": agent,
+                        "project": name, "dir": project_dir}}
+
+
+@op("job.dispatch",
+    args={"agent": {"type": "string", "enum": ["claude", "opencode"],
+                    "default": "claude"},
+          "project_dir": {"type": "path"},
+          "instruction": {"type": "string", "required": True, "minLength": 1},
+          "elevated": {"type": "boolean", "default": False}},
+    mutates=True, confirm="token", ttl=120,
+    confirm_if=lambda a: bool(a.get("elevated")),
+    confirm_when="when the task asks for full permissions",
+    prepare=_dispatch_prepare,
+    speech="Start a new coding task in a project.",
+    cli=True, ui=True, voice=True)
+def job_dispatch(ctx, agent, project_dir, instruction, elevated,
+                 captured=None):
+    """Start a new task, or execute one that was armed for full permissions.
+
+    PERMISSION POLICY (akhil, 2026-07-15; §5.4). A dispatched task runs
+    `--permission-mode acceptEdits` — edits autonomous, commands denied. That
+    is the default and the ONLY thing an unconfirmed path can produce.
+    `perm: "full"` requires both `elevated: true` in the args AND a redeemed
+    token. Never one routed utterance, and never two.
+
+    THIS IS WHERE `perm: "full"` IS WRITTEN, and the branch it is written in
+    is reachable from exactly one place: `captured` is non-empty only when
+    execute() redeemed a real confirm record for this invocation (`record`,
+    execute() above). Not from `elevated` alone, which would also be true on
+    the `ctx.confirmed` escape hatch; not from a caller's say-so, which is
+    not a thing this signature can express. §5.4 said the write belongs in
+    `confirm.redeem` and that is now corrected in the document, because
+    `{"t":"op", ..., "confirm": <token>}` (§4.2) redeems by re-executing THIS
+    op with the token — a redeem route that never passes through
+    `confirm.redeem` at all, and which would silently downgrade to "edits" if
+    the grant lived there.
+
+    The unconfirmed elevated call fails SAFE rather than refusing: it spawns
+    with "edits". That is the same direction `job.send` fails in, and the
+    direction to fail in."""
+    if captured:
+        # The redeem pass. The task was reserved and named at arm time, so
+        # nothing is allocated here — the record on disk IS the reservation
+        # the user has been looking at, and the board must not gain a second
+        # row for the same instruction.
+        job = load_job_exact(captured.get("job_id"))
+        if job is None:
+            return Err("no_such_job",
+                       "the reserved task is gone from the records",
+                       job_id=captured.get("job_id"))
+        job["perm"] = "full"
+        job["status"] = "starting"
+        job["updated"] = int(time.time())
+        set_focus(job["id"], ctx.log)
+        spawn_job(job)
+        ctx.log("confirmed elevated job %d" % job["id"])
+        return Ok(job_id=job["id"], name=job.get("name"),
+                  agent=job.get("agent"), project=job.get("project"),
+                  dir=job.get("dir"), perm="full", status="starting")
+    name, err = _dispatch_target(project_dir)
+    if err is not None:
+        return err
+    jid = next_job_id()
+    codename = assign_name()
+    now = int(time.time())
+    job = {"id": jid, "agent": agent, "project": name, "dir": project_dir,
+           "prompt": instruction, "status": "starting", "perm": "edits",
+           "name": codename, "started": now, "updated": now}
+    set_focus(jid, ctx.log)
+    spawn_job(job)
+    ctx.log("dispatch job %d (%s): %s @ %s: %s"
+            % (jid, codename, agent, name, instruction))
+    return Ok(job_id=jid, name=codename, agent=agent, project=name,
+              dir=project_dir, perm="edits", status="starting")
 
 
 if __name__ == "__main__":
