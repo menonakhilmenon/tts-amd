@@ -1531,16 +1531,78 @@ async def run_one(args, res):
         await cli.close()
 
 
+async def suite_verdict(args, res):
+    """Every transcript gets a verdict, and a gated one says so
+    (docs/web-protocol.md §5.1).
+
+    The gates themselves belong to validate-ignis.sh, against the real
+    heuristic. What belongs HERE is the property the browser depends on and
+    that no unit test can see: silence from the controller arrives at the page
+    ATTRIBUTED, and attributed to the right line. Before this existed, a
+    discarded hallucination and a sentence Ignis was still thinking about
+    looked identical in the transcript — which is how two Whisper artifacts at
+    conf -1.23/-1.37 came to sit in akhil's log on 2026-08-08 as though they
+    had been heard.
+
+    Both sentences go in the same connection and the noisy one FIRST, so a
+    server that simply marked the most recent transcript would fail here
+    rather than pass by luck.
+    """
+    cli = await Client(args.base, args.token).connect()
+    try:
+        await cli.send({"t": "text", "body": "STUBNOISE rhubarb rhubarb"})
+        v1 = await cli.wait(lambda e: e.get("t") == "verdict", 20.0,
+                            what="verdict for the gated line")
+        t1 = [e for e in cli.find("transcript")
+              if "STUBNOISE" in (e.get("text") or "")]
+        res.add("verdict-transcript-has-id",
+                bool(t1) and isinstance(t1[0].get("id"), str),
+                "transcript id=%r" % (t1[0].get("id") if t1 else None))
+        res.add("verdict-noise-is-attributed",
+                v1.get("verdict") == "noise",
+                "verdict=%r detail=%r" % (v1.get("verdict"), v1.get("detail")))
+        res.add("verdict-correlates-with-its-line",
+                bool(t1) and v1.get("id") == t1[0].get("id"),
+                "verdict id=%r, transcript id=%r"
+                % (v1.get("id"), t1[0].get("id") if t1 else None))
+        # The detail is prose for a tooltip; all the page may rely on is that
+        # it survived the trip. Parsing it is forbidden by §5.1, so this only
+        # asserts it is carried, not what it says.
+        res.add("verdict-detail-carried",
+                bool((v1.get("detail") or "").strip()),
+                "detail=%r" % v1.get("detail"))
+
+        # ...and an ordinary command is answered, with a verdict of its own.
+        # A page that only ever hears about failures cannot tell "judged
+        # fine" from "not judged yet".
+        await cli.send({"t": "text", "body": "status report"})
+        v2 = await cli.wait(
+            lambda e: e.get("t") == "verdict" and e.get("id") != v1.get("id"),
+            20.0, what="verdict for the answered line")
+        res.add("verdict-answered-when-replied",
+                v2.get("verdict") == "answered",
+                "verdict=%r" % v2.get("verdict"))
+
+        # The sentinel is a protocol message, not a diagnostic: it must not
+        # also reach the user as an error line.
+        leaked = [e for e in cli.find("error") + cli.find("log")
+                  if "IGNIS-VERDICT" in json.dumps(e)]
+        res.add("verdict-prefix-not-leaked-to-ui", not leaked,
+                "%d message(s) carried the raw sentinel" % len(leaked))
+    finally:
+        await cli.close()
+
+
 # ------------------------------------------------------------------- entry
 
 # Ordered as docs/web-migration.md section 8 lists the coverage, and
 # cheapest-first: the two that need the GPU-backed SNAC daemon come last.
 SUITES = {"audio": suite_audio, "ptt": suite_ptt, "presence": suite_presence,
-          "ops": suite_ops, "rowops": suite_rowops,
+          "ops": suite_ops, "rowops": suite_rowops, "verdict": suite_verdict,
           "security": suite_security, "bargein": suite_bargein,
           "ttl": suite_ttl}
-ALL_SUITES = ["audio", "ptt", "presence", "ops", "rowops", "security",
-              "bargein", "ttl"]
+ALL_SUITES = ["audio", "ptt", "presence", "ops", "rowops", "verdict",
+              "security", "bargein", "ttl"]
 
 
 def read_token(path):

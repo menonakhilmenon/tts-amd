@@ -389,6 +389,36 @@ def log(msg):
         f.write("[%s] %s\n" % (time.strftime("%F %T"), msg))
 
 
+# The one machine-readable thing `handle` says besides its reply. Prefix and
+# meaning are pinned by docs/web-protocol.md §5.1; ignis-web.py parses it and
+# strips it from the stderr it logs.
+VERDICT_PREFIX = "IGNIS-VERDICT:"
+
+
+def emit_verdict(kind, detail=""):
+    """Say WHY stdout is going to be empty.
+
+    Silence is a real answer here — three gates return "" on purpose, and a
+    discarded transcript is the most common one. But silence on a socket is
+    indistinguishable from a hang, so the browser used to render a hallucination
+    the gates threw away identically to a sentence Ignis acted on (akhil,
+    2026-08-08: two Whisper hallucinations at conf -1.23/-1.37 sitting in the
+    transcript looking exactly like the real utterance above them).
+
+    stderr, not stdout, because **stdout is what gets spoken**. Only for the
+    web transport, which is the only caller that can render it; a CLI user
+    reads the reason in `.voice/ignis.log` like everything else.
+    """
+    if os.environ.get("IGNIS_WEB") != "1":
+        return
+    try:
+        sys.stderr.write("%s %s %s\n" % (VERDICT_PREFIX, kind, detail))
+        sys.stderr.flush()
+    except OSError:
+        # A closed stderr must never cost the caller its reply.
+        pass
+
+
 def atomic_write_json(path, obj):
     """All shared state goes through here: tmp + os.replace, never open("w") —
     concurrent O_TRUNC on this ntfs3 disk wedges the inode in unkillable
@@ -2456,10 +2486,12 @@ def handle(text, do_speak=True):
     conf0, comp0, nos0 = stt_signals(text)
     if ignis_noise.looks_like_noise(text, None, comp0, nos0):
         log("noise gate: shape/model-signal, discarded %r" % text[:80])
+        emit_verdict("noise", "shape or model signal")
         return ""
     if conf0 is not None and conf0 <= ignis_noise.NOISE_CONF \
             and not FAST_PATH.match(text.strip()):
         log("noise gate: stt conf %.2f, discarded %r" % (conf0, text[:80]))
+        emit_verdict("noise", "confidence %.2f" % conf0)
         return ""
     # There is no confirm-confidence gate here any more, and its absence is
     # the point: a confirm-shaped phrase can no longer do anything at ANY
@@ -2551,6 +2583,7 @@ def handle(text, do_speak=True):
             # conversation happened on 2026-07-18. Not appended to
             # working memory either: junk context breeds junk repairs.
             log("clarify: noise discarded %r" % text[:80])
+            emit_verdict("noise", "clarifier judged it overheard media")
             hush()
             return ""
         if "question" in res:

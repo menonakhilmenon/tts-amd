@@ -126,6 +126,17 @@ for a in "$@"; do
               "${IGNIS_WEB:-}" "${IGNIS_STT_CONF:-}" "${IGNIS_STT_COMP:-}" \
               "${IGNIS_STT_NO_SPEECH:-}" "${IGNIS_AGENTS_DIR:-}" "${IGNIS_NO_SPEAK:-}"
         } >> "${IGNIS_CTL_STUB_LOG:-/dev/null}"
+        # One magic phrase reproduces a gated transcript: empty stdout plus
+        # the verdict line the real gates emit (docs/web-protocol.md §5.1).
+        # The real controller's gates are validate-ignis.sh's business; what
+        # this suite owns is that the line survives the trip to the browser.
+        for t in "$@"; do
+            case "$t" in
+            *STUBNOISE*)
+                echo "IGNIS-VERDICT: noise confidence -1.23" >&2
+                exit 0 ;;
+            esac
+        done
         echo "stubbed controller reply"
         exit 0 ;;
     esac
@@ -305,6 +316,18 @@ run_suite ops
 say "Row actions (session ops, end to end against the registry)"
 run_suite rowops
 
+# The gated-transcript verdict (docs/web-protocol.md §5.1). It needs the stub,
+# which owns the magic phrase that reproduces a gate deterministically — the
+# REAL controller decides for itself what is noise, and a suite that depended
+# on that decision would be asserting the heuristic (validate-ignis.sh's job)
+# instead of the transport.
+say "Transcript verdicts (silence from the controller arrives attributed)"
+if [ "${IGNIS_WEB_EVAL_REAL_CTL:-0}" = "1" ]; then
+    note "skipped verdict suite (real controller in use; the stub owns STUBNOISE)"
+else
+    run_suite verdict
+fi
+
 say "Audio round trip (eval clips -> WS -> STT daemon -> transcript)"
 run_suite audio
 
@@ -364,6 +387,33 @@ print("ok")
 PYEOF
 )"
 if [ "$R" = "ok" ]; then ok "segmenter-constants"; else bad "segmenter-constants" "$R"; fi
+
+# The other hand-duplicated wire constant, and the same treatment. The two
+# files are different processes on different pythons, so VERDICT_PREFIX cannot
+# be a shared symbol; if they drift, the server silently stops recognising the
+# verdict and every gated transcript goes back to looking like a hang.
+say "Verdict prefix (ignis-ctl.py <-> ignis-web.py must agree)"
+R="$("$VENV_PY" - "$REPO_DIR" <<'PYEOF'
+import importlib.util, os, re, sys
+repo = sys.argv[1]
+spec = importlib.util.spec_from_file_location(
+    "ignis_web", os.path.join(repo, "scripts", "ignis-web.py"))
+web = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(web)
+# The controller is stdlib-only but imports ignis_ops etc; read the literal
+# rather than importing it under the venv python.
+src = open(os.path.join(repo, "scripts", "ignis-ctl.py")).read()
+m = re.search(r'^VERDICT_PREFIX = "([^"]+)"', src, re.M)
+assert m, "ignis-ctl.py no longer defines VERDICT_PREFIX"
+assert m.group(1) == web.VERDICT_PREFIX, \
+    "drifted: ctl=%r web=%r" % (m.group(1), web.VERDICT_PREFIX)
+# And it must be emitted only for the transport that renders it.
+assert 'os.environ.get("IGNIS_WEB") != "1"' in src, \
+    "emit_verdict no longer gates on IGNIS_WEB"
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "verdict-prefix-agrees"; else bad "verdict-prefix-agrees" "$R"; fi
 
 say "Speech queue TTL semantics"
 R="$("$VENV_PY" - "$REPO_DIR" <<'PYEOF'

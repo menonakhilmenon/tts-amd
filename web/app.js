@@ -240,6 +240,40 @@
    * Transcript + system log
    * ------------------------------------------------------------------ */
 
+  // Transcript rows awaiting a verdict, id -> line element. Bounded, because
+  // a verdict is not guaranteed to arrive: a controller killed mid-command
+  // never sends one, and a Map that only ever grows is a leak in a page that
+  // is meant to stay open for days. The log itself trims at MAX_LOG_LINES, so
+  // an entry can also outlive the row it points at — harmless, since marking
+  // a detached node changes nothing anyone can see.
+  const HEARD_PENDING_MAX = 64;
+  const heardRows = new Map();
+
+  function rememberHeard(id, line) {
+    heardRows.set(id, line);
+    while (heardRows.size > HEARD_PENDING_MAX) {
+      heardRows.delete(heardRows.keys().next().value);
+    }
+  }
+
+  /* Mark a transcript with what the controller decided about it.
+     `answered` is the ordinary case and deliberately leaves no mark: a page
+     that decorates every line teaches the eye to ignore decorations. Only
+     silence gets a tag, because silence is the thing that used to be
+     indistinguishable from a hang. */
+  function markHeard(id, verdict, detail) {
+    const line = heardRows.get(id);
+    if (!line) return;
+    heardRows.delete(id);
+    if (verdict === 'answered') return;
+    line.classList.add('ignored');
+    const tag = document.createElement('span');
+    tag.className = 'verdict';
+    tag.textContent = verdict === 'noise' ? 'ignored — noise' : 'ignored — ' + verdict;
+    if (detail) tag.title = detail;
+    line.appendChild(tag);
+  }
+
   function appendLine(cls, who, text, extra) {
     // Preserve scrollback: only follow the tail if the user is already at
     // the tail (or has explicitly asked to follow).
@@ -566,18 +600,25 @@
       case 'transcript': {
         const badge =
           m.source === 'stt' && typeof m.conf === 'number' ? confBadge(m.conf) : null;
-        appendLine(
+        const body = appendLine(
           'heard' + (m.source === 'typed' ? ' typed' : ''),
           m.source === 'typed' ? 'typed' : 'heard',
           m.text || '',
           badge
         );
+        // Remember the row so its verdict can find it. appendLine returns the
+        // body span; the class and the tag go on the line that holds it.
+        if (m.id && body && body.parentNode) rememberHeard(m.id, body.parentNode);
         // A new utterance ends the previous streamed reply, whatever the
         // server said about `final`.
         S.replyEl = null;
         S.replyText = '';
         break;
       }
+
+      case 'verdict':
+        markHeard(m.id, m.verdict || 'silent', m.detail || '');
+        break;
 
       case 'reply': {
         const text = m.text || '';

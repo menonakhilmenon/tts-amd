@@ -74,7 +74,8 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | --- | --- |
 | `{"t":"hello","session":"…","mode":"…","engine":"whisper"}` | Accepted. **Sent twice**: once unprompted on accept, once in response to the client's `hello` (carrying the mode the client asked for). A client must not wait for it before sending its own `hello`, or both sides wait forever. |
 | `{"t":"state","listening":bool,"speaking":bool,"thinking":bool,"mode":"…"}` | Any state change |
-| `{"t":"transcript","text":"…","conf":float\|null,"source":"stt"\|"typed"}` | What was heard |
+| `{"t":"transcript","id":"h<n>","text":"…","conf":float\|null,"source":"stt"\|"typed"}` | What was heard. `id` is per-server-run and exists only to correlate the `verdict` below |
+| `{"t":"verdict","id":"h<n>","verdict":"answered"\|"noise"\|"silent"\|"timeout","detail":"…"}` | **What the controller decided about that transcript.** Exactly one per `transcript`, always sent — `answered` included, so a client can tell "not yet judged" from "judged fine". `detail` is prose for a tooltip, never parse it (§5.1) |
 | `{"t":"reply","text":"…","final":bool}` | Controller reply text (for the log). The server currently only ever sends `final:true` with the complete reply — the controller returns its text in one piece. If partial replies are ever added, `text` is **cumulative**, not a delta. |
 | `{"t":"flush"}` | **Drop the playback buffer immediately** (barge-in) |
 | `{"t":"audio_end"}` | Current utterance finished streaming |
@@ -561,6 +562,40 @@ env vars set from the STT response (same contract as
 `scripts/ignis-handsfree.py:511`):
 `IGNIS_STT_CONF`, `IGNIS_STT_COMP`, `IGNIS_STT_NO_SPEECH`, plus `IGNIS_WEB=1`.
 stdout is the reply text.
+
+### 5.1 The verdict line
+
+**Empty stdout is an answer, not a failure.** Three gates in `handle()` return
+`""` on purpose: the shape/model-signal heuristic, the confidence floor, and
+the clarifier's overheard-media judgement. Which one fired is knowledge only
+the controller has, so it writes one line to **stderr**:
+
+```
+IGNIS-VERDICT: <kind> <free prose>
+```
+
+`kind` is a single token (`noise`, and `timeout` if the server gives up first);
+everything after it is for a human and must never be parsed. `ignis-web.py`
+takes the line out of stderr before logging the remainder, and forwards it as
+`{"t":"verdict"}` against the transcript's `id`.
+
+Three things about this are deliberate:
+
+- **stderr, not stdout** — stdout is what gets **spoken**.
+- **Only when `IGNIS_WEB=1`** — it is a wire message for the one transport
+  that can render it. A CLI user reads the reason in `.voice/ignis.log`.
+- **The server does not decide it.** Re-running the noise heuristic
+  server-side to label the silence would be a second copy of the gate, which
+  is exactly the drift `ignis_noise.py` exists to prevent (`ignis-web.py`'s
+  `on_segment` says the same thing about the wake word).
+
+`VERDICT_PREFIX` is spelled out in both files because they are different
+processes on different pythons — a wire constant, like the segmenter's, not a
+shared symbol. `verdict-prefix-agrees` in `validate-web.sh` fails if they
+drift. Without this line the page could not tell a discarded hallucination
+from a sentence Ignis was still thinking about, and rendered both identically
+(akhil, 2026-08-08: two Whisper hallucinations at conf −1.23/−1.37 sitting in
+the transcript looking exactly like the real utterance above them).
 
 > **Critical:** the controller speaks by shelling out to `agentspeak` →
 > `_speak_raw` → `POST /speak` on this very server. The controller subprocess

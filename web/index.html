@@ -414,6 +414,25 @@ select {
   white-space: nowrap;
 }
 
+/* A transcript a gate threw away. It must still be READABLE — this is how
+   you find out Ignis ignored something he should have acted on — so it is
+   set back, not hidden and not coloured like an error. Struck through
+   because the point is that these words did nothing. */
+.line.ignored .body {
+  color: var(--fg-faint);
+  text-decoration: line-through;
+  text-decoration-color: rgba(128,128,128,.5);
+}
+.line.ignored .who { opacity: .5; }
+.verdict {
+  font-family: var(--mono); font-size: 10px;
+  padding: 1px 6px; border-radius: 999px;
+  color: var(--fg-faint);
+  background: rgba(128,128,128,.10);
+  border: 1px solid rgba(128,128,128,.25);
+  white-space: nowrap;
+}
+
 /* ---------- pending confirmations ---------- */
 #pending:empty { display: none; }
 .pending-card {

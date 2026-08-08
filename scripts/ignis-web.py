@@ -114,6 +114,12 @@ ENABLED_FLAG = os.path.join(CONFIG_DIR, "enabled")
 # tmpfs, shared host <-> container. See headline note 2.
 SHM_DIR = "/dev/shm/ignis-web"
 CTL = os.path.join(REPO, "scripts", "ignis-ctl.py")
+# Duplicated from ignis-ctl.py's VERDICT_PREFIX, and duplicated on purpose:
+# the controller is a SUBPROCESS on a different python, so this is a wire
+# constant like the segmenter's, not a shared symbol. `verdict-prefix-agrees`
+# in validate-web.sh is what stops the two drifting — the same treatment
+# `segmenter-constants` gives the other pair. docs/web-protocol.md §5.1.
+VERDICT_PREFIX = "IGNIS-VERDICT:"
 AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
 
 HOST = os.environ.get("IGNIS_WEB_HOST", "127.0.0.1")
@@ -687,6 +693,7 @@ class Hub:
         self.speech_q = None         # asyncio.Queue, created in lifespan
         self.speaking = False
         self.thinking = False
+        self.transcript_seq = 0      # correlates {"t":"transcript"} with its verdict
         self.vad = None              # silero, loaded once and shared
         self.snac = None             # SnacCall while speaking
         self.speak_task = None       # inner task for the current utterance
@@ -937,12 +944,24 @@ def _ctl_handle(text, conf=None, sig=None):
                            env=env, timeout=600,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         err = (p.stderr or b"").decode(errors="replace").strip()
+        verdict = None
         if err:
-            log("ignis-ctl stderr: %s" % err[:400])
-        return (p.stdout or b"").decode(errors="replace").strip()
+            # Pull the verdict line out before logging the rest: it is a
+            # protocol message, not a diagnostic, and mixing the two would
+            # put it in front of the user twice.
+            keep = []
+            for ln in err.splitlines():
+                if ln.startswith(VERDICT_PREFIX):
+                    verdict = ln[len(VERDICT_PREFIX):].strip()
+                else:
+                    keep.append(ln)
+            err = "\n".join(keep).strip()
+            if err:
+                log("ignis-ctl stderr: %s" % err[:400])
+        return (p.stdout or b"").decode(errors="replace").strip(), verdict
     except subprocess.TimeoutExpired:
         log("ignis-ctl handle timed out for %r" % text[:60])
-        return ""
+        return "", "timeout the controller did not answer in 600s"
 
 
 def _duck(state):
@@ -1498,26 +1517,43 @@ async def run_command(text, conf=None, sig=None, source="stt"):
     function only surfaces the text for the page's log."""
     # Outside the lock: what was heard should appear in the page the instant
     # it is known, even if a previous command is still with the controller.
-    hub.broadcast({"t": "transcript", "text": text, "conf": conf,
+    # The id is what lets the verdict below land on THIS line rather than on
+    # whichever line happens to be last — the same correlation the op
+    # transport does with `rid`, and for the same reason: two utterances can
+    # be in flight, and marking the wrong one is worse than marking none.
+    hub.transcript_seq += 1
+    tid = "h%d" % hub.transcript_seq
+    hub.broadcast({"t": "transcript", "id": tid, "text": text, "conf": conf,
                    "source": source})
     async with hub.cmd_lock:
         hub.thinking = True
         hub.state()
         try:
-            reply = await hub.loop.run_in_executor(
+            reply, verdict = await hub.loop.run_in_executor(
                 CTL_POOL, _ctl_handle, text, conf, sig)
         finally:
             hub.thinking = False
             hub.state()
         if reply:
             hub.broadcast({"t": "reply", "text": reply, "final": True})
+            hub.broadcast({"t": "verdict", "id": tid, "verdict": "answered"})
         else:
-            # Empty stdout means a gate swallowed it (noise, clarify-noise)
-            # — deliberate silence, not an error. Say so in the UI log so it
-            # doesn't look like a hang.
+            # Empty stdout is DELIBERATE silence, not an error — three gates
+            # in handle() return "" on purpose. Which one, though, is
+            # something only the controller knows, so it says so on stderr
+            # and we pass it through unaltered. Guessing here (by re-running
+            # the noise heuristic against the same text) would be a second
+            # copy of the gate, which is the drift ignis_noise.py exists to
+            # prevent; and an unattributed "no reply" is what let two
+            # discarded hallucinations sit in the page looking like speech
+            # Ignis had heard (akhil, 2026-08-08).
+            kind, _, detail = (verdict or "silent").partition(" ")
+            hub.broadcast({"t": "verdict", "id": tid, "verdict": kind,
+                           "detail": detail.strip()})
             hub.broadcast({"t": "log", "level": "info",
-                           "msg": "no reply (filtered as noise or handled "
-                                  "silently)"})
+                           "msg": "no reply — %s%s" % (
+                               kind, (": " + detail.strip()) if detail.strip()
+                               else "")})
         # A spoken or typed command is the one thing that arms a
         # confirmation only a CLICK can execute, so this is the moment the
         # pending set most often changes.
