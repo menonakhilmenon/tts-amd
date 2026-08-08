@@ -665,12 +665,22 @@ async def suite_presence(args, res):
 
 
 async def suite_rowops(args, res):
-    """Row actions on the agent overview (protocol section 3.2).
+    """The board's row actions, end to end against the real registry
+    (docs/web-protocol.md §3.2, docs/command-protocol.md §2.13-2.14).
 
     The board became a control surface on 2026-08-07. The two properties
     worth a standing test are the ones a careless refactor would quietly
     lose: a gated op must change NOTHING until it is confirmed, and a
     confirmation must be bound to the op AND the target it was issued for.
+
+    Sent as `{"t":"op"}`, which is what the page sends. Until Phase 5 these
+    went through the `{"t":"agent-op"}` alias — five actions named by
+    nickname, translated into ops by a table in the server — and the alias is
+    gone, so they say what the page says. What they still cover that
+    `suite_ops` does not is the SESSION half: `session.private` is gated by
+    the REGISTRY (`confirm_if`, one direction only) where `job.stop` is gated
+    by the BOARD (`UI_CONFIRM_OPS`), and these ops really do shell out to
+    `agent-registry.sh` and really do write a mark.
 
     Runs against the sandboxed registry (`IGNIS_REGISTRY_ROOT`, set by
     validate-web.sh) — these ops really do write to disk.
@@ -696,81 +706,93 @@ async def suite_rowops(args, res):
     registry("upsert", "claude", sid, "status=idle", "dir=/tmp/web-eval-proj")
     cli = await Client(args.base, args.token).connect()
 
-    # Client.wait() rescans from the beginning, which is right for "did this
-    # ever arrive?" and wrong here: this suite sends the same KINDS of message
-    # over and over, so a waiter would match an event from three assertions
-    # ago and never see the one it asked for. Wait for a NEW one instead.
-    async def wait_new(t, seen, timeout=15.0, what=""):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            evs = cli.find(t)
-            if len(evs) > seen:
-                return evs[-1]
-            await asyncio.sleep(0.05)
-        raise Timeout("no new %r within %.0fs (%s)" % (t, timeout, what))
+    target = {"kind": "claude", "id": sid}
+
+    async def op(rid, name, op_args=None, confirm=None, timeout=20.0):
+        """One op, correlated by rid — which is why the alias's `wait_new`
+        dance is gone: every answer here says which request it answers."""
+        m = {"t": "op", "rid": rid, "op": name, "args": op_args or {}}
+        if confirm:
+            m["confirm"] = confirm
+        await cli.send(m)
+        return await cli.wait(
+            lambda e: e.get("t") == "op-result" and e.get("rid") == rid,
+            timeout, "op-result for %s" % rid)
 
     try:
         # Ungated: private-on only ever REMOVES Ignis's reach, so it runs on
         # the first click.
-        nlog = len(cli.find("log"))
-        await cli.send({"t": "agent-op", "op": "private-on",
-                        "kind": "claude", "id": sid, "label": "web-eval-proj"})
-        await wait_new("log", nlog, what="private-on outcome")
-        res.add("rowops-private-on-immediate", marked(),
+        r = await op("p1", "session.private", {"session": target, "on": True})
+        res.add("rowops-private-on-immediate", r.get("ok") is True and marked(),
                 "mark written without a confirmation step" if marked()
-                else "private-on did not take effect")
+                else "private-on did not take effect: %s" % json.dumps(r)[:80])
 
         # Gated: private-off REMOVES a protection the user placed, so it asks.
-        nconf = len(cli.find("agent-confirm"))
-        await cli.send({"t": "agent-op", "op": "private-off",
-                        "kind": "claude", "id": sid, "label": "web-eval-proj"})
-        conf = await wait_new("agent-confirm", nconf, what="agent-confirm")
-        res.add("rowops-gated-op-asks-first", marked(),
+        r = await op("p2", "session.private", {"session": target, "on": False})
+        conf = r.get("confirm") or {}
+        res.add("rowops-gated-op-asks-first",
+                r.get("ok") is False
+                and r["error"]["code"] == "needs_confirm"
+                and bool(conf.get("id")) and marked(),
                 "confirmation armed and the mark is untouched" if marked()
                 else "private-off took effect WITHOUT confirmation")
 
         # The binding, which is the whole safety property: a token issued for
         # one op cannot execute another. `dismiss` would retire the record.
-        nerr = len(cli.find("error"))
-        await cli.send({"t": "agent-op", "op": "dismiss", "kind": "claude",
-                        "id": sid, "confirm": conf["id"]})
-        err = await wait_new("error", nerr, what="refusal")
+        r = await op("p3", "session.dismiss", {"session": target},
+                     conf.get("id"))
         rec = os.path.join(root, "registry", "claude-%s.json" % sid)
         res.add("rowops-confirm-bound-to-op",
-                os.path.exists(rec) and "something else" in err.get("msg", ""),
-                "refused: %r" % err.get("msg", "")[:60])
+                r.get("ok") is False and r["error"]["code"] == "mismatch"
+                and os.path.exists(rec),
+                "refused: %s, and the record is still on the board"
+                % r["error"]["code"])
 
         # ...and refusing must not have consumed it. Popping first and
         # validating after is the obvious shape and it is wrong: one
         # malformed message would silently disarm a confirmation the user is
         # holding, and their next (correct) click would fail for no visible
         # reason.
-        nlog = len(cli.find("log"))
-        await cli.send({"t": "agent-op", "op": "private-off",
-                        "kind": "claude", "id": sid, "confirm": conf["id"]})
-        await wait_new("log", nlog, what="private-off outcome")
-        res.add("rowops-mismatch-does-not-consume", not marked(),
+        r = await op("p4", "session.private", {"session": target, "on": False},
+                     conf.get("id"))
+        res.add("rowops-mismatch-does-not-consume",
+                r.get("ok") is True and not marked(),
                 "the original confirmation still worked" if not marked()
                 else "a mismatched attempt burned the token")
 
         # Single-use.
-        n = len(cli.find("error"))
-        await cli.send({"t": "agent-op", "op": "private-off",
-                        "kind": "claude", "id": sid, "confirm": conf["id"]})
-        await wait_new("error", n, what="replay refusal")
-        res.add("rowops-confirm-single-use", len(cli.find("error")) > n,
-                "a redeemed confirmation cannot be replayed")
+        r = await op("p5", "session.private", {"session": target, "on": False},
+                     conf.get("id"))
+        res.add("rowops-confirm-single-use",
+                r.get("ok") is False
+                and r["error"]["code"] in ("nothing_pending", "expired"),
+                "a redeemed confirmation cannot be replayed (%s)"
+                % r["error"]["code"])
 
-        # Unknown ops and unusable targets never reach a subprocess.
-        for op, kind, ident, name in (
-                ("rm-rf", "claude", sid, "rowops-rejects-unknown-op"),
-                ("stop", "claude", "../../etc/passwd", "rowops-rejects-bad-id"),
-                ("stop", "", "7", "rowops-rejects-empty-kind")):
-            n = len(cli.find("error"))
-            await cli.send({"t": "agent-op", "op": op, "kind": kind, "id": ident})
-            await wait_new("error", n, timeout=10.0, what=name)
-            res.add(name, len(cli.find("error")) > n,
-                    cli.find("error")[-1].get("msg", "")[:60])
+        # An unusable target never reaches a subprocess. The alias enforced
+        # this with two regexes of its own (`AGENT_ID_RE`, `JOB_ID_RE`); the
+        # check now lives in `ignis_ops`' `session` coercion and applies to
+        # every transport, which is why these two cases move here rather than
+        # going with the alias.
+        #
+        # `rowops-rejects-unknown-op` went with it and did not move: once the
+        # nickname table is gone, "rm-rf is not one of the five" is just "that
+        # is not an op", which `ops-unknown-op-is-a-result` already asserts —
+        # and asserts more strongly, since it also pins that the refusal
+        # arrives as an `op-result` rather than a `{"t":"error"}`.
+        cases = (
+            ("x2", "session.dismiss",
+             {"session": {"kind": "claude", "id": "../../etc/passwd"}},
+             "rowops-rejects-bad-id"),
+            ("x3", "session.dismiss", {"session": {"kind": "", "id": "7"}},
+             "rowops-rejects-empty-kind"),
+        )
+        for rid, name, op_args, label in cases:
+            r = await op(rid, name, op_args, timeout=10.0)
+            res.add(label,
+                    r.get("ok") is False and r["error"]["code"] == "bad_args",
+                    "%s: %s" % (r["error"]["code"],
+                                r["error"].get("message", "")[:50]))
     finally:
         await cli.close()
         registry("private", "claude", sid, "off")

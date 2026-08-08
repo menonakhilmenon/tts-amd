@@ -57,12 +57,20 @@ other: text to the Orpheus token generator to the SNAC decoder to PCM to `paplay
 is deliberately dumb, deliberately serialized, and it owns all the real-time
 constraints. Its interfaces are two Unix sockets and a handful of files under `.voice/`.
 
-**The control plane** is the Ignis controller, and it is a pipeline of four stages:
-*clarify* (repair the transcript against context), *route* (decide which intent this
-is), *intent* (the handler for that intent), *execute* (do the thing and compose a
-reply). It is a short-lived process — one invocation per utterance — and it is
-deliberately stdlib-only Python so it runs on the host interpreter with no venv and no
-warm-up. All its durable state lives in files.
+**The control plane** is the Ignis controller, and it is a pipeline of five stages:
+*clarify* (repair the transcript against context), *route* (decide which **op** this
+utterance names), *bind* (turn "the clock task" into `{"job_id": 42}`), *execute* (do
+the thing, and return facts), *phrase* (say what happened). It is a short-lived process
+— one invocation per utterance — and it is deliberately stdlib-only Python so it runs on
+the host interpreter with no venv and no warm-up. All its durable state lives in files.
+
+The seam that matters is inside this plane rather than at its edges. **Everything up to
+and including `bind` may guess; nothing after it may.** `clarify` and `route` are model
+calls and `bind` runs the fuzzy resolvers; `execute` is `scripts/ignis_ops.py`, takes
+exact identities only, and is the single entry point for every state change on the
+machine — the browser board and the shell reach it directly, with no model in the path
+at all. A model's entire output is an op name and a handful of spoken descriptions;
+it is never asked for a task number and the schema it answers cannot express one.
 
 **The agent plane** is where coding work actually happens. It has three entry shapes:
 *dispatched jobs* (Ignis starts an agent, owns its process group and its lifecycle),
@@ -85,8 +93,10 @@ any one of them be down without taking the others with it:
                                                                 ▼
                  ┌─────────────────────── CONTROL PLANE ───────────────────────┐
                  │                                                             │
-                 │   clarify ──► route ──► intent ──► execute                  │
-                 │   (Qwen3-30B local first, cloud GLM as fallback)            │
+                 │   clarify ─► route ─► bind ───╂─► execute() ─► phrase       │
+                 │   Qwen3-30B local, GLM cloud  ┃  scripts/ignis_ops.py       │
+                 │        may guess ───────────► ┃ ◄─── guesses nothing        │
+                 │   browser click / CLI / hook ─┚  (no model in this path)    │
                  │        │                              │         │           │
                  └────────┼──────────────────────────────┼─────────┼───────────┘
                           │ memory read/write            │         │ reply text
@@ -515,11 +525,27 @@ because a clarifier that blocks is worse than no clarifier. Short stereotyped co
 and greetings skip it entirely, as does any transcript the STT daemon scored confidently
 that contains no vague reference for the clarifier to resolve.
 
-**Routing** maps the clarified text to one intent, again local-smart-model first, then the
-small local model, then cloud. `ignis --route "<text>"` prints the decision without acting
-on it, which is the fastest way to debug a misroute.
+**Routing** maps the clarified text to one **op** and a set of *spoken* descriptions,
+again local-smart-model first, then the small local model, then cloud. The schema it
+answers is generated from the op registry, and no exact identity appears in it: the
+registry refuses at import to let a spoken slot share a name with an exactly-typed
+argument, so there is no `job_id` field for a model to invent a number into.
+`ignis --route "<text>"` prints the routing decision without acting on it, and
+`ignis-ctl.py plan "<text>"` goes one step further — it routes *and binds* and prints the
+exact invocation, `{"op":"job.stop","args":{"job_id":42}}`, without executing anything.
+That is the fastest way to debug a misroute, and it is the surface most of the routing
+tests assert against.
 
-**The intent table:**
+**Binding** is where every remaining piece of guesswork lives: the fuzzy job and session
+resolvers, the project resolver, codename and focus resolution, `parse_when`, the
+job-versus-session preference, the refusal to name a private session. It is pure — it
+writes nothing and spawns nothing — and it returns one of three things: a bound
+invocation, a clarifying question, or a refusal *code*. A code and not a sentence, so
+that rewording the spoken line can never change what was decided.
+
+**The intent table.** `INTENTS` survives as a *label* on the routed dict — every reader
+of `route()`'s output has always keyed on it — and is derived from the op, so it cannot
+disagree with what ran. Nothing dispatches on it any more; the op is the decision.
 
 | Intent | What it does |
 |---|---|
@@ -529,14 +555,14 @@ on it, which is the fastest way to debug a misroute.
 | `read` | Reads an agent's last reply aloud, summarized, in reported speech |
 | `stop` | Kills a job's process group |
 | `diff` | Reads a job directory's git state aloud — files edited, new files, commits since start — from a truthful template, never LLM-generated numbers |
-| `undo` | Two-step: reports what would be discarded, then on spoken confirmation restores tracked files and deletes only the untracked paths recorded when it was armed. Refuses committed work and very large changesets |
+| `undo` | Two-step: reports what would be discarded, then **on a click** restores tracked files and deletes only the untracked paths recorded when it was armed. Refuses committed work and very large changesets |
 | `reminder` | Schedules a spoken reminder via a transient systemd timer |
 | `reminders` | Lists or cancels pending reminders |
 | `projects` | Lists known projects |
 | `voicemode` | Toggles the global speech gate |
 | `silence` | Full barge-in — stop talking now |
 | `chat` | Everything else: Ignis answers in character, grounded in the memory block |
-| `confirm` | Clears a pending elevation or undo, subject to the STT confidence floor |
+| `confirm` | Reaches **no op**, deliberately. It is a spoken refusal that points at the button — see *Confirmation* below. It is named in the router's enum anyway, because a model with no word for "the user said go ahead" reaches for the nearest real op instead |
 
 **Job dispatch** hands off to a detached runner that owns the agent process to completion,
 updates the job record, appends a task event to the conversation history, sets focus, and
@@ -544,8 +570,21 @@ pushes a phone notification. Every dispatched task gets a Final Fantasy characte
 codename, reusable only after 48 hours of inactivity, so you can say "what did Locke say"
 instead of remembering a number; the numbers remain canonical and both work. Permissions
 are deliberately asymmetric: dispatched Claude jobs run with edits autonomous and commands
-denied, and full permissions require both saying so explicitly *and* answering a spoken
-confirmation within two minutes.
+denied, and full permissions require both saying so explicitly *and* a click within two
+minutes.
+
+**Confirmation is click-only, and voice arms but never redeems.** An op that needs one
+returns `needs_confirm` with a single-use token derived from the op, its arguments, what
+was captured at arm time and the expiry — a hash no utterance can produce. Redeeming is
+re-running the same op with that token: `{"t":"op", …, "confirm": …}` from the page,
+`ignis-ctl.py op <name> --confirm <id>` from a shell. Speaking "confirm" reaches a dead
+end that says so out loud and leaves the armed record intact, so a television talking in
+the next room cannot clear anything. This replaced a *confidence bar* on spoken
+confirmation, which only ever narrowed a hole that should not have existed. Two details
+are load-bearing and easy to lose in a refactor: `captured` is inside the token, so an
+undo deletes exactly the untracked files it saw when it asked and not a file created
+while you were deciding; and a **mismatched** token is refused *without being consumed*,
+so a stale click cannot disarm a confirmation you are still holding.
 
 **The active-session relay** is the most unusual piece. Ignis can instruct any Claude
 session on the machine, not just the ones he started. Reading works because the Stop hook

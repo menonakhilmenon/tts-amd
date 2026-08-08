@@ -326,7 +326,7 @@ that tightens those floors while the room is noisy.
 | `IGNIS_MEDIA_WAKE_CONF` | `-0.6` | Ceiling of the gray band. While media is judged to be playing, a wake word between `IGNIS_NOISE_CONF` and this value is demoted to a bare confirmation prompt instead of being obeyed. |
 | `IGNIS_MEDIA_WINDOW` | `120` | Seconds of transcript history the media detector looks back over. |
 | `IGNIS_MEDIA_CHATTER_MIN` | `3` | Non-wake speech events within that window before the room counts as "media playing". Raise it to make the gray-band demotion rarer. |
-| ~~`IGNIS_CONFIRM_CONF`~~ | — | **Removed 2026-08-07.** It set a confidence bar for a spoken "yes" to clear a pending elevated action. Confirmation is now **button-only** — voice is refused at any confidence — so the knob no longer exists. See [architecture.md](architecture.md) and the controller's `CONFIRMISH` note. |
+| ~~`IGNIS_CONFIRM_CONF`~~ | — | **Removed 2026-08-07.** It set a confidence bar for a spoken "yes" to clear a pending elevated action. Confirmation is now **button-only** — voice is refused at any confidence, and the only executing route is re-running the armed op with a content-derived token no utterance can produce — so the knob no longer exists, and adding one back would be a second, weaker door. See [architecture.md](architecture.md), [command-protocol.md](command-protocol.md) §3.4, and the controller's `CONFIRMISH` note. |
 | `IGNIS_STT_CONF` | unset | This utterance's average log-probability, injected by the listener into the controller's environment. Overrides whatever is on disk in `stt-last.json`. |
 | `IGNIS_STT_COMP` | unset | This utterance's compression ratio, injected the same way. |
 | `IGNIS_STT_NO_SPEECH` | unset | This utterance's no-speech probability, injected the same way. |
@@ -365,7 +365,8 @@ that tightens those floors while the room is noisy.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `IGNIS_AGENTS_DIR` | `<repo>/.voice/agents` | Root of all mutable controller state — jobs, conversation context, focus, pending confirmations, reminders, memory, inbox. Redirect it to a temporary directory to exercise the controller without touching live state. |
+| `IGNIS_AGENTS_DIR` | `<repo>/.voice/agents` | Root of all mutable controller state — `jobs/`, conversation context, `focus.json`, `confirm/` (one file per armed confirmation), reminders, memory, inbox. Redirect it to a temporary directory to exercise the controller without touching live state. |
+| `IGNIS_REGISTRY_ROOT` | `<repo>/.voice/agents` | Redirects the machine-wide half that `IGNIS_AGENTS_DIR` deliberately does not: the session registry, the privacy marks, the record locks, `retired/` and the Claude inbox. Read by `agent-registry.sh` itself rather than passed as a flag, so the Claude hooks inherit it through the environment. Both validation suites set it; a hook must never set it by hand. |
 | `IGNIS_REPO_DIR` | `<repo>` | Which checkout the latency bench measures. Heavy runtime assets are always taken from the main checkout regardless, so a worktree can be benched against the installed stack. |
 | `IGNIS_REPO` | `<repo>` | Repo root for the STT engine comparison tool. Separate variable, separate tool. |
 | `IGNIS_NO_SPEAK` | unset | Any truthy value makes the controller log what it would have said instead of speaking it. The bench and the validation suite both set it. |
@@ -375,10 +376,13 @@ that tightens those floors while the room is noisy.
 | `HOME` | — | Roots `~/.config/voicemode/`, the systemd user unit directory, and the Ollama install under `~/.local`. Never override it; a service with the wrong `HOME` finds no configuration and reports nothing wrong. |
 
 > `IGNIS_AGENTS_DIR` does **not** redirect everything. The agent registry and the
-> Claude inbox are deliberately machine-wide and always live under
-> `<repo>/.voice/agents/`, because a coding agent's session state is shared by
-> hooks that know nothing about your sandbox. A sandboxed run still writes real
-> registry records — the validation suite compensates by deleting its own.
+> Claude inbox are deliberately machine-wide, because a coding agent's session state
+> is shared by hooks that know nothing about your sandbox — so moving the controller's
+> own state must not silently move theirs. **`IGNIS_REGISTRY_ROOT` is the variable that
+> moves them**, and it exists for the validation suites: until 2026-08-07 a sandboxed
+> run still wrote real registry records and deleted them again by hand, so a suite that
+> died in between left debris in the live panel, and the destructive registry cases
+> (prune, private-reap, twenty-way concurrent upsert) could not be written safely at all.
 
 ---
 
@@ -576,9 +580,12 @@ defaults to the 30B Qwen. This is not a bug and should not be "fixed" by making
 them match downwards.
 
 The controller uses its small model for **routing only**: deciding which of a
-dozen intents an utterance belongs to, which is a classification the 3B model
-does adequately and fast. `scripts/llm.sh` uses the large model for **prose**:
-the sentences `agentspeak` actually says out loud.
+score of ops an utterance names, and copying the user's own words into the op's
+spoken fields. That is a classification, which the 3B model does adequately and
+fast, and it is all the model is trusted with — it never sees an exact identity,
+because the schema it answers is generated from the op registry and has no field
+for one. `scripts/llm.sh` uses the large model for **prose**: the sentences
+`agentspeak` actually says out loud.
 
 The 3B model must never be used to compose spoken prose. It inverts meanings —
 it will report a failed build as a successful one, or an agent that is waiting

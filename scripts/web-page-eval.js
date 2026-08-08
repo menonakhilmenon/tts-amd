@@ -495,7 +495,8 @@ function main() {
 
   res('page-never-sends-the-agent-op-alias',
       !sent().some((m) => m.t === 'agent-op'),
-      'the row actions are ops now, not a bespoke message');
+      'the row actions are ops; the alias was deleted server-side in Phase 5, '
+      + 'so sending one would now be an unknown message');
 
   process.exit(failed ? 1 : 0);
 }

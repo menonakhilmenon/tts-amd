@@ -8,7 +8,7 @@ component only.** Rationale and the five-phase plan are in
 `docs/command-layer.md`; this is the thing Phase 1 implements and Phases 2–4
 consume.
 
-Status: **Phases 1–4 complete, 2026-08-07.** All twenty ops in §2 are
+Status: **Phases 1–5 complete, 2026-08-08.** All twenty ops in §2 are
 implemented in `scripts/ignis_ops.py` and the `do_*` functions are wrappers
 over them; the `file:line` references describe the code each op was extracted
 from, at the commit this was written against (`eab5b3d`), and are history
@@ -17,9 +17,9 @@ added the CLI transport — `op`, `ops` and `plan` on `ignis-ctl.py` (§4.1) —
 so `confirm.redeem` now has a caller, and `ignis-ctl.py`'s help is generated
 from the registry rather than written down (§6). Phase 3a added the
 WebSocket transport (§4.2): `{"t":"op"}` / `{"t":"op-result"}` on
-`ignis-web.py`, the board's five row actions migrated onto ops with
-`{"t":"agent-op"}` kept as an alias for one release, and the in-memory row
-confirm store deleted in favour of this document's.
+`ignis-web.py`, the board's five row actions migrated onto ops behind a
+one-release `{"t":"agent-op"}` alias (deleted in Phase 5), and the in-memory
+row confirm store deleted in favour of this document's.
 
 **Phase 3b made the page a caller.** Every control in `web/app.js` — the row
 actions, a dispatch form, reminders, a voicemode toggle, a project list —
@@ -44,10 +44,19 @@ table lookup. `plan` is no longer partial (§4.1). The two decisions this
 document deferred are taken: the read early-return (§2.5) and `set_focus`
 gating (§2.4).
 
-**Not yet built:** Phase 5's cleanup — the one-release aliases, the
-regenerated docstring/§2/scripts-reference, `AGENTS.md`, the prose assertions
-the op assertions superseded, and the phrase duplication in `ignis-web.py`
-(§4.4).
+**Phase 5 spent the release the aliases were given.** `{"t":"agent-op"}` and
+`{"t":"agent-confirm"}` are gone with the five-nickname table (`AGENT_OPS`),
+its translator (`_agent_op_args`) and its phrasers; so are three CLI verbs —
+`stop-job-id`, `focus-job` and `reminders` — chosen because they were the only
+ones with no caller anywhere on this machine, and asserted **gone** rather
+than merely unlisted (`cli-verbs-and-help`), because a verb quietly re-added
+is a second route into an op with its own arguments and its own guesses. The
+docstring, `docs/scripts-reference.md`'s table and `AGENTS.md`'s voice-command
+table are rendered from the registry or pinned against it by
+`docs-name-every-verb-and-op`. The prose assertions their op-level successors
+superseded are deleted, each naming the assertion that replaced it. The
+known duplication in `ignis-web.py` (§4.4) is gone, but not the way this
+document predicted — see that section.
 
 ---
 
@@ -732,7 +741,7 @@ UI that redeemed through it was replaced:
 | Binding | ~~the id changes with the record~~ → covers `(op, args, captured, expires)` | ~~explicit `(op, kind, id)` tuple compare~~ → falls out of the derivation |
 | TTL | 120 s | 20 s, unchanged |
 | Survives a server restart | yes | ~~**no**~~ → yes |
-| Redeem route | ~~`ignis-ctl.py confirm-id <id>`~~ → `{"t":"op", …, "confirm": …}` | `{"t":"op", …, "confirm": …}`, and the `agent-op` alias over it |
+| Redeem route | ~~`ignis-ctl.py confirm-id <id>`~~ → `{"t":"op", …, "confirm": …}` | `{"t":"op", …, "confirm": …}` — ~~and the `agent-op` alias over it~~, deleted in Phase 5 |
 
 **Both halves are done (Phase 3b).** One store, one derivation, one redeem
 route, and it is the only route that hands an op body `captured` (§5.4).
@@ -1001,7 +1010,8 @@ Server → client:
              "summary": {"kind": "claude", "id": "…", "project": "tts-amd"}}}
 ```
 
-- **`rid` is new and required.** `agent-op` has no correlation id because
+- **`rid` is new and required.** The `agent-op` alias it replaced had no
+  correlation id because
   there were five ops and one at a time; with twenty ops and a page that can
   fire several, a result has to say which request it answers. The server
   echoes it verbatim and never interprets it. A message without a string
@@ -1013,13 +1023,14 @@ Server → client:
   tabs still see that the board moved. Neither happens for an op the
   confirmation gate stopped: nothing changed, so there is nothing to tell
   anyone about.
-- `{"t":"agent-op"}` remains as an alias for one release
-  (`docs/web-protocol.md` §3.2 keeps its table until Phase 5), though since
-  Phase 3b nothing sends it; `{"t":"confirm"}` is **gone**, with the singleton
-  it redeemed. `agent-op` is
-  now a pure translation — `(op, kind, id)` to `(op, args)` — over the same
-  `run_op`, and it is where the target **type** check landed: a job op
-  requires `kind:"job"`, a session op refuses it (§5.3, drift #23).
+- **`{"t":"agent-op"}` is gone** (Phase 5), along with `{"t":"agent-confirm"}`
+  and `docs/web-protocol.md` §3.2's table for them. Nothing had sent either
+  since Phase 3b. `{"t":"confirm"}` went earlier, with the singleton it
+  redeemed. The alias was a pure translation — `(op, kind, id)` to
+  `(op, args)` — and the one thing worth keeping from it, the target **type**
+  check, did not need keeping: `ignis_ops`' `session` coercion refuses
+  `kind:"job"` for **every** transport, which is the stronger half of the
+  pair the alias and the coercion used to form (§5.3, drift #23).
 - **Ops run in a thread pool, never on the event loop**
   (`docs/web-protocol.md:310-313`), and in **their own** pool. Row actions ran
   in `AUX_POOL` despite the docstring claiming `CTL_POOL` (drift #21), and
@@ -1154,12 +1165,24 @@ so out loud, and the `CONFIRMISH` note at the head of `ignis-ctl.py` stands.
 one: a model with no word for "the user just said hello" reaches for the
 nearest op instead.
 
-**Known duplication, left for Phase 5.** `_phrase_job_op` and
-`_phrase_session_op` in `ignis-web.py` are a hand copy of `phrase_stop` and
-`do_focus_id`, kept because the two files run on different pythons. Deleting
-it needs a third stdlib-only module for the truthful templates, which would
-split the phrase table across two files mid-phase for no behavioural gain.
-It is a Phase 5 cleanup, and the copies are byte-identical today.
+**The known duplication is gone, and not the way this section expected.**
+`_phrase_job_op` and `_phrase_session_op` in `ignis-web.py` were a hand copy of
+`phrase_stop` and `do_focus_id`, kept because the two files run on different
+pythons. The planned fix was a third stdlib-only module holding the truthful
+templates, shared by both. Phase 5 did not build it, because on inspection the
+copies had exactly one caller between them — `phrase_agent_op`, reached only
+from `run_agent_op`, i.e. **only the retired `{"t":"agent-op"}` alias**. The
+page has rendered its own sentences from the structured envelope since Phase
+3b, so the alias took the duplication with it and the server has no phrase
+layer left to share. What remains in `ignis-web.py` is `_op_log_line`, four
+lines composing `error.code` into a line for *other* tabs' logs — deliberately
+not prose, deliberately not shared, and nothing a controller template could
+supply.
+
+The general point is worth keeping: **a shared phrase module is still the
+right answer if the server ever needs to speak.** It does not today. The two
+processes are still separated by the venv/system-python boundary (§0), so if
+that day comes, the module is the fix and importing `ignis-ctl.py` is not.
 
 ---
 
@@ -1325,14 +1348,20 @@ and it has to exist even when the op then crashes.
 
 ## 6. Drift ledger
 
-Every disagreement found between the module docstring (`ignis-ctl.py:1-32`),
-`main()`'s real verbs (`:2283-2372`), `INTENTS` (`:176`), `AGENT_OPS`
-(`ignis-web.py:1284`), and the docs. The generated catalogue (§1.4) is what
-stops the ones marked ✓ from recurring: `ops` renders from the registry, and
-the docstring, `docs/scripts-reference.md`'s subcommand table and this file's
-§2 are regenerated from it in Phase 5.
+Every disagreement found, at Phase 0, between the module docstring
+(`ignis-ctl.py:1-32`), `main()`'s real verbs (`:2283-2372`), `INTENTS`
+(`:176`), `AGENT_OPS` (`ignis-web.py:1284`), and the docs. Those `file:line`
+references are where each was found and are **not** navigation any more: three
+of the four sources named have since been deleted or generated away, which is
+the point. The generated catalogue (§1.4) is what stops them recurring — `ops`
+renders from the registry, and the help, `docs/scripts-reference.md`'s
+subcommand table and this file's §2 all answer to it.
 
-| # | Drift | Where | Fixed by the catalogue? |
+Kept after closure because a ledger that is emptied when it is settled teaches
+nothing: this is the record of what one hand-maintained interface cost, and
+the argument for every generated one that replaced it.
+
+| # | Drift | Where (at Phase 0) | Closed by |
 | --- | --- | --- | --- |
 | 1 | Docstring advertises `stop-job <id>`; the verb is real but takes a **fuzzy target**, not an id. `ignis-ctl.py stop-job 7` with no task 7 stops whichever job scores highest (`:1076`, `:2320-2321`) | `:12` vs `:1842-1848` | **closed (Phase 2)** — `op job.stop` answers `no_such_job`; `stop-job-fuzzy-still-guesses` pins that the spoken verb is unchanged |
 | 2 | Docstring omits `stop-job-id` | `:8-19` vs `:2322` | **closed (Phase 2)** — the docstring no longer lists verbs; `usage()` renders `VERBS` |
@@ -1345,44 +1374,44 @@ the docstring, `docs/scripts-reference.md`'s subcommand table and this file's
 | 9 | Docstring omits `clarify`, `clarify-prompt`, `resolve`, `ack`, `murmur` — five debug/internal verbs with no listing anywhere in the file | vs `:2292`, `:2294`, `:2300`, `:2303`, `:2309` | **closed (Phase 2)** — they are bind/phrase helpers, not ops, so they got exactly what this row predicted: a `group="debug"` section in the generated help, not a catalogue entry |
 | 10 | Docstring's intent list names 9 of the 14 in `INTENTS`: `diff`, `reminder`, `reminders`, `undo`, `confirm` are missing | `:21` vs `:176-178` | **closed (Phase 2)** — `usage()` renders `INTENTS`, and `INTENT_OPS` is pinned against it by `plan-intent-map` |
 | 11 | `ignis-ctl.py dispatch` accepts `--elevated` into `opts` and **never reads it** (`:2311-2319`), so the CLI cannot arm an elevation at all — the one path a test would want for the confirm flow | `:2317-2319` | **closed (Phase 2)** — `op job.dispatch --json '{"elevated":true}'` arms; `op-dispatch-elevated-arms` asserts the reservation and that nothing spawned. The `dispatch` verb keeps ignoring `--elevated` for one release, which its help line now says out loud |
-| 12 | `docs/scripts-reference.md`'s subcommand table omits `stop-job-id`, `focus-job`, `confirm-id`, `pending-id`, `send`, `read`, `status-facts`, `clarify-prompt` — 8 of 22 verbs | `docs/scripts-reference.md:101-116` | ✓ |
-| 13 | `docs/scripts-reference.md` documents `IGNIS_CONFIRM_CONF` (default −0.6) as live. It was **deleted** on 2026-08-07 with `CONFIRMISH`, and re-adding it is explicitly forbidden | `docs/scripts-reference.md:126` vs `ignis-ctl.py:101-116` | ✗ — doc fix, and the most dangerous row here: it documents a door that was welded shut |
-| 14 | `docs/scripts-reference.md` describes `stop-job <id>` as "Stop a running job", repeating drift #1's id/target confusion | `docs/scripts-reference.md:110` | ✓ |
-| 15 | `docs/scripts-reference.md`'s env table omits `IGNIS_REGISTRY_ROOT`, and its note says the registry "is deliberately not redirected by `IGNIS_AGENTS_DIR`" without mentioning the variable that *does* redirect it — the one the validation suite needs | `docs/scripts-reference.md:118-132`, `:152-156` vs `ignis-ctl.py:55-62` | ✗ — doc fix |
-| 16 | `docs/scripts-reference.md` lists what the controller shells out to and omits `git`, `systemd-run` and `systemctl` — the three that `job.diff`, `job.undo` and `reminder.*` are built on | `docs/scripts-reference.md:142-144` | ✗ — doc fix |
-| 17 | `AGENTS.md` contradicts itself on confirmation: `:127-136` says button-only (correct), `:388-392` still says "answering a **spoken** confirmation within two minutes" | `AGENTS.md:390-392` | ✗ — doc fix, and it is the invariant of §3.4 |
-| 18 | `AGENTS.md` says of the board "Clicking a row addresses it in the composer … the panel never acts on its own" — five row actions shipped the same day (`AGENT_OPS`) | `AGENTS.md:171-172` vs `ignis-web.py:1284-1290` | ✗ — doc fix |
-| 19 | `AGENTS.md`'s voice-command table has no row for `confirm`, `focus`, or the board's private/dismiss actions | `AGENTS.md:107-121` | ✓ — the table is generatable from `speech=` |
-| 20 | `docs/web-protocol.md` cites `ignis-ctl.py:852` as the `--force` speaker; `speak()` is at `:904-921` (`--force` at `:912`) and `speak_bg()` at `:615-627`. Stale line reference | `docs/web-protocol.md:361` | ✗ — doc fix |
+| 12 | `docs/scripts-reference.md`'s subcommand table omits `stop-job-id`, `focus-job`, `confirm-id`, `pending-id`, `send`, `read`, `status-facts`, `clarify-prompt` — 8 of 22 verbs | `docs/scripts-reference.md:101-116` | **closed (Phase 5)** — the table names every verb, and `docs-name-every-verb-and-op` fails the suite if a verb, an op or a *retired* verb is ever out of step with it again |
+| 13 | `docs/scripts-reference.md` documents `IGNIS_CONFIRM_CONF` (default −0.6) as live. It was **deleted** on 2026-08-07 with `CONFIRMISH`, and re-adding it is explicitly forbidden | `docs/scripts-reference.md:126` vs `ignis-ctl.py:101-116` | **closed (Phase 5)** — struck through in place, with why the knob will not come back rather than a silent deletion. `docs/configuration.md` says the same |
+| 14 | `docs/scripts-reference.md` describes `stop-job <id>` as "Stop a running job", repeating drift #1's id/target confusion | `docs/scripts-reference.md:110` | **closed (Phase 5)** — the table says "stop a task by FUZZY target — the spoken path, and it guesses", and the note under it spells out what `stop-job 7` does with no task 7 |
+| 15 | `docs/scripts-reference.md`'s env table omits `IGNIS_REGISTRY_ROOT`, and its note says the registry "is deliberately not redirected by `IGNIS_AGENTS_DIR`" without mentioning the variable that *does* redirect it — the one the validation suite needs | `docs/scripts-reference.md:118-132`, `:152-156` vs `ignis-ctl.py:55-62` | **closed (Phase 5)** — `IGNIS_REGISTRY_ROOT` is in the env table with the reason it is separate, and the note names it as the variable that *does* move the registry |
+| 16 | `docs/scripts-reference.md` lists what the controller shells out to and omits `git`, `systemd-run` and `systemctl` — the three that `job.diff`, `job.undo` and `reminder.*` are built on | `docs/scripts-reference.md:142-144` | **closed (Phase 5)** — `git`, `systemd-run --user --collect` and `systemctl --user` are listed, each against the op built on it |
+| 17 | `AGENTS.md` contradicts itself on confirmation: `:127-136` says button-only (correct), `:388-392` still says "answering a **spoken** confirmation within two minutes" | `AGENTS.md:390-392` | **closed (Phase 5)** — one statement, in both places: voice arms, a click clears, and a spoken confirmation is refused at any confidence |
+| 18 | `AGENTS.md` says of the board "Clicking a row addresses it in the composer … the panel never acts on its own" — five row actions shipped the same day (`AGENT_OPS`) | `AGENTS.md:171-172` vs `ignis-web.py:1284-1290` | **closed (Phase 5)** — the sentence is gone; the board acts, and §3.4 says what it may not do without a click |
+| 19 | `AGENTS.md`'s voice-command table has no row for `confirm`, `focus`, or the board's private/dismiss actions | `AGENTS.md:107-121` | **closed (Phase 5)** — the table has `focus` and `confirm`, and names the two ops that are deliberately **not** spoken (`session.private`, `session.dismiss`) rather than leaving them absent and unexplained |
+| 20 | `docs/web-protocol.md` cites `ignis-ctl.py:852` as the `--force` speaker; `speak()` is at `:904-921` (`--force` at `:912`) and `speak_bg()` at `:615-627`. Stale line reference | `docs/web-protocol.md:361` | **closed (Phase 5)** — and the paragraph now says why it will not recur: name the function, not the line, in a file refactored weekly |
 | 21 | `_run_agent_op`'s docstring says "Runs in CTL_POOL"; it is submitted to `AUX_POOL`, and unlike `run_command`/`run_confirm` it takes no `cmd_lock` — so a row action can execute while a command is still routing | `ignis-web.py:1304` vs `:1339`, `:1405`, `:1437` | **closed (Phase 3a)** — `OPS_POOL` (neither of the two it was confused between, and for a stated reason), and `cmd_lock` iff the op mutates. `_run_agent_op` is gone |
 | 22 | `ROUTER_SCHEMA`'s `setting` enum admits `"cancel"`, which `do_voicemode` will happily pass to the `voicemode` script; the exit status is never checked and the reply is chosen by `setting != "on"`, so a failed call reports "the agents are muted" | `ignis-ctl.py:190-191`, `:2036-2040` | **closed (Phases 1b-ii + 4)** — the op takes a boolean and reports `subprocess_failed`, and the router's `setting` slot is now GENERATED with the enum `on`/`off`, so the mis-route is unexpressible rather than merely mis-reported |
-| 23 | `on_text` validates the op name and the shape of `kind`/`id` but never that the op suits the target **type**: `private-on` on `kind:"job"` writes a mark named `job-42` | `ignis-web.py:1913-1923` | **closed (Phase 3a)** — twice: the alias declares each row action's target type, and `ignis_ops`' `session` coercion refuses `kind == "job"` for every transport. `ops-job-is-not-a-session` pins the second |
+| 23 | `on_text` validates the op name and the shape of `kind`/`id` but never that the op suits the target **type**: `private-on` on `kind:"job"` writes a mark named `job-42` | `ignis-web.py:1913-1923` | **closed (Phase 3a)** — twice: the alias declared each row action's target type, and `ignis_ops`' `session` coercion refuses `kind == "job"` for every transport. `ops-job-is-not-a-session` pins the second, which is the one that survives — Phase 5 deleted the alias and the check did not need moving |
 | 24 | The confirm-token derivation exists twice, by hand: `pending_token()` and `read_pending()`. `validate-ignis.sh` (`pending-id-agrees`) exists solely to catch them drifting | `ignis-ctl.py:1202-1219` vs `ignis-web.py:1183-1184` | **closed (Phase 3b)** — both hand-rolled copies are deleted with the singleton they served, and `pending-id-agrees` went with them: there is nothing left for it to compare. `ignis_ops.confirm_id` is the one derivation |
 
-**24 items.** Seventeen are mechanically fixed by generating the catalogue;
-six are documentation edits that Phase 5 makes.
+**24 items, all closed as of Phase 5 (2026-08-08).** Which phase closed what:
 
-**Phase 3a closed two more**, #21 and #23 — the two the row actions carried,
-and **Phase 3b closed #24** by deleting the store both hand-rolled derivations
-served. **Phase 4 closed #22**, by generating the `setting` slot's enum out of
-`SPOKEN_SLOTS` rather than hand-writing one that admitted a value the op
-cannot take. Three remain: **#12, #14 and #19**, all documentation, all Phase
-5's — and #19 (`AGENTS.md`'s voice-command table has no row for `confirm`,
-`focus` or the board's private/dismiss actions) is now generatable in the
-strong sense: `speech=` is what the router prompt is built from, so the table
-and the prompt can be rendered from one source.
+| Phase | Rows | How |
+| --- | --- | --- |
+| 2 | #1–#11 | the help stopped being written by hand. `usage()` renders `VERBS` and `INTENTS`; `cli-verbs-and-help` asserts it names every verb, every op and every intent, and that the drifting line is not back |
+| 3a | #21, #23 | the two the row actions carried — `OPS_POOL` with `cmd_lock` iff the op mutates, and a `session` coercion that refuses `kind:"job"` for every transport |
+| 3b | #24 | one derivation, because the store that justified the second is deleted |
+| 4 | #22 | the `setting` enum is generated from `SPOKEN_SLOTS`, so the mis-route is unexpressible rather than merely mis-reported |
+| 5 | #12–#20 | the nine documentation rows |
 
-**Phase 2 closed ten of them** — #1 through #11 except #10's sibling rows, i.e.
-every row whose fix was "the help stops being written by hand": #1-#9 (the
-docstring), #10 (the intent list) and #11 (the unreadable `--elevated`).
-`cli-verbs-and-help` asserts the generated help names every verb, every op and
-every intent, and that the drifting line is not back; `ops-catalog-roundtrips`
-asserts the catalogue those lists come from. Seven remain for the catalogue to
-fix — #12, #14, #19, #21, #22, #23, #24 — and all seven are Phase 3's or Phase
-5's, not this file's. (#21 and #23 are now closed; see above.)
-#13 and #17 should not wait for Phase 5: both describe safety behaviour that no
-longer exists, and #13 documents a confidence gate whose deliberate absence is
-the whole of §3.4.
+The distinction the ledger was built to draw still holds and is worth keeping
+in mind when the next row is added: seventeen of these were fixed **by
+construction** — the catalogue, the generated schema, the single derivation —
+and cannot recur, while the nine Phase 5 rows were fixed by *editing prose*
+and can. That is why `docs-name-every-verb-and-op` exists: it is the only
+mechanical guard over the documentation half, and it asserts presence rather
+than wording, so a doc may be reworded but not silently emptied.
+
+Two rows are worth remembering past their closure. **#13** documented a
+confidence gate for spoken confirmation whose deliberate absence is the whole
+of §3.4 — it is struck through rather than deleted, so that the next reader
+finds out it was removed on purpose. **#19** is now generatable in the strong
+sense: `speech=` is what the router prompt is built from, so `AGENTS.md`'s
+table and that prompt could be rendered from one source. They are not, yet.
 
 ---
 

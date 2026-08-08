@@ -302,7 +302,7 @@ run_suite ops
 # So the two properties a careless refactor would lose (a gated op changes
 # nothing until it is confirmed; a confirmation is bound to the op AND the
 # target) had a test that no invocation of this file ever executed.
-say "Row actions (the agent-op alias over the command layer)"
+say "Row actions (session ops, end to end against the registry)"
 run_suite rowops
 
 say "Audio round trip (eval clips -> WS -> STT daemon -> transcript)"

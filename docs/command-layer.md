@@ -1,15 +1,24 @@
 # The command layer — making the deterministic path the real one
 
-Status: **Phases 0–4 built, 2026-08-07.** Rationale, target architecture and
-execution plan for extracting one deterministic command surface that the
-browser UI drives directly and Ignis-the-LLM drives as a tool. All twenty ops
-live in `scripts/ignis_ops.py` with a CLI transport (`op`, `ops`, `plan`), a
-WebSocket one and a voice one; **the page drives them directly** and **the
-router now selects one and its arguments**, so §1.1 below is history rather
-than a description of the code. What remains is the cleanup (Phase 5). The contract is `docs/command-protocol.md`, and it wins over
-this document wherever the two disagree. Companion to `docs/web-migration.md`
-(why the browser) and `docs/web-protocol.md` (the wire contract, which this
-changes).
+Status: **Phases 0–5 built, 2026-08-08 — this plan is executed.** Rationale,
+target architecture and execution plan for extracting one deterministic
+command surface that the browser UI drives directly and Ignis-the-LLM drives
+as a tool. All twenty ops live in `scripts/ignis_ops.py` with a CLI transport
+(`op`, `ops`, `plan`), a WebSocket one and a voice one; **the page drives them
+directly**, **the router selects one and its arguments**, and Phase 5 deleted
+the aliases, the legacy verbs and the drift — so §1.1 below is history rather
+than a description of the code, and so is every "will" in the sections after
+it. Read this for **why**; read `docs/command-protocol.md` for what the code
+does, and it wins wherever the two disagree. Companion to
+`docs/web-migration.md` (why the browser) and `docs/web-protocol.md` (the wire
+contract, which this changed).
+
+The two things this plan did **not** establish, both still open: nobody has
+driven the new page in a browser (there is no browser automation on this
+machine, so a green `validate-web.sh` says nothing about how it looks or
+behaves under a real click), and router accuracy is **sampled** — a handful of
+utterances and the assertions in `plan-intent-map` — not evaluated against the
+old intents prompt on a corpus.
 
 ---
 

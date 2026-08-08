@@ -369,7 +369,10 @@ could set one from inside a session and read it back from nowhere. You can also 
 privacy from the browser panel's row actions, which is where you usually think of it.
 
 It sets `LISTEN_NAME=ignis` for its own recordings so they do not collide with plain
-dictation. The intents themselves live in `scripts/ignis-ctl.py`; memory in
+dictation. Routing, binding and phrasing live in `scripts/ignis-ctl.py`; **what the
+commands actually do lives in `scripts/ignis_ops.py`**, the command layer, which is also
+what the browser board and `ignis-ctl.py op <name>` execute — one implementation, three
+front doors ([command-protocol.md](command-protocol.md)). Memory is in
 `scripts/ignis_memory.py`; the hands-free loop in `scripts/ignis-handsfree.py`. All
 their tunables are catalogued in [configuration.md](configuration.md).
 
@@ -453,14 +456,26 @@ speak ──┬─► ignisify ──► llm.sh (opencode :4096) ──┐
 listen ──► hush.sh, duck.sh ──► transcribe ──► orpheus/transcribe.py (daemon)
 
 voice  ──► listen ──► claude | opencode ──► agentspeak
-ignis  ──► listen ──► ignis-ctl.py ──► agentspeak / ignis-job.sh / ignis_memory.py
+ignis  ──► listen ──► ignis-ctl.py ─┬─► ignis_ops.py ──► ignis-job.sh / agent-registry.sh
+                                    └─► agentspeak / ignis_memory.py
 
 agentspeak ──► llm.sh (ollama :8000, then opencode :4096) ──► duck.sh ──► _speak_raw
 voicemode  ──► ~/.config/voicemode/enabled  (read by agentspeak and every hook;
                 also written automatically by ignis-web.py on connect/disconnect)
 
-browser tab ──ws:8787──► ignis-web.py ──► ignis_segment.py ──► .stt.sock ──► ignis-ctl.py handle
+browser tab ──ws:8787──┬─► {"t":"text"}  ──► ignis_segment.py ─► .stt.sock ─► ignis-ctl.py handle
+                       └─► {"t":"op"}    ──► ignis_ops.py, IN PROCESS (no model, no spawn)
 ```
+
+The two arrows out of the browser tab are the whole point of the command layer. Speech
+goes the long way round, through the segmenter, the STT daemon and two model calls,
+because a sentence has to be *interpreted*. A click does not: the row already holds the
+task id, so it sends `{"t":"op","op":"job.stop","args":{"job_id":42}}` and the server
+executes it in its own process — `ignis_ops.py` is stdlib-only, so the venv python can
+import the same file the controller does. Until 2026-08-07 a click composed the English
+sentence "tell Locke to …" and shipped it down the *first* arrow, where a fuzzy resolver
+scored the word "Locke" against project names to recover the integer the clicker already
+had.
 
 The browser front-end (`scripts/ignis-web.py`, `web/`) is not a repo-root command — it has
 no CLI surface of its own beyond `--host`/`--port`/`--print-token` — so it is documented in

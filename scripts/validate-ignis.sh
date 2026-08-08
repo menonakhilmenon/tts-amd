@@ -31,6 +31,20 @@ LOCK_DIR="${IGNIS_REGISTRY_ROOT}/locks"
 RETIRED_DIR="${IGNIS_REGISTRY_ROOT}/retired"
 BAD_DIR="${IGNIS_REGISTRY_ROOT}/registry-bad"
 trap 'rm -rf "$IGNIS_AGENTS_DIR"' EXIT
+# ...and sweep what a previous run could not remove. The EXIT trap cannot win
+# this race and no trap could: `append_context` and `remember_status` both open
+# their file through `os.makedirs(..., exist_ok=True)`, so a controller process
+# that outlives this shell — the detached `ack`/`murmur` children handle()
+# spawns with `start_new_session=True`, or a `handle` still running when the
+# suite is interrupted — RE-CREATES the directory seconds after `rm -rf`
+# removed it. The debris is real and dated: the leftovers found on 2026-08-07
+# each held one `context.jsonl` turn whose `user` field is "status report",
+# which only `handle` writes. Sweeping at the start rather than chasing the
+# race at the end costs nothing, cleans up after a run that was killed, and
+# cannot touch a live one: no suite has ever taken an hour. Same idiom as the
+# orphaned-murmur sweep in `ignis-ctl.py`.
+find /tmp -maxdepth 1 -name 'ignis-validate-*' -type d -mmin +60 \
+     -exec rm -rf {} + 2>/dev/null || true
 JOBS_DIR="${IGNIS_AGENTS_DIR}/jobs"
 mkdir -p "$JOBS_DIR" "$REG_DIR"
 
@@ -383,22 +397,16 @@ PRIV_KEEP_D=0 "$REG" private-reap
     && ok "private-mark-cleared" || bad "private-mark-cleared" "mark survived off"
 priv_cleanup
 
-say "Job stop mechanics"
-mkdir -p "$JOBS_DIR"
-setsid sleep 300 &
-SLPID=$!
-cat > "${JOBS_DIR}/job-9999.json" <<EOF
-{"id": 9999, "agent": "claude", "project": "validate", "dir": "/tmp",
- "prompt": "fake", "status": "running", "pid": ${SLPID},
- "started": $(date +%s), "updated": $(date +%s)}
-EOF
-OUT="$(python3 "$CTL" stop-job 9999 2>/dev/null)"
-sleep 1
-if ! kill -0 "$SLPID" 2>/dev/null \
-    && [ "$(jq -r .status "${JOBS_DIR}/job-9999.json")" = "stopped" ]; then
-    ok "job-stop"
-else bad "job-stop" "$OUT (pid alive: $(kill -0 "$SLPID" 2>/dev/null && echo yes || echo no))"; fi
-rm -f "${JOBS_DIR}/job-9999.json" "${JOBS_DIR}/job-9999.log"
+# `job-stop` was here until Phase 5: fixture job 9999 over a real `setsid
+# sleep`, `stop-job 9999`, assert the process group is dead and the record
+# says `stopped`. `stop-job-fuzzy-still-guesses` below does all of that — same
+# verb, same real pid, same two assertions — and adds the property this one
+# could not have: it calls `stop-job 9987` with no task 9987 on record, so it
+# pins that the SPOKEN verb still falls through to the highest-scoring job.
+# The deleted test looked like it proved the resolver matches an exact id, and
+# did not: with one job on disk the fuzzy fallback returns the same job, so
+# every assertion in it passed for either reason. `op-exact-id-no-fallback` is
+# what proves the exact route refuses instead, and it runs in the same block.
 
 say "Conversation focus resolves vague targets"
 NOW=$(date +%s)
@@ -1057,13 +1065,21 @@ PYEOF
 )"
 if [ "$R" = "ok" ]; then ok "plan-intent-map"; else bad "plan-intent-map" "$R"; fi
 
-# EVERY EXISTING VERB STILL WORKS. agentspeak, ignis-job.sh, hush.sh, the
-# Claude hooks, the `ignis` wrapper, ignis-web.py and both validation suites
-# shell out to these by name; §4.1 promises them one release, so a rename is
-# a broken machine rather than a failed refactor. And the help that names
-# them is GENERATED from the same table main() dispatches on, which is drift
-# #1-#10 closed by construction: the docstring cannot omit a verb that
-# exists, or advertise one that does not.
+# EVERY VERB THAT STILL HAS A CALLER WORKS. agentspeak, ignis-job.sh, hush.sh,
+# the Claude hooks, the `ignis` wrapper, ignis-web.py, this suite and
+# ignis-ctl.py itself (`ack` and `murmur` are re-entrant: handle() spawns them)
+# shell out to these by name, so a rename is a broken machine rather than a
+# failed refactor. And the help that names them is GENERATED from the same
+# table main() dispatches on, which is drift #1-#10 closed by construction: the
+# docstring cannot omit a verb that exists, or advertise one that does not.
+#
+# THREE VERBS ARE ASSERTED GONE, which is the other half of the same promise.
+# §4.1 offered the legacy verbs one release; Phase 5 is that release, and it
+# spent it on exactly the three with no caller anywhere on this machine —
+# `stop-job-id` and `focus-job` (the board reached them by spawning this file
+# and now executes the ops in its own process) and `reminders`. A verb the
+# suite alone calls stayed, because the suite calling it is what makes it the
+# only end-to-end test of the spoken path that needs no microphone.
 R="$(python3 - "$CTL" 2>&1 <<'PYEOF'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("ctl", sys.argv[1])
@@ -1071,15 +1087,21 @@ ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ctl)
 import ignis_ops
 
-ALIASES = {"handle", "route", "dispatch", "stop-job", "stop-job-id",
-           "focus-job", "send", "read", "diff", "undo",
-           "reminders", "parse-when", "jobs", "status",
-           "status-facts", "clarify", "clarify-prompt", "resolve", "ack",
-           "murmur"}
-gone = sorted(ALIASES - set(ctl.VERBS))
+KEPT = {"handle", "route", "dispatch", "stop-job", "send", "read", "diff",
+        "undo", "parse-when", "jobs", "status", "status-facts", "clarify",
+        "clarify-prompt", "resolve", "ack", "murmur"}
+gone = sorted(KEPT - set(ctl.VERBS))
 assert not gone, "verbs dropped: %s" % gone
 for new in ("op", "ops", "plan"):
     assert new in ctl.VERBS, "%s is not registered" % new
+# Retired in Phase 5, and asserted gone rather than merely unlisted: a verb
+# quietly re-added is a second route into an op, with its own arguments and
+# its own guesses, which is the shape this layer exists to delete.
+RETIRED = {"stop-job-id", "focus-job", "reminders"}
+back = sorted(RETIRED & set(ctl.VERBS))
+assert not back, "retired verbs are back: %s" % back
+for wrapper in ("do_stop_id", "do_focus_id"):
+    assert not hasattr(ctl, wrapper), "%s survived its verb" % wrapper
 
 text = ctl.usage()
 for name in ctl.VERBS:
@@ -1097,6 +1119,40 @@ print("ok")
 PYEOF
 )"
 if [ "$R" = "ok" ]; then ok "cli-verbs-and-help"; else bad "cli-verbs-and-help" "$R"; fi
+
+# THE DOCS ARE PART OF THE INTERFACE, so they get an assertion rather than a
+# review. Drift #12 and #14 were exactly this: `docs/scripts-reference.md`'s
+# subcommand table omitted eight of twenty-two verbs and described a ninth
+# backwards, and nothing anywhere noticed for months. The tables are rendered
+# from `VERBS` and `ignis_ops.REGISTRY` now, and this is what makes "rendered"
+# mean something — add a verb or an op without writing it down and the suite
+# fails. It asserts presence, not wording: the help text may be reworded
+# without a doc edit, but a NAME cannot appear in one place and not the other.
+R="$(python3 - "$CTL" "$REPO_DIR" 2>&1 <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ctl", sys.argv[1])
+ctl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ctl)
+import ignis_ops
+
+repo = sys.argv[2]
+ref = open(repo + "/docs/scripts-reference.md").read()
+proto = open(repo + "/docs/command-protocol.md").read()
+
+for verb in ctl.VERBS:
+    assert "| `%s" % verb in ref, "scripts-reference omits the verb %r" % verb
+for name in ignis_ops.REGISTRY:
+    assert "| `%s` |" % name in ref, "scripts-reference omits the op %r" % name
+    assert "`%s`" % name in proto, "command-protocol omits the op %r" % name
+# ...and the other direction, for the three verbs Phase 5 retired: a table row
+# for a verb that no longer exists is the same failure with the sign flipped.
+for gone in ("stop-job-id", "focus-job", "reminders"):
+    assert "| `%s" % gone not in ref, \
+        "scripts-reference still lists the retired verb %r" % gone
+print("ok")
+PYEOF
+)"
+if [ "$R" = "ok" ]; then ok "docs-name-every-verb-and-op"; else bad "docs-name-every-verb-and-op" "$R"; fi
 
 say "Clarification layer (GLM turbo, cloud)"
 R="$(python3 "$CTL" clarify "status report" 2>/dev/null)"

@@ -21,9 +21,11 @@ with no arguments, or `ignis-ctl.py help`, and `usage()` renders every verb in
 `VERBS`, every op in `ignis_ops.REGISTRY` and every intent in `INTENTS`. The
 hand-maintained list that used to sit here drifted from the code in ten
 separate places: it advertised `stop-job <id>` for a verb that takes a FUZZY
-target and would stop the wrong task, and it omitted `stop-job-id`,
-`focus-job`, `diff`, `undo`, `reminders`, `parse-when`,
-`clarify`, `clarify-prompt`, `resolve`, `ack` and `murmur` entirely
+target and would stop the wrong task, and it omitted `diff`, `undo`,
+`parse-when`, `clarify`, `clarify-prompt`, `resolve`, `ack` and `murmur`
+entirely — along with `stop-job-id`, `focus-job` and `reminders`, three verbs
+Phase 5 has since deleted outright, superseded by `op job.stop`, `op
+job.focus` and `op reminder.list`/`op reminder.cancel`
 (docs/command-protocol.md §6, drift #1-#10). A list that cannot drift is the
 whole argument for having a registry at all, so this one is derived from the
 same table `main()` dispatches on — a verb appears in the help because it
@@ -2000,28 +2002,14 @@ def phrase_stop(r, asked):
                                              e.get("detail") or e["message"])
 
 
-def do_stop_id(job_id):
-    """`stop-job-id <n>` — the panel's stop button. Exact, or nothing."""
-    return phrase_stop(
-        ignis_ops.execute("job.stop", {"job_id": job_id}, _ctx("cli")),
-        job_id)
-
-
-def do_focus_id(job_id):
-    """`focus-job <n>` — what vague references resolve to from here on.
-
-    A phrase() wrapper now: the mutation is ignis_ops' job.focus and this
-    turns its envelope into the one sentence it has always returned. A
-    job_id that is not an integer at all comes back as bad_args rather than
-    no_such_job, and reads the same out loud — which is exactly what
-    load_job_exact did with it before (int("") raised, and the answer was
-    "There is no task  on record.")."""
-    r = ignis_ops.execute("job.focus", {"job_id": job_id}, _ctx("cli"))
-    if not r["ok"]:
-        return "There is no task %s on record." % job_id
-    d = r["data"]
-    return "Focus is on %s." % job_label({"id": d["job_id"],
-                                          "name": d.get("name")})
+# `do_stop_id` and `do_focus_id` lived here until Phase 5: exact-id wrappers
+# for the `stop-job-id` and `focus-job` verbs, which the board used to reach by
+# spawning this file. The board executes `job.stop`/`job.focus` in its own
+# process now (docs/web-protocol.md §3.2) and `op job.stop --json
+# '{"job_id":N}'` is the shell route, so both verbs and both wrappers went —
+# they had no caller left anywhere on this machine. The exact-vs-fuzzy rule
+# they existed to keep is not gone with them: it is the `job_id: integer`
+# argument type, enforced for every transport (§5.3).
 
 
 # The wording of one fact moved to ignis_ops with the op that produces it:
@@ -2378,8 +2366,12 @@ def do_reminder(intent, caller="voice"):
 
 
 def do_reminders(intent, caller="voice"):
-    """List or cancel. The router now names the op outright; this maps the
-    older `setting` shape onto it for the CLI verb and the suite."""
+    """List or cancel. The router names the op outright, so nothing in the
+    voice path reaches this any more; it maps the older `setting` shape onto
+    the two ops for `validate-ignis.sh`'s `reminder-cycle`, which is its only
+    caller now that Phase 5 deleted the `reminders` verb. Kept for that: the
+    round-trip it drives (set a real transient unit, list it, cancel it) is
+    the one end-to-end reminder test, and it predates the shape change."""
     return _spoken_verb(
         "reminder.cancel" if intent.get("setting") == "cancel"
         else "reminder.list", intent, caller)
@@ -2905,18 +2897,6 @@ def _v_stop_job(args):
                   caller="cli"))
 
 
-@verb("stop-job-id", "<id>", "the panel's stop button: exact id, never fuzzy")
-def _v_stop_job_id(args):
-    # Exact id, never the fuzzy resolver — see load_job_exact. Not an intent,
-    # so route() can never produce it.
-    print(do_stop_id(args[0] if args else ""))
-
-
-@verb("focus-job", "<id>", "make a task the one vague references resolve to")
-def _v_focus_job(args):
-    print(do_focus_id(args[0] if args else ""))
-
-
 @verb("diff", "<target>", "say what a task changed on disk (from git)")
 def _v_diff(args):
     print(do_diff({"intent": "diff", "target": args[0] if args else None},
@@ -2934,14 +2914,6 @@ def _v_undo(args):
 def _v_parse_when(args):
     secs = parse_when(args[0] if args else "")
     print(-1 if secs is None else secs)
-
-
-@verb("reminders", "[cancel [<words>]]", "list or cancel pending reminders")
-def _v_reminders(args):
-    print(do_reminders({"intent": "reminders",
-                        "setting": args[0] if args else None,
-                        "target": args[1] if len(args) > 1 else None},
-                       caller="cli"))
 
 
 @verb("send", "<target> <text>", "relay to a task or session directly")

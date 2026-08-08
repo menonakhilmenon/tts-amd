@@ -7,7 +7,7 @@ a spoken sentence means, the hooks that let a coding agent talk back, the instal
 that put units and hotkeys on your host, and the evaluation harnesses used to tune the
 speech stack.
 
-Forty-one files live here, in four categories:
+Forty-seven files live here, in four categories:
 
 - **User-facing command** — you run these yourself, from a shell.
 - **Internal helper** — invoked by other scripts, systemd units, or agent hooks. You
@@ -36,7 +36,9 @@ Configuration values referenced throughout are catalogued in
 
 | Script | Category | Purpose |
 |---|---|---|
-| [`ignis-ctl.py`](#ignis-ctlpy) | User-facing / helper | The controller core: route a spoken command to an intent, execute it, speak the reply |
+| [`ignis-ctl.py`](#ignis-ctlpy) | User-facing / helper | The controller core: route a spoken command to an op, bind it, execute it, speak the reply |
+| [`ignis_ops.py`](#ignis_opspy) | Helper | **The command layer**: the twenty ops every caller executes, their argument schemas, guards and confirmations (importable library, stdlib only) |
+| [`ignis_agents.py`](#ignis_agentspy) | Helper | The one reader for the job and registry records, and the browser board's snapshot (importable library) |
 | [`ignis_memory.py`](#ignis_memorypy) | User-facing / helper | Working, long-term and archival memory, plus the nightly consolidation "dream" |
 | [`dbox.sh`](#dboxsh) | User-facing | Lifecycle of the `tts-amd` distrobox container |
 | [`ollama.sh`](#ollamash) | User-facing | Install and supervise Ollama |
@@ -85,45 +87,95 @@ Configuration values referenced throughout are catalogued in
 ## `ignis-ctl.py`
 
 The controller core, and by a wide margin the largest file in the directory. It takes a
-freely phrased command — spoken or typed — decides which intent it expresses, executes
-that intent against the agent registry and job manager, and speaks the result. The
+freely phrased command — spoken or typed — decides which **op** of the command layer it
+expresses, binds that op's exact arguments, executes it, and speaks the result. The
 `ignis` command in the repo root is a thin shell around it; see
 [`ignis`](cli-reference.md#ignis).
+
+The shape of one command, and the line that matters is the arrow in the middle:
+
+```
+gates -> clarify -> route(op, spoken) -> bind(args) -> execute() -> phrase() -> speak
+         \_____________ may guess _____________/       \____ decides nothing ____/
+```
 
 Routing runs as a cascade. A smart local model is asked first, a small local model is
 the quick fallback, and a cloud model is the last resort. The point of the cascade is
 that the common cases ("status report", "tell Claude to fix the tests") never leave the
-machine, so they answer in the time it takes to speak them.
+machine, so they answer in the time it takes to speak them. What the model returns is an
+**op name and a handful of spoken descriptions** — "task three", "in twenty minutes",
+"tts amd" — never an identity. It cannot express one: the schema it answers is generated
+from `ignis_ops.catalog("voice")` and the registry refuses at import to let a spoken slot
+share a name with an exactly-typed argument. `bind()` turns "task three" into
+`{"job_id": 42}` and is the only thing in the file that guesses; `execute()` is in
+`scripts/ignis_ops.py` and guesses about nothing. Contract:
+[`command-protocol.md`](command-protocol.md).
 
-The recognized intents are status, dispatch, send, read, stop, diff, reminder,
-reminders, undo, projects, voicemode, silence, chat, and confirm.
+`INTENTS` survives as a **label** on the routed dict — status, dispatch, send, read,
+stop, diff, reminder, reminders, undo, projects, voicemode, silence, chat and confirm —
+so every existing reader of `route()`'s output keeps working. Nothing dispatches on it;
+`INTENT_OPS` derives it from the op, so it cannot disagree with what actually ran.
+
+**The subcommand table below is generated** — from `VERBS`, the same table `main()`
+dispatches on and `usage()` renders. Do not hand-edit it; run `ignis-ctl.py help` and
+copy, and `docs-name-every-verb-and-op` in `validate-ignis.sh` fails if a verb exists
+that is not listed here. It was hand-maintained until 2026-08-07 and omitted eight of
+twenty-two verbs while describing a ninth backwards (`command-protocol.md` §6, drift #12
+and #14).
 
 | Subcommand | What it does |
 |---|---|
-| `handle "<cmd>"` | Full path: route, execute, speak |
-| `route "<cmd>"` | Print the routing decision as JSON, execute nothing |
-| `clarify "<cmd>"` | Print the clarified interpretation of an ambiguous command |
-| `resolve [target]` | Resolve a spoken job reference ("the last one") to a job id |
-| `ack "<cmd>"` | Generate and speak a short acknowledgement for a command |
-| `murmur <markerfile>` | Watch a marker file and murmur progress while a job runs |
-| `dispatch --agent A --project P --instruction I` | Dispatch a job without going through routing |
-| `stop-job <id>` | Stop a running job |
-| `diff <target>` | Summarize what a job changed |
-| `undo <target>` | Revert a job's changes |
-| `parse-when "<phrase>"` | Print the number of seconds a time phrase means, or `-1` |
-| `reminders [setting] [target]` | List or adjust reminders |
-| `jobs` | Print the job table as JSON |
-| `status` | Produce and speak a status report |
+| `handle <command>` | route + execute + speak; prints the reply |
+| `route <command>` | print the routed intent as JSON (no execution) |
+| `op <name> [--json '{…}'\|--arg k=v] [--confirm <id>] [--speak]` | execute one op; prints the envelope. Exit 0 ok / 2 refused / 1 usage |
+| `ops [--for=cli\|ui\|voice]` | the op catalogue as JSON, filtered to one caller's view |
+| `plan <utterance>` | route and bind without executing; prints the exact invocation |
+| `dispatch --agent A --project P --instruction I` | start a task directly (--elevated is unread here; use `op`) |
+| `stop-job <target words>` | stop a task by FUZZY target — the spoken path, and it guesses |
+| `diff <target>` | say what a task changed on disk (from git) |
+| `undo <target>` | arm an undo of a task's working-tree changes |
+| `send <target> <text>` | relay to a task or session directly |
+| `read <target>` | read back what a task or session last said |
+| `status-facts` | the facts a status report is composed from |
+| `jobs` | every job record as JSON |
+| `status` | print (and speak) the composed status report |
+
+Debug and validation only — bind/phrase helpers, not ops, and they get a help section
+rather than a catalogue entry:
+
+| Subcommand | What it does |
+|---|---|
+| `parse-when <phrase>` | resolve a spoken delay to seconds, or -1 |
+| `clarify <command>` | the clarifier's verdict as JSON |
+| `clarify-prompt <command>` | exactly what clarify would send a cloud model, with no LLM call |
+| `resolve [<target>]` | which task a fuzzy target resolves to |
+| `ack <command>` | compose (and speak) an acknowledgement |
+| `murmur <marker>` | the mid-wait 'bear with me' watchdog |
+
+> `stop-job` takes a **fuzzy target, not an id**, and that is not a typo in the table.
+> `ignis-ctl.py stop-job 7` with no task 7 on record stops whichever job scores highest,
+> which is right for a spoken "stop the clock task" and catastrophic for a button. The
+> exact route is `op job.stop --json '{"job_id":7}'`, which answers `no_such_job` and
+> stops nothing. `validate-ignis.sh` asserts both halves, because the contrast is the
+> guarantee.
+
+Three verbs were **deleted** on 2026-08-07 after a machine-wide search found no caller
+for any of them: `stop-job-id` and `focus-job` (the browser board reached them by
+spawning this file and now executes `job.stop`/`job.focus` in its own process) and
+`reminders`. Use `op job.stop`, `op job.focus`, and `op reminder.list` / `op
+reminder.cancel`. Two more, `confirm-id` and `pending-id`, went with the `pending.json`
+singleton earlier the same day.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `IGNIS_AGENTS_DIR` | `<repo>/.voice/agents` | Redirects all mutable controller state — jobs, conversation context, focus, pending confirmations, memory, inbox. This is how the validation suite sandboxes itself. |
+| `IGNIS_AGENTS_DIR` | `<repo>/.voice/agents` | Redirects all mutable controller state — jobs, conversation context, focus, armed confirmations, memory, inbox. This is how the validation suite sandboxes itself. |
+| `IGNIS_REGISTRY_ROOT` | `<repo>/.voice/agents` | Redirects the machine-wide session registry — records, privacy marks, locks, `retired/`, `inbox/`. Separate from `IGNIS_AGENTS_DIR` on purpose (see the note below), and read by `agent-registry.sh` itself rather than passed as a flag, so the Claude hooks inherit it through the environment. |
 | `OLLAMA_URL` | `http://localhost:8000` | Base URL of the local Ollama instance |
 | `LOCAL_LLM_MODEL` | `llama3.2:3b` | The quick local fallback router |
 | `IGNIS_SMART_MODEL` | `hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M` | The smart local model used for clarification, routing and prose |
 | `IGNIS_SMART_NUM_GPU` | `24` | Ollama `num_gpu` for the smart model |
 | `IGNIS_CLARIFY_MODEL` | `zai-coding-plan/glm-5.1` | Cloud fallback for clarify, status and chat |
-| ~~`IGNIS_CONFIRM_CONF`~~ | — | **Removed 2026-08-07.** It set a confidence bar for a spoken "yes" to clear a pending elevated action. Confirmation is now button-only — voice is refused at any confidence — so the knob no longer exists, and re-adding one would be a second, weaker route into `do_confirm_id`. See the `CONFIRMISH` note at `ignis-ctl.py:101`. |
+| ~~`IGNIS_CONFIRM_CONF`~~ | — | **Removed 2026-08-07.** It set a confidence bar for a spoken "yes" to clear a pending elevated action. Confirmation is now button-only — voice is refused at any confidence — so the knob no longer exists, and re-adding one would be a second, weaker route into the redeem. There is exactly one such route now: re-running the armed op with its token (`op <name> --confirm <id>`, or `{"t":"op", …, "confirm": …}` from the page). Read the `CONFIRMISH` note at `ignis-ctl.py:101` before touching any of it. |
 | `IGNIS_STT_CONF` | unset | This utterance's average log-probability; overrides what is on disk |
 | `IGNIS_STT_COMP` | unset | This utterance's compression ratio |
 | `IGNIS_STT_NO_SPEECH` | unset | This utterance's no-speech probability |
@@ -135,12 +187,17 @@ Because the controller imports `ignis_noise.py` and `ignis_memory.py`, it also i
 every variable those read.
 
 State it owns, all under `IGNIS_AGENTS_DIR` unless noted: `jobs/`, `context.jsonl`,
-`clarify-pending.json`, `pending.json`, `focus.json`, `reminders.jsonl`, `inbox/`,
-`memory/last-status.json`, and short-lived murmur markers. Outside that root it reads
-`<repo>/.voice/stt-last.json` and `<repo>/.voice/speak-epoch`, writes
-`<repo>/.voice/ignis.log` (rotated by rename at 2 MB), and reads the project list from
-`~/.config/voicemode/projects`. It shells out to `llm.sh`, `agentspeak`,
-`ignis-job.sh`, `ignis-remind.sh`, `voicemode` and `hush.sh`, and creates transient
+`clarify-pending.json`, `confirm/<id>.json` (one file per armed confirmation — the
+`pending.json` singleton it replaced was deleted on 2026-08-07), `focus.json`,
+`reminders.jsonl`, `inbox/`, `memory/last-status.json`, and short-lived murmur markers.
+Every one of those writes goes through `scripts/ignis_ops.py`, tmp file plus
+`os.replace`, never `O_TRUNC` — this disk is ntfs3 and two concurrent truncating writers
+have wedged it. Outside that root it reads `<repo>/.voice/stt-last.json` and
+`<repo>/.voice/speak-epoch`, writes `<repo>/.voice/ignis.log` (rotated by rename at
+2 MB), and reads the project list from `~/.config/voicemode/projects`. It shells out to
+`llm.sh`, `agentspeak`, `ignis-job.sh`, `agent-registry.sh`, `ignis-remind.sh`,
+`voicemode`, `hush.sh`, **`git`** (`job.diff` and `job.undo` are built on it) and
+**`systemctl --user`** (`reminder.cancel` stops the unit), and creates transient
 `ignis-reminder-<ms>` timer and service units through `systemd-run --user --collect`.
 
 > `IGNIS_SMART_NUM_GPU` here and `LOCAL_LLM_NUM_GPU` in `llm.sh` must hold the same
@@ -151,9 +208,103 @@ State it owns, all under `IGNIS_AGENTS_DIR` unless noted: `jobs/`, `context.json
 >
 > The agent registry directory is deliberately *not* redirected by
 > `IGNIS_AGENTS_DIR`. The registry is machine-wide — it describes agent sessions that
-> exist regardless of which Ignis instance is asking — so a sandboxed run still reads
-> and writes the real registry. `validate-ignis.sh` compensates by deleting the records
-> it created.
+> exist regardless of which Ignis instance is asking — so redirecting the controller's
+> own state must not silently move it. **`IGNIS_REGISTRY_ROOT` is the variable that does
+> redirect it**, read by `agent-registry.sh` itself so the Claude hooks inherit it
+> through the environment. Both validation suites set it, and that is why they can write
+> privacy marks and run the destructive registry cases (prune, private-reap, twenty-way
+> concurrent upsert) at all. Until 2026-08-07 they wrote test records into the *live*
+> registry and deleted them again by hand, so a suite that died in between left debris
+> in the real panel.
+
+## `ignis_ops.py`
+
+**The command layer.** One module, imported by everyone, copied by no one: it is to
+*mutation* what `ignis_agents.py` is to *reading*. Every state change on this machine —
+from a click on the browser board, from a spoken sentence, from a shell — goes through
+`ignis_ops.execute(op, args, ctx)`, and nothing else does. The full contract is
+[`command-protocol.md`](command-protocol.md); the rationale is
+[`command-layer.md`](command-layer.md). This is the summary.
+
+It is a **library, not a command** — there is no `main()`. Reach it through
+`ignis-ctl.py op <name>` from a shell, `{"t":"op"}` from the page, or an import.
+
+**Stdlib only, and that is load-bearing.** `ignis-web.py` runs on the project venv and
+`ignis-ctl.py` on the system python. A module with a dependency could not be imported by
+both, and the boundary between those two processes would still be a subprocess spawn per
+click. Do not add an import here that is not in the standard library.
+
+Five properties define an op, and each one fixes something that used to be true:
+
+1. **Exact identities only.** `job_id` is an integer, `session` is a `{kind, id}` pair,
+   `project_dir` is a path. No free-text target crosses the boundary, an unknown id is
+   an error rather than a fallback, and a job offered where a session is expected is
+   refused. The fuzzy resolvers still exist — they have to, for speech — but they live
+   in `bind()` in `ignis-ctl.py`, in *front* of `execute()`.
+2. **A structured result, never prose.** `{"ok", "op", "data"|"error"}`. The page
+   renders it, the CLI prints it, tests assert on it, `phrase()` speaks it.
+3. **No speech, no printing, no LLM inside an op.** Speaking is the caller's decision.
+4. **Guards live here**: privacy (failing closed), the permission class, the never-
+   silently-default-the-project rule. One place, applying to voice and click alike.
+5. **Introspectable.** The registry renders to JSON Schema, and the router's op
+   catalogue, the page's controls, the CLI's help and this document's tables are all
+   generated from it.
+
+**The catalogue is generated** — `ignis-ctl.py ops` prints it as JSON, and this table is
+that output. `docs-name-every-verb-and-op` in `validate-ignis.sh` fails if an op exists
+that is not named here.
+
+| Op | Required args | Optional | Mutates | Confirm | Callers |
+|---|---|---|---|---|---|
+| `agents.snapshot` | — | — | no | none | cli/ui |
+| `confirm.redeem` | `id` | `args`, `op` | yes | none | cli/ui |
+| `job.diff` | `job_id` | — | no | none | cli/ui/voice |
+| `job.dispatch` | `instruction` | `agent`, `elevated`, `project_dir` | yes | token — when the task asks for full permissions | cli/ui/voice |
+| `job.focus` | `job_id` | — | yes | none | cli/ui |
+| `job.read` | `job_id` | — | no | none | cli/ui/voice |
+| `job.send` | `instruction`, `job_id` | `elevated` | yes | token — when the follow-up asks for full permissions | cli/ui/voice |
+| `job.stop` | `job_id` | — | yes | none at the op layer; the **board** arms one | cli/ui/voice |
+| `job.undo` | `job_id` | — | yes | token, always | cli/ui/voice |
+| `projects.list` | — | — | no | none | cli/ui/voice |
+| `reminder.cancel` | `units` | — | yes | none | cli/ui/voice |
+| `reminder.create` | `seconds` | `text` | yes | none | cli/ui/voice |
+| `reminder.list` | — | — | no | none | cli/ui/voice |
+| `session.dismiss` | `session` | — | yes | token, always | cli/ui |
+| `session.private` | `on`, `session` | — | yes | token — when turning privacy off | cli/ui |
+| `session.read` | `session` | — | no | none | cli/ui/voice |
+| `session.send` | `instruction`, `session` | — | yes | none | cli/ui/voice |
+| `speech.cancel` | — | — | yes | none | cli/ui/voice |
+| `status.facts` | — | — | no | none | cli/ui/voice |
+| `voicemode.set` | `on` | — | yes | none | cli/ui/voice |
+
+`confirm.redeem` is **`voice=False`**, and that is the invariant the whole confirmation
+design rests on: the router's schema is generated from `catalog("voice")`, so the model
+has no word for it, and `execute()` checks the same declaration, so a caller that never
+read the catalogue is refused too. **Voice arms and never redeems.** Redeeming is
+re-running the armed op with its token — the token is a hash of `(op, args, captured,
+expires)`, which no utterance can produce. `confirm.redeem` exists for a caller holding
+only an id, and it delegates to that same route rather than re-implementing it.
+
+`agents.snapshot` has one documented exception: the browser server calls
+`ignis_agents.snapshot()` directly on its 4-second poll rather than through the op
+layer, because a passive render is not an execution and a process spawn per tick buys
+nothing.
+
+Confirm records live at `<IGNIS_AGENTS_DIR>/confirm/<id>.json`, one file per armed
+confirmation, on disk so that a server restart cannot disarm one the user is holding.
+Every write in this module is tmp file plus `os.replace`, and every lock open is
+append-mode: the disk is ntfs3 and concurrent `O_TRUNC` has wedged it twice.
+
+## `ignis_agents.py`
+
+The one reader for the job records and the session registry, and the source of the
+browser board's snapshot. `ignis-ctl.py`'s `load_registry`/`load_jobs` delegate here,
+`ignis-web.py` imports it, and `ignis_ops.py` reads through it — an op never
+re-implements a reader. `is_private()` lives here and **fails closed**: a session that
+cannot be named is treated as private, because every caller is about to act on it.
+
+A library, not a command. It reads `IGNIS_AGENTS_DIR` for jobs and `IGNIS_REGISTRY_ROOT`
+for registry records, and writes nothing.
 
 ## `ignis_memory.py`
 

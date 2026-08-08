@@ -63,7 +63,6 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | `{"t":"ptt","on":true\|false}` | Push-to-talk edge. Audio frames outside an `on` window are **ignored** in ptt mode. |
 | `{"t":"text","body":"…"}` | Typed command — skips STT, goes straight to the controller. **The one message on this page that is deliberately prose** |
 | `{"t":"agents"}` | Refresh the agent overview now (§3.1). Answered from the last snapshot immediately; a changed one follows if the re-read finds anything |
-| `{"t":"agent-op","op":"…","kind":"…","id":"…","label":"…","confirm":"…"}` | Act on one row of the agent overview (§3.2). **An alias over `op` since 2026-08-07, and no longer sent by this page since Phase 3b** (§3.4); the server keeps it for one release |
 | `{"t":"op","rid":"…","op":"…","args":{…},"confirm":"…"}` | Execute one op of the command layer (§3.3). `rid` is required; `confirm` is omitted on the first click. **This is how every control on the page acts** (§3.4) |
 | `{"t":"ops"}` | Ask for the capability list — every op this page may invoke, generated from the registry (§3.3). Sent once per connect; §3.4's controls are built from the answer |
 | `{"t":"cancel"}` | Barge-in / "be quiet" — stop speaking now |
@@ -81,7 +80,6 @@ Text frames are JSON with a `"t"` discriminator. Binary frames are audio (§1).
 | `{"t":"audio_end"}` | Current utterance finished streaming |
 | `{"t":"pending","cards":[{"id","op","args","kind","summary","ttl","expires"}]}` | The confirmations armed **elsewhere** that are waiting for a click here (§3.5). The whole set, change-gated |
 | `{"t":"agents",…}` | The agent overview — what is running on this machine (§3.1) |
-| `{"t":"agent-confirm","id":"…","op":"…","kind":"…","target":"…","summary":"…","ttl":20}` | A row action needs confirming before it will run (§3.2) |
 | `{"t":"op-result","rid":"…","ok":bool,"op":"…","data"\|"error":{…},"confirm":{…}}` | The result of one `op` (§3.3). **Every** refusal arrives this way, never as `error` |
 | `{"t":"ops","catalog":{…}}` | The capability list: every op, its argument schema, confirm class and TTL (§3.3) |
 | `{"t":"log","level":"info"\|"warn"\|"error","msg":"…"}` | Surface in the UI log |
@@ -168,91 +166,85 @@ session private was possible **only from inside that session** (`ignis
 private`) — which is exactly when it does not occur to you. You think of it
 while looking at the board.
 
-> **Phase 3b (2026-08-07) stopped the page sending this message.** The board's
-> controls are `{"t":"op"}` now and are listed in §3.4, which is the section to
-> read for what a row does today; everything below is the alias's own contract,
-> kept because the message is still accepted for one release. The composer
-> prefill this section opens by describing — `tell the claude session in X to `
-> — is gone with it, and that prefill was the whole reason
-> `docs/command-layer.md` exists.
+**What a row does today is in §3.4.** A control sends `{"t":"op"}` (§3.3)
+with the arguments the click already held. This section is what is left of the
+`{"t":"agent-op"}` message that stood between them for two phases, and it is
+kept because the reasoning is load-bearing and outlived the code.
 
-`{"t":"agent-op"}` acts on one row. Five ops:
+**The message is gone (Phase 5, 2026-08-07.)** `{"t":"agent-op"}`,
+`{"t":"agent-confirm"}`, the five-nickname table (`AGENT_OPS`), its translator
+(`_agent_op_args`) and its two phrasers were deleted together. Phase 3a had
+already made the message an alias over `{"t":"op"}`; Phase 3b stopped the page
+sending it. A server that still accepts it answers a `{"t":"error"}` naming it
+an unknown message, which is what it is. The five nicknames mapped like this,
+and the mapping is recorded because the *names* survive in `web/app.js`'s click
+handlers and in the log of every run before this one:
 
-| `op` | Target | Confirmed | Runs |
+| Retired `op` | Target | Confirmed | Now sent as |
 | --- | --- | --- | --- |
 | `private-on` | session | no | `session.private {"on": true}` |
 | `private-off` | session | **yes** (the op) | `session.private {"on": false}` |
 | `dismiss` | session | **yes** (the op) | `session.dismiss` |
-| `focus` | job (`kind:"job"`) | no | `job.focus` |
-| `stop` | job (`kind:"job"`) | **yes** (the board) | `job.stop` |
+| `focus` | job | no | `job.focus {"job_id": N}` |
+| `stop` | job | **yes** (the board) | `job.stop {"job_id": N}` |
 
-> **Since 2026-08-07 this message is an alias over §3.3's `{"t":"op"}`** and
-> is kept for one release, until the page sends ops directly. The "Runs"
-> column used to name a subprocess — `agent-registry.sh` for the session ops,
-> `ignis-ctl.py stop-job-id`/`focus-job` for the job ones — and now names an
-> op that runs **in this process**, because `scripts/ignis_ops.py` is
-> stdlib-only and this server can import it. What the page can see is
-> unchanged: the same `agent-confirm`, the same two `error` sentences, the
-> same lines in the log.
->
-> Two things did change and both are deliberate. **The confirmation store is
-> the op layer's**, on disk under `<agents-dir>/confirm/`, so a server restart
-> no longer disarms every confirmation the user is holding and the CLI and the
-> server agree about what is armed. And **a row action is now type-checked
-> against its target**: a job op requires `kind:"job"` and a numeric id, and a
-> session op refuses `kind:"job"` outright. It used not to, so
-> `{"op":"private-on","kind":"job","id":"42"}` wrote a privacy mark named
-> `job-42` — marking nothing, and unmarkable afterwards. Neither session op
-> looks its target up, so nothing downstream could have caught it.
->
-> Which direction is gated is no longer this message's decision. `private-off`
-> and `dismiss` ask because their **ops** ask (`docs/command-protocol.md`
-> §2.13, §2.14); `stop` asks because the **board** asks — `job.stop` is
-> `confirm:"none"` at the op layer so that a spoken "stop task three" still
-> needs no click, and the server arms the token for the row itself (§2.9).
+Two rules shaped the design and both survive, one layer down.
 
-Two rules shape the design.
-
-**A click carries an exact identity.** Row actions use `stop-job-id` and
-`focus-job`, not the spoken `stop-job`. The fuzzy resolvers
+**A click carries an exact identity.** The alias enforced this by translation:
+a job nickname demanded `kind:"job"` and a numeric id, and a session nickname
+refused `kind:"job"` outright. Both checks are now properties of the argument
+*types* — `job_id` is an integer and `session` is a `{kind, id}` pair, coerced
+in `scripts/ignis_ops.py` for every transport, where a job is refused as a
+session (`docs/command-protocol.md` §5.3). This is strictly stronger than the
+table was: the CLI and the voice path get the same refusal, and an op added
+next year gets it without anyone remembering. The fuzzy resolvers
 (`resolve_job_target`, `_match_session`) exist to interpret *speech* and
 deliberately guess when unsure — `resolve_job_target("99")` with no task 99 on
 record returns whichever job scores highest, which is right for a voice command
-and catastrophic for a button labelled "stop task 99". The exact verbs refuse
-instead.
+and catastrophic for a button labelled "stop task 99". They live in `bind()`
+now, in front of `execute()`, and no click reaches them.
 
 **The destructive direction is confirmed, and the confirmation is bound to the
-op AND the target.** A gated op sent without `confirm` changes nothing; the
-server replies `{"t":"agent-confirm"}` with a single-use id (20 s) and the row
+op AND its arguments.** A gated op sent without `confirm` changes nothing; the
+`op-result` carries `{"confirm": {"id", "summary", "ttl"}}` (§3.3) and the row
 asks the question in place. Sending the op again with that id executes it. A
-token armed for `stop`/task 7 cannot execute `dismiss`/task 7 — that binding,
-not the timing, is what makes a second click safe on a board that redraws every
-four seconds. A mismatch is refused **without consuming the token**, so a
-malformed message cannot silently disarm a confirmation the user is holding.
+token armed for `job.stop`/task 7 cannot execute `session.dismiss` — that
+binding, not the timing, is what makes a second click safe on a board that
+redraws every four seconds. A mismatch is refused **without consuming the
+token**, so a malformed message cannot silently disarm a confirmation the user
+is holding. The store is on disk under `<agents-dir>/confirm/`, so a server
+restart no longer disarms one, and the CLI and the server agree about what is
+armed.
 
-Note which direction is gated. Turning privacy **on** only ever removes Ignis's
-reach, so it happens on the first click; turning it **off** removes a
-protection the user deliberately placed, so it asks. `dismiss` asks even though
-it is reversible (the record moves to `.voice/agents/retired/`, it is never
-deleted) because the row leaves the board either way.
+Note which direction is gated, and where the gate lives. Turning privacy **on**
+only ever removes Ignis's reach, so it happens on the first click; turning it
+**off** removes a protection the user deliberately placed, so it asks. Those
+two, and `dismiss`, ask because their **ops** ask
+(`docs/command-protocol.md` §2.13, §2.14) — `dismiss` even though it is
+reversible (the record moves to `.voice/agents/retired/`, it is never deleted)
+because the row leaves the board either way. `job.stop` asks because the
+**board** asks: it is `confirm:"none"` at the op layer so that a spoken "stop
+task three" still needs no click, and the server arms the token for the row
+itself (`UI_CONFIRM_OPS`, `docs/command-protocol.md` §2.9).
 
 There is deliberately **no per-row staleness token**. The obvious design — hash
 each row's identity and `updated` into the snapshot and refuse on mismatch —
 refuses far more often than it protects: a running session's `updated` changes
 every turn, so "make this private" would fail precisely on the sessions most
 worth marking. The page's click handler closes over the row's own data, so a
-redraw cannot retarget it, and every op is either idempotent (`private-*`,
-`focus`) or self-healing (`dismiss` — the session's next hook writes the record
-straight back).
+redraw cannot retarget it, and every op is either idempotent (`session.private`,
+`job.focus`) or self-healing (`session.dismiss` — the session's next hook writes
+the record straight back).
 
 A folded row (`count` > 1) offers **no** actions: "make this private" on a
 summary would mark exactly one of the four sessions it claims to stand for.
 Expand it first (`members`), and act on the individual rows.
 
-Every op runs as a subprocess in a thread pool (nothing blocking on the event
-loop), broadcasts its outcome as a `log` message to every open page, and wakes
-the overview watcher so the board reflects it immediately rather than up to a
-poll tick later.
+Every op runs in a thread pool (nothing blocking on the event loop — and since
+Phase 3a in *this* process rather than as a subprocess, because `ignis_ops` is
+stdlib-only), broadcasts its outcome as a `log` message to every open page, and
+wakes the overview watcher so the board reflects it immediately rather than up
+to a poll tick later.
 
 ### 3.3 The command layer on the wire
 
@@ -621,8 +613,12 @@ that treats any successful HTTP response as "delivered" will collapse `2` into
 `0`; because `curl -sf` counts `200 {"queued":false}` as success, that mistake
 silently makes the local fallback unreachable as soon as the service is
 installed, and every producer on the machine goes quiet for the wrong reason.
-`--force` callers (`ignis-ctl.py:852` speaks with `--force`, so it bypasses the
-presence flag entirely) depend on this distinction for their gating.
+`--force` callers depend on this distinction for their gating: the controller's
+`speak()` and `speak_bg()` both pass `--force`, so a reply, an ack or a murmur
+bypasses the presence flag entirely. (This paragraph used to cite
+`ignis-ctl.py:852`, which has not been `speak()` for some time — drift #20 in
+`docs/command-protocol.md` §6. Line numbers in a file that is refactored every
+week are a liability; name the function.)
 
 ## 7. Barge-in
 

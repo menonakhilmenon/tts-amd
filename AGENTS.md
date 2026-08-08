@@ -122,7 +122,17 @@ task 42; the op executes; `phrase()` says what happened:
 | "what reminders do I have" / "cancel the X reminder" | Lists/cancels pending reminder units (records in `.voice/agents/reminders.jsonl`) |
 | "list projects" | Known projects (`~/.config/voicemode/projects` + learned from sessions) |
 | "voicemode off" / "be quiet" | Mute integrations / stop current speech |
+| "focus on task three" | Makes a task the one vague references ("it", "him") resolve to. Clicking a row does the same — focus is "the task the user last acted on", not a property of the transport |
+| "confirm" / "go ahead" | **Refused, at any confidence.** The only route that redeems an armed action is re-running its op with a token no utterance can produce; see below |
 | anything else | Ignis answers in character |
+
+Two more ops exist and are deliberately **not spoken** — `session.private` (keep
+Ignis's hands off a session) and `session.dismiss` (take a row off the board).
+They are `voice=False` in the registry, so the router's generated schema has no
+word for them; they are reached from the board's rows, or from
+`ignis-ctl.py op session.private …`. This table is a rendering of the `speech=`
+strings in `scripts/ignis_ops.py`, which is also what the router prompt is
+generated from, so a new op becomes speakable and documentable in one edit.
 
 A dispatch that names NO project asks "Which project is that for?"
 instead of silently defaulting to tts-amd (2026-07-20: three other-repo
@@ -401,8 +411,16 @@ Infrastructure:
   permissions require saying "with full permissions" AND pressing **Confirm on
   the page** within two minutes (two-step; the pending request lapses
   otherwise). Voice arms; only a click clears. A spoken confirmation is refused
-  at any confidence — see `do_confirm` (the dead end) and `do_confirm_id` (the
-  only executing route) in `scripts/ignis-ctl.py`.
+  at any confidence: `do_confirm()` in `scripts/ignis-ctl.py` is a dead end that
+  says so out loud and leaves the armed record intact. **The only executing
+  route is re-running the armed op with its token** — `{"t":"op", …, "confirm":
+  …}` from the page, `ignis-ctl.py op <name> --confirm <id>` from a shell — and
+  that token is a hash of the op, its arguments, what was captured at arm time
+  and the expiry, which STT cannot produce. `confirm.redeem` is the generic
+  route for a caller holding only an id; it is `voice=False`, so the router's
+  generated schema cannot even name it. There is no `do_confirm_id` any more —
+  it was deleted on 2026-08-07 with the `pending.json` singleton it read
+  (`docs/command-protocol.md` §3.4).
 - Completion/failure of dispatched jobs is announced by the existing Stop
   hook / plugin speech path; failures are spoken by `ignis-job.sh` itself.
 
@@ -631,7 +649,8 @@ curl -s localhost:8787/healthz              # {"ok":true,"sessions":N,"speaking"
 | `_speak_raw` | Low-level TTS orchestrator (starts Ollama + SNAC daemon) |
 | `voice` | Voice REPL against Claude Code or OpenCode |
 | `ignis` | Voice master controller for all agents (REPL / `--toggle` hotkey) |
-| `scripts/ignis-ctl.py` | Controller brain: intent routing, registry, job manager |
+| `scripts/ignis-ctl.py` | Controller brain: routes an utterance to an op, binds its arguments, phrases the reply |
+| `scripts/ignis_ops.py` | **The command layer** — the twenty ops every caller executes, their schemas, guards and confirmations. Stdlib only: the venv python and the system python both import it |
 | `scripts/ignis-job.sh` | Detached runner for dispatched agent jobs |
 | `scripts/agent-registry.sh` | Machine-wide session registry (fed by hooks/plugin) |
 | `scripts/claude-session-hook.sh` | SessionStart/End hook → registry |
