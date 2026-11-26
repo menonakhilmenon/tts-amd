@@ -37,6 +37,7 @@ import importlib.util
 import json
 import os
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -126,6 +127,7 @@ def main():
         # handle() prints its reply (stdout is what ignis-web speaks); ours
         # carries the JSON result, so its prints go to stderr.
         real_stdout, sys.stdout = sys.stdout, sys.stderr
+        t0 = time.time()
         try:
             reply = ctl.handle(t["text"], do_speak=False)
         except Exception as e:  # a crash is a finding, not a harness error
@@ -135,6 +137,9 @@ def main():
         finally:
             sys.stdout = real_stdout
         res = dict(cur)
+        # Thinking time: gates + clarify + route + bind. Chat composition is
+        # stubbed, so a chat turn's time excludes the reply itself.
+        res["ms"] = int((time.time() - t0) * 1000)
         res["reply"] = reply
         if "stage" not in res:
             # handle() returned before perform(): a noise gate or a clarify

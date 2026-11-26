@@ -63,7 +63,7 @@ llm_run_local() {
         --arg model "$LOCAL_LLM_MODEL" --arg prompt "$1" \
         --argjson temp "${2:-0.6}" \
         --argjson ngpu "$LOCAL_LLM_NUM_GPU" \
-        '{model: $model, stream: false,
+        '{model: $model, stream: false, think: false,
           options: {temperature: $temp, num_ctx: 8192, num_gpu: $ngpu},
           messages: [{role: "user", content: $prompt}]}')" \
         | jq -r '.message.content // empty' 2>/dev/null

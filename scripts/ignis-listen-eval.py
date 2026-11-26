@@ -431,6 +431,11 @@ def main():
                                                    100.0 * k / max(1, n))
         if mode in stt_wer:
             line += "   STT WER %.1f%%" % (100 * np.mean(stt_wer[mode]))
+        ms = [r["result"].get("ms") for r in rows if r["mode"] == mode
+              and r["result"].get("ms") is not None]
+        if ms:
+            line += "   think p50 %.1fs p90 %.1fs" % (
+                np.percentile(ms, 50) / 1000, np.percentile(ms, 90) / 1000)
         print(line)
     if "text" in modes and len(modes) > 1:
         # Attribution: a turn that fails on audio but passes on text was lost

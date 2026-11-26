@@ -77,7 +77,9 @@ OLLAMA = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 SMART_MODEL = os.environ.get(
     "IGNIS_SMART_MODEL",
     "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M")
-SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "24"))
+# "auto" omits num_gpu and lets ollama fit the layers itself.
+_ngpu = os.environ.get("IGNIS_SMART_NUM_GPU", "24")
+SMART_NUM_GPU = None if _ngpu == "auto" else int(_ngpu)
 CONTEXT_FILE = os.path.join(AGENTS_DIR, "context.jsonl")
 CLARIFY_PENDING = os.path.join(AGENTS_DIR, "clarify-pending.json")
 
@@ -391,6 +393,10 @@ def _llm_body(system, user, schema, temperature, num_predict, model, num_gpu):
         # Per-request keep_alive: the server default may be short, which
         # cold-reloads models after every idle lull.
         "keep_alive": "24h",
+        # Never think first: every call here is on the voice path, and a
+        # thinking model would spend seconds (and the num_predict budget)
+        # before the first useful token.
+        "think": False,
     }
     if schema:
         body["format"] = schema
@@ -879,6 +885,15 @@ def _routed(parsed, text):
         return None
     spoken = {k: v for k, v in parsed.items()
               if k in ROUTER_SCHEMA["properties"]}
+    # The schema is flat, so a model can put an op's words under the other
+    # free-text slot ("text" for "instruction"); they are the same words, so
+    # move them rather than lose the command to a "what shall I tell it?".
+    op = spoken["op"]
+    if op not in NON_OPS:
+        slots = {s for s, _ in ignis_ops.voice_fields(op)}
+        if ("instruction" in slots and "text" not in slots
+                and not spoken.get("instruction") and spoken.get("text")):
+            spoken["instruction"] = spoken.pop("text")
     spoken["intent"] = OP_INTENT[spoken["op"]]
     if spoken["op"] == "chat" and not (spoken.get("text") or "").strip():
         # The local router sometimes writes its own answer into `text`, or
