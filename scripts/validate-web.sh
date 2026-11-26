@@ -11,7 +11,7 @@
 # and the speech queue that replaced agentspeak's flock.
 #
 # The assertions themselves live in scripts/web-eval.py — a headless
-# WebSocket client that drives a REAL server (docs/web-migration.md §8: a
+# WebSocket client that drives a REAL server (AGENTS.md § Tests: a
 # browser in CI is not viable). This script owns the fixture: it starts its
 # own sandboxed server, feeds web-eval.py's RESULT lines through the house
 # ok/bad reporters, adds the shell-level checks (the _speak_raw web sink,

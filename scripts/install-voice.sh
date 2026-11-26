@@ -51,7 +51,7 @@ else
     echo "   WARNING: kbuildsycoca6 not found -- this is not KDE, so X-KDE-Shortcuts"
     echo "            is ignored and NO hotkey was registered. Bind the Exec= line"
     echo "            above in your desktop's own shortcut settings."
-    echo "            See docs/installation.md#hotkeys-on-non-kde-desktops"
+    echo "            See docs/reference.md § Hotkeys do nothing"
 fi
 
 echo "== Ignis controller state"

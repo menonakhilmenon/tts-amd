@@ -37,7 +37,6 @@ VENV_PY="${VENV_DIR}/bin/python"
 # Ollama models the stack cannot run without.
 OLLAMA_PORT=8000
 SMART_MODEL="hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M"
-ROUTER_MODEL="llama3.2:3b"
 EMBED_MODEL="nomic-embed-text"
 VOICE_MODEL_NAME="ignis-orpheus"
 
@@ -227,7 +226,7 @@ stage_preflight() {
 
     # --- desktop session ---
     if [ "${XDG_CURRENT_DESKTOP:-}" != "KDE" ]; then
-        warn "desktop is '${XDG_CURRENT_DESKTOP:-unknown}', not KDE — the global hotkeys use the KDE-only X-KDE-Shortcuts key and will NOT be registered. See docs/installation.md for per-desktop equivalents."
+        warn "desktop is '${XDG_CURRENT_DESKTOP:-unknown}', not KDE — the global hotkeys use the KDE-only X-KDE-Shortcuts key and will NOT be registered. See docs/reference.md § Hotkeys do nothing."
     fi
     if [ -z "${WAYLAND_DISPLAY:-}" ]; then
         warn "not a Wayland session — 'listen --copy' uses wl-copy and will not work"
@@ -247,7 +246,7 @@ stage_preflight() {
     fi
     info "filesystem at repo root: ${fstype}"
     if [ "$fstype" = "ntfs3" ] || [ "$fstype" = "ntfs" ]; then
-        warn "the repo is on ntfs3, whose truncate path can wedge inodes in unkillable D-state under concurrency. Everything in this repo appends and renames rather than truncating; keep it that way. See MIGRATE-EXT4.md."
+        warn "the repo is on ntfs3, whose truncate path can wedge inodes in unkillable D-state under concurrency. Everything in this repo appends and renames rather than truncating; keep it that way."
     fi
 
     # --- ports ---
@@ -365,7 +364,7 @@ stage_container() {
                 if podman exec -u root "$CONTAINER_NAME" apt-get check >/dev/null 2>&1; then
                     ok "container apt repaired"
                 else
-                    die "the container's package database is still broken; see docs/troubleshooting.md § the container exits immediately"
+                    die "the container's package database is still broken; see docs/reference.md § The container exits immediately"
                 fi
             fi
         fi
@@ -490,7 +489,7 @@ stage_ollama() {
     ok "Ollama answering on ${OLLAMA_PORT}"
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        info "would pull: ${ROUTER_MODEL}, ${EMBED_MODEL}, ${SMART_MODEL}"
+        info "would pull: ${EMBED_MODEL}, ${SMART_MODEL}"
         info "would create: ${VOICE_MODEL_NAME} from orpheus/Modelfile.ignis"
         return 0
     fi
@@ -498,7 +497,7 @@ stage_ollama() {
     local have_models m
     have_models="$(ollama_cli list 2>/dev/null || true)"
 
-    for m in "$ROUTER_MODEL" "$EMBED_MODEL" "$SMART_MODEL"; do
+    for m in "$EMBED_MODEL" "$SMART_MODEL"; do
         if printf '%s' "$have_models" | grep -qF "$m"; then
             ok "${m} present"
         else
@@ -517,7 +516,7 @@ stage_ollama() {
         ( cd "${REPO_DIR}/orpheus" && ollama_cli create "$VOICE_MODEL_NAME" -f Modelfile.ignis )
         ok "${VOICE_MODEL_NAME} created"
     else
-        warn "the fine-tuned voice weights are NOT in this repo — *.gguf is gitignored and they are ~2GB. Without ${gguf:-orpheus/*.gguf} there is no Ignis voice. Restore it from a backup, or retrain: see docs/training.md."
+        warn "the fine-tuned voice weights are NOT in this repo — *.gguf is gitignored and they are ~2GB. Without ${gguf:-orpheus/*.gguf} there is no Ignis voice. Restore it from a backup, or retrain: see orpheus/README.md."
     fi
 }
 
@@ -562,7 +561,7 @@ EOF
     fi
 
     if [ "$DRY_RUN" -eq 0 ] && ! opencode auth list >/dev/null 2>&1; then
-        warn "opencode does not appear to be authenticated. The cloud fallback model (IGNIS_CLARIFY_MODEL / IGNIS_DREAM_MODEL) will fail. Run 'opencode auth login'."
+        warn "opencode does not appear to be authenticated. The nightly dream's cloud model (IGNIS_DREAM_MODEL) will fail and fall back to the local model. Run 'opencode auth login'."
     fi
 
     warn "if you keep an API key in ${cfg}, use \"{env:YOUR_VAR}\" rather than the literal key — this file is on the backup list and travels with it."
@@ -631,7 +630,7 @@ stage_services() {
     fi
 
     if ! have kbuildsycoca6; then
-        warn "kbuildsycoca6 is absent, so the Meta+Alt+I shortcut was NOT registered. Bind them in your own desktop's shortcut settings — see docs/installation.md § hotkeys."
+        warn "kbuildsycoca6 is absent, so the Meta+Alt+I shortcut was NOT registered. Bind them in your own desktop's shortcut settings — see docs/reference.md § Hotkeys do nothing."
     fi
 
     did "host integrations installed"
@@ -717,7 +716,7 @@ ${C_BOLD}Next steps${C_RESET}
 
   Then say "Ignis, status report" out loud.
 
-  Docs: docs/installation.md · docs/architecture.md · docs/troubleshooting.md
+  Docs: README.md · docs/architecture.md · docs/reference.md
 EOF
 }
 

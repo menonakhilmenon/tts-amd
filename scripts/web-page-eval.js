@@ -8,7 +8,7 @@
  * confirmation) are enforced in `app.js` and NOWHERE ELSE. The server cannot
  * check them — it has no idea which row was clicked.
  *
- * A browser in CI is not viable (docs/web-migration.md §8) and `web/` has no
+ * A browser in CI is not viable (AGENTS.md § Tests) and `web/` has no
  * build step and no dependencies, so this is the stand-in: a DOM shim thin
  * enough to read in one sitting, and `app.js` loaded into it unmodified. It
  * asserts on the JSON the page hands to `WebSocket.send`, which is exactly the

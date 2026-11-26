@@ -1212,9 +1212,8 @@ PYEOF
 if [ "$R" = "ok" ]; then ok "cli-verbs-and-help"; else bad "cli-verbs-and-help" "$R"; fi
 
 # THE DOCS ARE PART OF THE INTERFACE, so they get an assertion rather than a
-# review. Drift #12 and #14 were exactly this: `docs/scripts-reference.md`'s
-# subcommand table omitted eight of twenty-two verbs and described a ninth
-# backwards, and nothing anywhere noticed for months. The tables are rendered
+# review. A hand-kept verb table once omitted eight of twenty-two verbs
+# unnoticed. The tables are rendered
 # from `VERBS` and `ignis_ops.REGISTRY` now, and this is what makes "rendered"
 # mean something — add a verb or an op without writing it down and the suite
 # fails. It asserts presence, not wording: the help text may be reworded
@@ -1227,19 +1226,19 @@ spec.loader.exec_module(ctl)
 import ignis_ops
 
 repo = sys.argv[2]
-ref = open(repo + "/docs/scripts-reference.md").read()
+ref = open(repo + "/docs/reference.md").read()
 proto = open(repo + "/docs/command-protocol.md").read()
 
 for verb in ctl.VERBS:
-    assert "| `%s" % verb in ref, "scripts-reference omits the verb %r" % verb
+    assert "| `%s" % verb in ref, "reference.md omits the verb %r" % verb
 for name in ignis_ops.REGISTRY:
-    assert "| `%s` |" % name in ref, "scripts-reference omits the op %r" % name
+    assert "| `%s` |" % name in ref, "reference.md omits the op %r" % name
     assert "`%s`" % name in proto, "command-protocol omits the op %r" % name
 # ...and the other direction, for the three verbs Phase 5 retired: a table row
 # for a verb that no longer exists is the same failure with the sign flipped.
 for gone in ("stop-job-id", "focus-job", "reminders"):
     assert "| `%s" % gone not in ref, \
-        "scripts-reference still lists the retired verb %r" % gone
+        "reference.md still lists the retired verb %r" % gone
 print("ok")
 PYEOF
 )"

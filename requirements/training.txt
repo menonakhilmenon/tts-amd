@@ -1,6 +1,6 @@
 # Dependencies for rebuilding the Ignis voice from scratch.
 #
-# Only needed if you are retraining — see docs/training.md. A normal install
+# Only needed if you are retraining — see orpheus/README.md. A normal install
 # does not need any of this.
 #
 #     .venv/bin/python -m pip install -r requirements/training.txt

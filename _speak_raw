@@ -33,7 +33,7 @@ fi
 [ -n "${TEXT// /}" ] || exit 0
 
 # --- Web sink: if scripts/ignis-web.py is up, hand it off there instead of
-# synthesising to local speakers (docs/web-migration.md §4, phase 3). The
+# synthesising to local speakers (docs/architecture.md §3.3, §9). The
 # fallback below (ollama check, ensure_daemon, dbox.sh run) is the CLI path
 # and the safety net, and must keep working byte-for-byte if this fails.
 #

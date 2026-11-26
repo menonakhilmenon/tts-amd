@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Headless WebSocket client for `scripts/ignis-web.py` — the automated
-regression net for the browser migration (docs/web-migration.md section 8).
+regression net for the browser migration (AGENTS.md § Tests).
 
 Driving a real browser in CI is not viable, so this is the stand-in: it
 speaks the exact wire contract in `docs/web-protocol.md` (512-sample
@@ -1595,7 +1595,7 @@ async def suite_verdict(args, res):
 
 # ------------------------------------------------------------------- entry
 
-# Ordered as docs/web-migration.md section 8 lists the coverage, and
+# Ordered by the coverage areas, and
 # cheapest-first: the two that need the GPU-backed SNAC daemon come last.
 SUITES = {"audio": suite_audio, "ptt": suite_ptt, "presence": suite_presence,
           "ops": suite_ops, "rowops": suite_rowops, "verdict": suite_verdict,

@@ -3,7 +3,7 @@
 # user service. Idempotent. Run by install.sh's service stage since the
 # browser became the primary listen path (2026-08-07); before that it was a
 # manual, additive step taken after acoustic validation of the web path
-# (docs/web-migration.md phase 6).
+# (docs/architecture.md §11).
 #
 # It does NOT touch ignis-handsfree.service either way: the desktop listener
 # was retired separately and deliberately, and install.sh no longer installs
