@@ -96,7 +96,12 @@ def orpheus_tokens(ollama_url: str, model: str, text: str, voice: str,
     prompt = text if voice == "ignis" else f"{voice}: {text}"
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        # Raw, with the Orpheus framing spelled out (Modelfile.ignis's
+        # TEMPLATE): ollama >= 0.40 swaps a custom TEMPLATE for the GGUF's
+        # Llama-3 chat template on /api/chat, and Orpheus then speaks the
+        # system prompt ("Cutting Knowledge Date...").
+        "prompt": f"<custom_token_3>{prompt}<|eot_id|>",
+        "raw": True,
         "stream": True,
         # Per-request keep-alive: the live ollama server was found
         # running the 5m default (not ollama.sh's 24h), silently
@@ -107,7 +112,7 @@ def orpheus_tokens(ollama_url: str, model: str, text: str, voice: str,
     seen: list[int] = []
     past_start = False
     stop.reason = None
-    with requests.post(f"{ollama_url}/api/chat", json=payload, stream=True,
+    with requests.post(f"{ollama_url}/api/generate", json=payload, stream=True,
                        timeout=300) as resp:
         resp.raise_for_status()
         for line in resp.iter_lines(decode_unicode=True):
@@ -117,10 +122,10 @@ def orpheus_tokens(ollama_url: str, model: str, text: str, voice: str,
                 chunk = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if "message" in chunk and "content" in chunk["message"]:
-                content = chunk["message"]["content"]
-            elif chunk.get("done"):
+            if chunk.get("done"):
                 return
+            if "response" in chunk:
+                content = chunk["response"]
             else:
                 continue
             for match in TOKEN_RE.finditer(content):

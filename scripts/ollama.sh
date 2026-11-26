@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_DIR="/home/akhil/tts-amd"
-OLLAMA_VERSION="v0.24.0"
+OLLAMA_VERSION="v0.40.18"
 OLLAMA_HOST_PORT="8000"
 
 OLLAMA_DIR="$HOME/.ollama"
@@ -118,9 +118,11 @@ start_ollama() {
 }
 
 stop_ollama() {
-    if pgrep -f "ollama serve" >/dev/null 2>&1; then
+    # Anchored to the binary path: a bare "ollama serve" also matches any
+    # shell whose command line merely mentions it (and kills that shell).
+    if pgrep -f "^[^ ]*/ollama serve" >/dev/null 2>&1; then
         echo "Stopping Ollama..."
-        pkill -f "ollama serve" 2>/dev/null || true
+        pkill -f "^[^ ]*/ollama serve" 2>/dev/null || true
         sleep 1
         echo "Ollama stopped"
     else

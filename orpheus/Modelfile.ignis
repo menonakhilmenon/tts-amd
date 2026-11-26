@@ -3,3 +3,9 @@ FROM /home/akhil/tts-amd/orpheus/ignis-orpheus-Q4_K_M-v11.gguf
 TEMPLATE """<custom_token_3>{{ .Prompt }}<|eot_id|>"""
 
 PARAMETER temperature 0.1
+# Pinned to ollama 0.24's implicit defaults: 0.40 dropped repeat_penalty to
+# 1.0, and Orpheus then loops or stops early (speak eval WER 0.06 -> 0.25).
+PARAMETER repeat_penalty 1.1
+PARAMETER repeat_last_n 64
+PARAMETER top_k 40
+PARAMETER top_p 0.9

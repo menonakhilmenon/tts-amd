@@ -382,14 +382,15 @@ def _llm_body(system, user, schema, temperature, num_predict, model, num_gpu):
         options["num_predict"] = num_predict
     if num_gpu is not None:
         options["num_gpu"] = num_gpu
-    messages = [{"role": "user", "content": user}]
-    if system:
-        messages.insert(0, {"role": "system", "content": system})
+    # /api/generate with the model's own template, not /api/chat: ollama
+    # 0.40's chat endpoint applies `format` in a way that flips Qwen's slot
+    # choices (route-elevated: "with full permissions" lands in `when`);
+    # generate with the same system/prompt and schema answers as 0.24 did.
     body = {
         "model": model,
         "stream": False,
         "options": options,
-        "messages": messages,
+        "prompt": user,
         # Per-request keep_alive: the server default may be short, which
         # cold-reloads models after every idle lull.
         "keep_alive": "24h",
@@ -398,6 +399,8 @@ def _llm_body(system, user, schema, temperature, num_predict, model, num_gpu):
         # before the first useful token.
         "think": False,
     }
+    if system:
+        body["system"] = system
     if schema:
         body["format"] = schema
     return body
@@ -409,10 +412,10 @@ def llm_smart(system, user, schema=None, temperature=0.0, timeout=60,
     body = _llm_body(system, user, schema, temperature, num_predict,
                      SMART_MODEL, SMART_NUM_GPU)
     req = urllib.request.Request(
-        OLLAMA + "/api/chat", data=json.dumps(body).encode(),
+        OLLAMA + "/api/generate", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())["message"]["content"]
+        return json.loads(r.read())["response"]
 
 
 def llm_smart_stream(system, user, temperature=0.6, timeout=90):
@@ -421,7 +424,7 @@ def llm_smart_stream(system, user, temperature=0.6, timeout=90):
                      SMART_MODEL, SMART_NUM_GPU)
     body["stream"] = True
     req = urllib.request.Request(
-        OLLAMA + "/api/chat", data=json.dumps(body).encode(),
+        OLLAMA + "/api/generate", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for line in r:
@@ -429,7 +432,7 @@ def llm_smart_stream(system, user, temperature=0.6, timeout=90):
                 d = json.loads(line)
             except ValueError:
                 continue
-            tok = d.get("message", {}).get("content", "")
+            tok = d.get("response", "")
             if tok:
                 yield tok
             if d.get("done"):
@@ -764,10 +767,13 @@ def clarify_parts(text, pending=None):
         'The same applies to references to knowledge you do not have ("the '
         'feature bob suggested at lunch", "the thing we discussed"): if '
         'neither the context nor the memory identifies it, you MUST ask '
-        'rather than pass the vague instruction through to an agent.\n'
+        'rather than pass the vague instruction through to an agent: "get '
+        'opencode to build what Sarah mentioned yesterday" -> {"question": '
+        '"What did Sarah mention?"}.\n'
         'The controller understands: status reports (the whole board, or one '
         'named project — "how is the blog going" is a status request about '
-        'the blog, not an ambiguous one), dispatching new tasks, '
+        'the blog, not an ambiguous one; "the work in tts amd" means the '
+        'project, not a task number), dispatching new tasks, '
         'follow-up instructions to a task, reading a task\'s reply, saying '
         'what files a task changed, undoing a task\'s changes, stopping '
         'tasks, reminders and timers, listing projects, voicemode on/off, '

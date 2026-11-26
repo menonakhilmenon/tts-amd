@@ -12,7 +12,7 @@ commands and env vars see [../docs/reference.md](../docs/reference.md).
 |---|---|
 | `ignis-orpheus-Q4_K_M-v11.gguf` | The live voice (~2.1 GB). `ignis-orpheus-F16-v11.gguf` (~6.6 GB) is its unquantized source. Both gitignored |
 | `Modelfile.ignis` | Registers the GGUF with Ollama as `ignis-orpheus` |
-| `speak.py` | Streaming synthesis: Ollama `/api/chat` → `<custom_token_N>` stream → SNAC → `paplay` (or `--output` WAV). `speak.py serve` is the SNAC daemon on `orpheus/.snac.sock` |
+| `speak.py` | Streaming synthesis: Ollama `/api/generate` (raw prompt, Orpheus framing in code) → `<custom_token_N>` stream → SNAC → `paplay` (or `--output` WAV). `speak.py serve` is the SNAC daemon on `orpheus/.snac.sock` |
 | `pronounce.py` | Rewrites text for the ear before it reaches Orpheus (`normalize`), and splits long text into generation-sized sentences (`split_sentences`) |
 | `run_orpheus.py` | Minimal non-streaming reference: text → tokens → WAV, no daemon |
 | `transcribe.py` | The STT daemon (faster-whisper `small` on CPU int8, `orpheus/.stt.sock`) |

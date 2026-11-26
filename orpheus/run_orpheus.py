@@ -47,10 +47,12 @@ def generate_tokens(text: str, voice: str, ollama_url: str, model: str = "ignis-
 
     prompt = text if voice == "ignis" else f"{voice}: {text}"
 
-    url = f"{ollama_url}/api/chat"
+    # Raw with the Orpheus framing: see orpheus_tokens in speak.py.
+    url = f"{ollama_url}/api/generate"
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "prompt": f"<custom_token_3>{prompt}<|eot_id|>",
+        "raw": True,
         "stream": True,
     }
 
@@ -69,10 +71,9 @@ def generate_tokens(text: str, voice: str, ollama_url: str, model: str = "ignis-
                 continue
 
             content = ""
-            if "message" in chunk and "content" in chunk["message"]:
-                content = chunk["message"]["content"]
-            elif chunk.get("done"):
+            if chunk.get("done"):
                 break
+            content = chunk.get("response", "")
 
             for match in TOKEN_RE.finditer(content):
                 token_id = int(match.group(1)) + TOKEN_BASE
