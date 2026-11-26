@@ -859,8 +859,40 @@ def clarify(text, pending=None):
         if parsed and parsed.get("question"):
             return {"question": str(parsed["question"])[:300]}
         if parsed and parsed.get("command"):
-            return {"command": str(parsed["command"])}
+            return {"command": _pin_pronoun_to_focus(
+                text, str(parsed["command"]))}
     return {"command": text}
+
+
+_PRONOUN = re.compile(r"\b(him|her|it|them|that task|this task|the task)\b",
+                      re.I)
+_TASK_N = re.compile(r"\btask (\d+)\b", re.I)
+
+
+def _pin_pronoun_to_focus(said, command):
+    """The focused task is what "it"/"him" means (AGENTS.md). If the user
+    named a task only by pronoun and the clarifier resolved it to a
+    DIFFERENT task, put the focused one back: a relay to the wrong agent is
+    the costliest mistake this layer can make, and the model alone does not
+    hold the rule (granite4.2:8b broke it 2/2 on the eval)."""
+    foc = get_focus()
+    if foc is None or not _PRONOUN.search(said):
+        return command
+    words = norm(said)
+    # A number only counts after "task"/"number": WORD_NUMS maps "to",
+    # "too" and "for" to digits for STT's sake.
+    numbered = any(w.isdigit() for w in words) or any(
+        a in ("task", "number", "job") and b in WORD_NUMS
+        for a, b in zip(words, words[1:]))
+    if numbered or any((j.get("name") or "").lower() in words
+                       for j in load_jobs()):
+        return command  # the user named a task themselves
+    named = {int(n) for n in _TASK_N.findall(command)}
+    if len(named) != 1 or foc in named:
+        return command
+    log("clarify: pronoun resolved to task %d, focus is %d — using focus"
+        % (named.pop(), foc))
+    return _TASK_N.sub("task %d" % foc, command)
 
 
 def load_clarify_pending():

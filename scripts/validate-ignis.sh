@@ -1244,6 +1244,27 @@ PYEOF
 )"
 if [ "$R" = "ok" ]; then ok "docs-name-every-verb-and-op"; else bad "docs-name-every-verb-and-op" "$R"; fi
 
+# A pronoun means the focused task (AGENTS.md). The clarifier's model may
+# resolve it elsewhere; _pin_pronoun_to_focus puts the focus back unless the
+# user named a task themselves ("too"/"to"/"for" are not task numbers).
+R="$(python3 - "$CTL" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ctl", sys.argv[1])
+ctl = importlib.util.module_from_spec(spec); spec.loader.exec_module(ctl)
+ctl.get_focus = lambda *a, **k: 4
+ctl.load_jobs = lambda: [{"id": 3, "name": "Rydia"}, {"id": 4, "name": "Locke"}]
+ctl.log = lambda *a: None
+cases = [("Tell him to run the linter too.", "Tell task 3 to run the linter too.", "Tell task 4 to run the linter too."),
+         ("tell task three to stop it", "tell task 3 to stop", "tell task 3 to stop"),
+         ("what did Rydia say about it", "what did task 3 say", "what did task 3 say"),
+         ("how is it going", "status report", "status report")]
+bad = [(s, ctl._pin_pronoun_to_focus(s, c)) for s, c, want in cases
+       if ctl._pin_pronoun_to_focus(s, c) != want]
+print("ok" if not bad else bad)
+PYEOF
+)"
+[ "$R" = "ok" ] && ok "clarify-pronoun-pins-focus" || bad "clarify-pronoun-pins-focus" "$R"
+
 say "Clarification layer (GLM turbo, cloud)"
 R="$(python3 "$CTL" clarify "status report" 2>/dev/null)"
 if jq -e '.command' <<<"$R" >/dev/null 2>&1 && ! jq -e '.question' <<<"$R" >/dev/null 2>&1; then
