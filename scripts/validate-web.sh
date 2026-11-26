@@ -31,7 +31,7 @@
 #     concurrent churn there wedged this pipeline in D-state on 2026-07-17).
 set -uo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 VENV_PY="${REPO_DIR}/.venv/bin/python"
 WEB_EVAL="${REPO_DIR}/scripts/web-eval.py"
 SERVER="${REPO_DIR}/scripts/ignis-web.py"

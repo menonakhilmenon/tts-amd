@@ -27,7 +27,7 @@
 # on/off, "be quiet", and general chat.
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 CTL="${REPO_DIR}/scripts/ignis-ctl.py"
 
 case "${1:-}" in

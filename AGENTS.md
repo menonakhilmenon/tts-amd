@@ -110,6 +110,7 @@ task 42; the op executes; `phrase()` says what happened:
 | You say | It does |
 |---|---|
 | "status report" / "what's everyone doing" | Spoken summary of running tasks, sessions awaiting input, recent replies |
+| "how is the X work going" / "anything running in X" | The same report, **narrowed to one project**. A name it does not know is refused rather than widened back to the whole board |
 | "have claude fix the tests in tts amd" | Dispatches a background `claude -p` job in that project |
 | "start an opencode task in X to ..." | Same via `opencode run` |
 | "tell task two to also update the docs" | Follow-up on that job's session |
@@ -138,6 +139,16 @@ A dispatch that names NO project asks "Which project is that for?"
 instead of silently defaulting to tts-amd (2026-07-20: three other-repo
 tasks failed here and one agent invented a whole feature in the repo
 root). `IGNIS_DISPATCH_DEFAULT=<project>` restores the old default.
+
+**Every half-said command is one question, and the question remembers**
+(2026-08-15). A missing instruction, a missing project, a missing relay
+target, a reminder with no time — each is answered with a single question that
+carries what Ignis already knew into the clarify-pending merge, so the answer
+COMPLETES the command instead of starting a new one. It was not so until that
+morning: a dispatch missing its instruction refused outright and remembered
+nothing, so naming the project, then being asked for the instruction, then
+answering, produced the same sentence three times over. `plan` prints what a
+question would remember, which is how a forgetful one is caught now.
 **Confirming a pending elevation or undo is button-only** (2026-08-07).
 Voice cannot do it at any confidence: `do_confirm()` refuses spoken
 confirmation and leaves the armed record intact, and a click redeems by
@@ -190,7 +201,16 @@ Infrastructure:
   no sentence is composed for the server to re-parse — and the destructive direction
   is confirmed, bound to the op AND its arguments. A folded row offers nothing (it can
   name none of the sessions it stands for) and a private row offers only its own
-  privacy. Contract: `docs/web-protocol.md` §3.1-3.5. Three
+  privacy. **The board is a hierarchy, and there is a map** (2026-08-14): rows hang
+  under the project they work in, and a dispatched task's own session hangs under the
+  task — the snapshot now carries that edge (`job.session_id` / `session.job`), where
+  before one agent appeared twice, as a task row near the top and an unrelated-looking
+  session row further down. The left column gained an **Agent map** tab beside the
+  transcript: the same facts as a graph — Ignis, his projects, the tasks he dispatched,
+  and the session each one runs as — drawn by hand into SVG (no build step, no
+  dependencies), where a node click carries the same exact identity a row click does.
+  Both views render one derived model, so they cannot disagree.
+  Contract: `docs/web-protocol.md` §3.1-3.6. Three
   documented gaps: a demoted (observer) tab in a multi-tab session has no UI state for it;
   a reminder/announcement with no tab open is dropped, not queued; VRAM is not freed on
   last-tab-close. Full contract: `docs/web-protocol.md`. Rationale and design decisions:
@@ -247,21 +267,19 @@ Infrastructure:
   behind validation gates, `ignis-ctl.py ack "<text>"`) remains for
   dispatch confirmations composed in the reply itself. llama3.2:3b
   remains banned here — it inverted meanings.
-- **Greeting reflex & mid-wait murmur** (spoken rhythm): greetings, thanks
+- **Greeting reflex** (spoken rhythm): greetings, thanks
   and "how are you" match `GREETING` and get a template reflex spoken in
   under a second — time-of-day aware, never an LLM; the composed GLM
   continuation queues behind it on the speech lock and is told not to
-  re-greet. Bare "thank you" is reflex-only (0.03s, no cloud). Any reply
-  still cooking ~6s in gets a spoken murmur ("Bear with me a moment"), a
-  second one at ~20s — neutral fillers only, no progress claims and no
-  blaming the cloud (both aged badly); a marker file cleared just before
-  the real reply speaks silences the watchdog (`IGNIS_MURMUR_DELAYS`
-  overrides timing in tests).
+  re-greet. Bare "thank you" is reflex-only (0.03s, no cloud). The
+  mid-wait murmur ("Bear with me a moment" spoken into a slow reply's
+  silence, `IGNIS_MURMUR_DELAYS`) was removed 2026-11-26 at the user's
+  request: a slow reply is now silent until it is ready.
 - **Barge-in**: starting to talk interrupts him. Every `listen` recording
   start runs `scripts/hush.sh`, which kills the active utterance (paplay +
   its `speak.py --text` driver — never the SNAC daemon) and bumps
   `.voice/speak-epoch`. Everything queued on the speech lock or still
-  composing (agentspeak enqueue, ignis-ctl replies, acks, murmurs)
+  composing (agentspeak enqueue, ignis-ctl replies, acks)
   captured the old epoch and discards itself instead of speaking — a
   reply to a conversation the user moved past never plays over their new
   recording (text is still logged/answerable). "Be quiet" uses the same
@@ -474,7 +492,11 @@ Infrastructure:
   sink-input to 30% while Ignis speaks (`agentspeak`) or the mic records
   (`listen`, hands-free conversations). Refcounted + flock'd so nested
   speech inside a conversation works; state >5 min old is treated as a
-  leak and self-heals. paplay (Ignis's own voice) is never ducked.
+  leak and self-heals. paplay (Ignis's own voice) is never ducked, and
+  since 2026-11-26 neither is any browser (`DUCK_EXCLUDE_RE`): on the web
+  path the tab IS his voice, and ducking it made him "quiet while talking,
+  then real loud at the end" (duck lifted when the last slice was sent,
+  ~150 ms before it played; Chromium was found persisted at 0.3³).
 - **Phone notify**: `scripts/notify-phone.sh "<title>" "<msg>"` — KDE
   Connect ping first, ntfy fallback (topic in
   `~/.config/voicemode/ntfy-topic`), silent no-op when neither is set up.
@@ -568,7 +590,7 @@ This repo runs inside an Ubuntu 22.04 distrobox container named `tts-amd`.
 ./scripts/dbox.sh rebuild   # Destroy & recreate from scratch
 ```
 
-- **Container:** ubuntu:22.04, bind-mounted at `/var/mnt/hdd/tts-amd`
+- **Container:** ubuntu:22.04, bind-mounted at `/home/akhil/tts-amd`
 - Edit `scripts/init-container.sh` to add system packages, then `./scripts/dbox.sh rebuild`
 
 ## First-Time Setup
@@ -584,7 +606,7 @@ This repo runs inside an Ubuntu 22.04 distrobox container named `tts-amd`.
 ./scripts/ollama.sh fix-torch
 
 # 4. Install SNAC in the venv
-./scripts/dbox.sh run "/var/mnt/hdd/tts-amd/.venv/bin/python -m pip install snac"
+./scripts/dbox.sh run "/home/akhil/tts-amd/.venv/bin/python -m pip install snac"
 
 # 5. Create the ignis-orpheus model in Ollama
 ./scripts/ollama.sh start-ollama
@@ -608,7 +630,7 @@ OLLAMA_HOST=localhost:8000 ollama pull \
 ./speak "Hello world!"
 
 # Alternative: batch generation to WAV
-./scripts/dbox.sh run "cd /var/mnt/hdd/tts-amd && .venv/bin/python orpheus/run_orpheus.py \
+./scripts/dbox.sh run "cd /home/akhil/tts-amd && .venv/bin/python orpheus/run_orpheus.py \
     --text 'Hello world!' --voice ignis --output output.wav"
 ```
 
@@ -667,7 +689,7 @@ curl -s localhost:8787/healthz              # {"ok":true,"sessions":N,"speaking"
 | `scripts/ignis_segment.py` | VAD hysteresis segmenter shared by the browser server, extracted from `ignis-handsfree.py` |
 | `scripts/ignis_agents.py` | The one reader for the job + registry records, and the page's agent-overview snapshot (import it, never copy it) |
 | `scripts/install-web-service.sh` | Installs `ignis-web.service` — run by `install.sh`'s service stage |
-| `web/index.html`, `web/app.js`, `web/worklet-*.js` | The browser page: transcript log, PTT/open-mic, confirm buttons, agent overview |
+| `web/index.html`, `web/app.js`, `web/worklet-*.js` | The browser page: transcript log, PTT/open-mic, confirm buttons, agent overview, agent map |
 | `docs/web-migration.md`, `docs/web-protocol.md` | Rationale/design decisions and the full interface contract for the browser front-end |
 | `opencode-plugin/voice.js` | OpenCode plugin: speak completed replies |
 | `scripts/llm.sh` | Shared one-shot LLM helper (persistent OpenCode server) |
@@ -675,6 +697,9 @@ curl -s localhost:8787/healthz              # {"ok":true,"sessions":N,"speaking"
 | `scripts/claude-notification-hook.sh` | Claude Code Notification hook → agentspeak |
 | `scripts/install-voice.sh` | Idempotent installer for hooks/plugin/hotkey/ydotoold |
 | `scripts/validate-voice.sh` | Automated end-to-end validation |
+| `scripts/ignis-listen-eval.py` | Generated-audio eval of the ear+brain: piper voices → STT → real `handle()` (clarify/route/bind, nothing executed) → asserted op. Scenarios in `scripts/ignis_eval_scenarios.py`; add one for every live misroute |
+| `scripts/ignis-speak-eval.py` | Generated-audio eval of the mouth: live SNAC daemon → Whisper judge (WER, missed vocab) + loudness envelope + latency |
+| `orpheus/pronounce.py` | TTS text normalisation (tts-amd → "TTS AMD", Qwen → "Kwen", paths, markdown); every entry chosen by `ignis-speak-eval.py --text` A/B |
 | `scripts/ollama.sh` | Manages the Ollama service |
 | `scripts/dbox.sh` | Manages the distrobox container |
 | `.venv/` | Python runtime (torch+ROCm, snac, faster-whisper) |

@@ -5,7 +5,7 @@
 OPENCODE_PORT="${OPENCODE_PORT:-4096}"
 OPENCODE_URL="http://localhost:${OPENCODE_PORT}"
 LLM_MODEL="${LLM_MODEL:-zai-coding-plan/glm-5.1}"
-OPENCODE_LOG="${OPENCODE_LOG:-/var/mnt/hdd/tts-amd/.opencode-serve.log}"
+OPENCODE_LOG="${OPENCODE_LOG:-/home/akhil/tts-amd/.opencode-serve.log}"
 
 ensure_opencode() {
     if curl -sf "${OPENCODE_URL}/global/health" >/dev/null 2>&1; then

@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/.venv/bin/python
+#!/home/akhil/tts-amd/.venv/bin/python
 """Classify every extracted FFXV voice wav by speaker (v11 dataset).
 
 Seeds per-character voiceprints from filename-marked lines (dedicated
@@ -16,7 +16,7 @@ import csv
 import torch
 import torchaudio
 
-BASE = "/var/mnt/hdd/tts-amd/orpheus/training_data_v11"
+BASE = "/home/akhil/tts-amd/orpheus/training_data_v11"
 WAV_DIR = os.path.join(BASE, "wav")
 MANIFEST = os.path.join(BASE, "decode_manifest.tsv")
 OUT = os.path.join(BASE, "speaker_scores.tsv")

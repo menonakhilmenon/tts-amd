@@ -4,11 +4,11 @@ import csv
 import shutil
 import subprocess
 
-METADATA_PATH = "/var/mnt/hdd/tts-amd/orpheus/training_data_v8/final_clean/metadata.csv"
-WAV_DIR = "/var/mnt/hdd/tts-amd/orpheus/training_data_v8/final_clean"
-REVIEW_CSV = "/var/mnt/hdd/tts-amd/orpheus/training_data_v8/manual_review.csv"
-FINAL_DIR = "/var/mnt/hdd/tts-amd/orpheus/training_data_v8/final_reviewed"
-FINAL_CSV = "/var/mnt/hdd/tts-amd/orpheus/training_data_v8/final_reviewed/metadata.csv"
+METADATA_PATH = "/home/akhil/tts-amd/orpheus/training_data_v8/final_clean/metadata.csv"
+WAV_DIR = "/home/akhil/tts-amd/orpheus/training_data_v8/final_clean"
+REVIEW_CSV = "/home/akhil/tts-amd/orpheus/training_data_v8/manual_review.csv"
+FINAL_DIR = "/home/akhil/tts-amd/orpheus/training_data_v8/final_reviewed"
+FINAL_CSV = "/home/akhil/tts-amd/orpheus/training_data_v8/final_reviewed/metadata.csv"
 
 
 def _find_player():

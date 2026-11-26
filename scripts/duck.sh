@@ -4,19 +4,29 @@
 # conversation nests) and self-healing: state older than 5 minutes is
 # treated as a leak from a killed process and re-initialized.
 #
-# Our own playback (paplay — Ignis's voice and acks) is never ducked.
+# Our own playback is never ducked: paplay (the local path) AND any web
+# browser — since the browser front-end (2026-08-07) Ignis's voice IS a
+# browser sink-input, and ducking it is what made him "quiet while talking,
+# then real loud towards the end" (2026-11-26): `on` dropped the tab to 30%
+# (cubic: ~-31 dB) while he spoke, and the web server's `off` lands when the
+# last slice is SENT, ~150 ms before the tail is played. A video in another
+# tab no longer ducks; that is the price. DUCK_EXCLUDE_RE='' restores the old
+# behaviour for a paplay-only machine.
 set -uo pipefail
 
-VOICE_DIR="/var/mnt/hdd/tts-amd/.voice"
+VOICE_DIR="/home/akhil/tts-amd/.voice"
 STATE="${VOICE_DIR}/duck-state"      # lines: <sink-input-id> <volume-pct>
 COUNT="${VOICE_DIR}/duck-count"
 LOCK="${VOICE_DIR}/duck.lock"
 DUCK_PCT="${DUCK_PCT:-30}"
 DUCK_EXCLUDE="${DUCK_EXCLUDE:-paplay}"
+DUCK_EXCLUDE_RE="${DUCK_EXCLUDE_RE-firefox|chrom|brave|vivaldi|msedge|microsoft edge|opera|librewolf|zen|epiphany|webkit}"
 mkdir -p "$VOICE_DIR"
 
 list_streams() {
-    # -> "<id> <app> <pct>" per sink-input. NOTE: in `pactl list` output
+    # -> "<id> <pct> <app>" per sink-input — app LAST, because names carry
+    # spaces ("Google Chrome") and `read id pct app` keeps the rest intact.
+    # NOTE: in `pactl list` output
     # the Volume line comes BEFORE application.name, so emit on the name
     # line, not the volume line.
     pactl list sink-inputs 2>/dev/null | awk '
@@ -27,9 +37,19 @@ list_streams() {
         }
         /application\.name = / {
             app = $0; sub(/.*= "/, "", app); sub(/"$/, "", app)
-            if (id != "" && vol != "") print id, app, vol
+            if (id != "" && vol != "") print id, vol, app
             id = ""
         }'
+}
+
+excluded() {
+    [ "$1" = "$DUCK_EXCLUDE" ] && return 0
+    [ -n "$DUCK_EXCLUDE_RE" ] || return 1
+    local rc=1
+    shopt -s nocasematch
+    [[ "$1" =~ $DUCK_EXCLUDE_RE ]] && rc=0
+    shopt -u nocasematch
+    return $rc
 }
 
 do_on() {
@@ -43,8 +63,15 @@ do_on() {
     fi
     if [ "$n" -eq 0 ]; then
         : > "$STATE"
-        while read -r id app pct; do
-            [ "$app" = "$DUCK_EXCLUDE" ] && continue
+        while read -r id pct app; do
+            if excluded "$app"; then
+                # Heal a browser left at EXACTLY the duck level: that is a
+                # leaked duck stream-restore persisted (Chromium was found at
+                # 0.027 = 0.3^3 on 2026-11-26), not a level anyone chose.
+                [ "$pct" = "$DUCK_PCT" ] \
+                    && pactl set-sink-input-volume "$id" "100%" 2>/dev/null
+                continue
+            fi
             [ "$pct" -le "$DUCK_PCT" ] && continue
             echo "$id $pct" >> "$STATE"
             pactl set-sink-input-volume "$id" "${DUCK_PCT}%" 2>/dev/null || true
@@ -69,7 +96,7 @@ do_reset() {
     # long after any duck). Any stream at exactly DUCK_PCT did not
     # choose that volume; deliberate user levels survive untouched.
     do_restore
-    while read -r id app pct; do
+    while read -r id pct app; do
         [ "$pct" = "$DUCK_PCT" ] \
             && pactl set-sink-input-volume "$id" "100%" 2>/dev/null
     done < <(list_streams)

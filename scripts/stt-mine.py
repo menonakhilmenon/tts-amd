@@ -26,7 +26,7 @@ import sys
 import time
 from collections import Counter
 
-REPO = "/var/mnt/hdd/tts-amd"
+REPO = "/home/akhil/tts-amd"
 HISTORY = os.path.join(REPO, ".voice", "stt-history.jsonl")
 PROJECTS = os.path.expanduser("~/.config/voicemode/projects")
 

@@ -56,7 +56,7 @@ import wave
 
 import numpy as np
 
-REPO = "/var/mnt/hdd/tts-amd"
+REPO = "/home/akhil/tts-amd"
 VOICE = os.path.join(REPO, ".voice")
 LOCK = os.path.join(VOICE, "speak.lock")
 STT_SOCK = os.path.join(REPO, "orpheus", ".stt.sock")

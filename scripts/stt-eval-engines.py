@@ -19,7 +19,7 @@ import sys
 import time
 from collections import Counter
 
-REPO = os.environ.get("IGNIS_REPO", "/var/mnt/hdd/tts-amd")
+REPO = os.environ.get("IGNIS_REPO", "/home/akhil/tts-amd")
 CLIP_DIR = os.path.join(REPO, ".voice", "stt-eval")
 MODELS_DIR = os.path.join(REPO, "models", "stt")
 

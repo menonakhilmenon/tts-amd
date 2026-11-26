@@ -83,7 +83,7 @@ from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse,
                                Response)
 
-REPO = "/var/mnt/hdd/tts-amd"
+REPO = "/home/akhil/tts-amd"
 sys.path.insert(0, os.path.join(REPO, "orpheus"))
 sys.path.insert(0, os.path.join(REPO, "scripts"))
 from ipc import sock_recv_json, sock_send_json  # noqa: E402
@@ -384,7 +384,7 @@ def _snac_daemon_pids():
         sh   /usr/bin/distrobox enter tts-amd -- sh -c cd … speak.py serve
         podman exec … sh -c cd … speak.py serve
         sh -c cd … && .venv/bin/python orpheus/speak.py serve
-        .venv/bin/python /var/mnt/hdd/tts-amd/orpheus/speak.py serve   <-- this
+        .venv/bin/python /home/akhil/tts-amd/orpheus/speak.py serve   <-- this
 
     — and only the last one holds any VRAM. Killing the wrappers would leave
     the torch process (and the GPU memory) exactly where it was.
@@ -529,6 +529,11 @@ STT_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
 SNAC_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snac")
 VAD_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vad")
 AUX_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aux")
+# duck.sh on/off get ONE worker of their own. On AUX_POOL (two workers, also
+# busy with SNAC cold starts) a short utterance's `off` could run before its
+# `on`: the refcount saw off-at-zero (a no-op), then on, and the duck stayed
+# down until the 5-minute self-heal — stream-restore then persisted it.
+DUCK_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="duck")
 # The command layer's own pool, and it is deliberately not AUX_POOL — which is
 # where row actions ran until Phase 3, and which can be sitting in a 90 s SNAC
 # cold start (`_ensure_snac_blocking`). A board refresh that queued behind the
@@ -984,9 +989,8 @@ class Utterance:
         self.queued_at = time.time()
 
     def expired(self):
-        # The --ttl semantics agentspeak had on the flock: acks and murmurs
-        # are only worth hearing NOW. One spoken "bear with me" landing 90s
-        # late is worse than silence. Real replies never set a TTL.
+        # The --ttl semantics agentspeak had on the flock: acks are only
+        # worth hearing NOW. One landing 90s late is worse than silence. Real replies never set a TTL.
         return bool(self.ttl) and (time.time() - self.queued_at) > self.ttl
 
 
@@ -1012,7 +1016,7 @@ async def speak_one(utt):
                              queue, hub.loop)
     # Fire-and-forget: duck.sh shells out to pactl and must not sit on the
     # event loop (and must not be awaited in a finally block — see below).
-    hub.loop.run_in_executor(AUX_POOL, _duck, "on")
+    hub.loop.run_in_executor(DUCK_POOL, _duck, "on")
     sent_s = 0.0
     t0 = None
     try:
@@ -1069,7 +1073,7 @@ async def speak_one(utt):
         call.abort()
         hub.snac = None
         hub.speaking = False
-        hub.loop.run_in_executor(AUX_POOL, _duck, "off")
+        hub.loop.run_in_executor(DUCK_POOL, _duck, "off")
         if completed:
             hub.broadcast({"t": "audio_end"})
         hub.state()

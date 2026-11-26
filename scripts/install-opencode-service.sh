@@ -8,7 +8,7 @@
 # Disable: systemctl --user disable --now opencode-server opencode-health.timer
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 PORT="${OPENCODE_PORT:-4096}"
 OPENCODE_BIN="$(command -v opencode)"
 [ -n "$OPENCODE_BIN" ] || { echo "opencode binary not found in PATH" >&2; exit 1; }

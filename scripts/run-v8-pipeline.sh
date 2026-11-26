@@ -3,8 +3,8 @@
 # assemble -> train). Follows the v7_2 pattern (see ignis_v8.md).
 # Run inside the container: ./scripts/dbox.sh run scripts/run-v8-pipeline.sh
 set -euo pipefail
-cd /var/mnt/hdd/tts-amd/orpheus
-V=/var/mnt/hdd/tts-amd/.venv/bin/python
+cd /home/akhil/tts-amd/orpheus
+V=/home/akhil/tts-amd/.venv/bin/python
 D=training_data_v8
 
 echo "=== Phase 2: generate synthetic audio (current model) ==="

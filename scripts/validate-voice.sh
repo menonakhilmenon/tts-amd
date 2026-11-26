@@ -10,7 +10,7 @@
 # once-mode, hotkey registration, and daemon health.
 set -uo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 VOICE_DIR="${REPO_DIR}/.voice"
 SCRATCH="$(mktemp -d)"
 QUICK=0

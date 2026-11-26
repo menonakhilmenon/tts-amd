@@ -12,7 +12,7 @@ set -uo pipefail
 PORT="${OPENCODE_PORT:-4096}"
 MAX_MS=2000
 MAX_AGE_H=24
-LOG="/var/mnt/hdd/tts-amd/.voice/opencode-health.log"
+LOG="/home/akhil/tts-amd/.voice/opencode-health.log"
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$1" >> "$LOG"; }
 
@@ -28,7 +28,7 @@ log() { printf '[%s] %s\n' "$(date '+%F %T')" "$1" >> "$LOG"; }
 # validate-ignis.sh now asserts both that this line says `maintain` and that
 # no record on disk is older than the cutoff, so a scheduler that silently
 # stops fails the suite instead of rotting for another three weeks.
-bash /var/mnt/hdd/tts-amd/scripts/agent-registry.sh maintain 2>/dev/null || true
+bash /home/akhil/tts-amd/scripts/agent-registry.sh maintain 2>/dev/null || true
 
 ms="$(curl -sf -o /dev/null -w '%{time_total}' --max-time 5 \
       "http://localhost:${PORT}/global/health" 2>/dev/null \

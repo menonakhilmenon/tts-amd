@@ -23,8 +23,8 @@ hand-maintained list that used to sit here drifted from the code in ten
 separate places: it advertised `stop-job <id>` for a verb that takes a FUZZY
 target and would stop the wrong task, and it omitted `diff`, `undo`,
 `parse-when`, `clarify`, `clarify-prompt`, `resolve`, `ack` and `murmur`
-entirely — along with `stop-job-id`, `focus-job` and `reminders`, three verbs
-Phase 5 has since deleted outright, superseded by `op job.stop`, `op
+(that last one since removed with the feature) entirely — along with
+`stop-job-id`, `focus-job` and `reminders`, three verbs Phase 5 has since deleted outright, superseded by `op job.stop`, `op
 job.focus` and `op reminder.list`/`op reminder.cancel`
 (docs/command-protocol.md §6, drift #1-#10). A list that cannot drift is the
 whole argument for having a registry at all, so this one is derived from the
@@ -72,7 +72,7 @@ import ignis_memory  # working/long-term/archival memory (see its docstring)
 import ignis_noise   # the one shared media/hallucination heuristic
 import ignis_ops     # the one shared home for MUTATION (see its docstring)
 
-REPO = "/var/mnt/hdd/tts-amd"
+REPO = "/home/akhil/tts-amd"
 VOICE = os.path.join(REPO, ".voice")
 # IGNIS_AGENTS_DIR redirects ALL mutable controller state (jobs, history,
 # focus, pending) — validation uses a throwaway dir so test commands can
@@ -337,14 +337,31 @@ def _router_prompt():
         "know which task the user means and are not being asked: copy their "
         "own words into \"target\".",
         "",
+        "\"instruction\" is the WORK, never the request for it. If the user "
+        "asks for a task without saying what it should do (\"spin up a new "
+        "task\", \"create one for the blog\"), leave \"instruction\" out "
+        "entirely — the controller will ask. Never copy the words that ask "
+        "for a task into the instruction: they would be handed to a real "
+        "agent as its entire brief.",
+        "",
         "Examples:",
         '"what are you all working on" -> {"op":"status.facts"}',
+        '"how is the blog work going" -> {"op":"status.facts","project":"blog"}',
+        '"is anything running in tts amd" -> {"op":"status.facts","project":"tts amd"}',
         '"have claude add unit tests in the blog project" -> {"op":"job.dispatch","agent":"claude","project":"blog","instruction":"add unit tests"}',
+        '"spin up a new task in the blog project" -> {"op":"job.dispatch","project":"blog"}',
         '"start an open code task in tts amd to clean up the readme" -> {"op":"job.dispatch","agent":"opencode","project":"tts amd","instruction":"clean up the readme"}',
         '"have claude rebase the blog repo with full permissions" -> {"op":"job.dispatch","agent":"claude","project":"blog","instruction":"rebase the repo","elevated":true}',
         '"tell task two to also update the docs" -> {"op":"job.send","target":"task two","instruction":"also update the docs"}',
         '"tell the claude session in tts amd to run the tests" -> {"op":"session.send","target":"the claude session in tts amd","instruction":"run the tests"}',
         '"what did the claude task say" -> {"op":"job.read","target":"claude"}',
+        # Tasks are called by Final Fantasy codenames, and a codename IS a
+        # target — without these the router (which never sees the task list)
+        # read "what did Locke say" as chat whenever a clean transcript skipped
+        # the clarifier (listen eval, 2026-11-26).
+        '"what did Prompto say" -> {"op":"job.read","target":"Prompto"}',
+        '"what about Gladiolus" -> {"op":"job.read","target":"Gladiolus"}',
+        '"stop Prompto" -> {"op":"job.stop","target":"Prompto"}',
         '"what did task three change" -> {"op":"job.diff","target":"task three"}',
         '"what files did the opencode task touch" -> {"op":"job.diff","target":"opencode"}',
         '"undo what task two did" -> {"op":"job.undo","target":"task two"}',
@@ -365,6 +382,9 @@ def _router_prompt():
         '"good morning ignis" -> {"op":"chat","text":"good morning ignis"}',
         '"do you remember the qwen branch from yesterday" -> {"op":"chat","text":"do you remember the qwen branch from yesterday"}',
         '"what happened last week with the blog project" -> {"op":"chat","text":"what happened last week with the blog project"}',
+        # Remarks about Ignis himself are conversation, not controls: "spell
+        # it out rather than say titsund" was bound to voicemode OFF live.
+        '"you are pronouncing the project name wrong, spell it out" -> {"op":"chat","text":"you are pronouncing the project name wrong, spell it out"}',
         "",
     ]
     return "\n".join(lines)
@@ -708,37 +728,6 @@ def gen_ack(text):
     return base
 
 
-# Neutral fillers only: no progress claims ("nearly there" before routing
-# even finished read as nonsense) and no blaming the cloud/models — with
-# the local-first brain the wait is usually a model load, and the excuse
-# aged badly (user feedback 2026-07-17).
-MURMUR_LINES = [
-    ["Bear with me a moment.",
-     "One moment, if you please.",
-     "Just a moment."],
-    ["Still working on it — a moment longer.",
-     "Apologies — this is taking longer than it ought to."],
-]
-
-
-def murmur_watch(marker):
-    """Speak a brief mid-wait murmur if the marker still exists after each
-    delay — long dead air after the ack reads as a hang, not a pause.
-    handle() removes the marker just before the real reply speaks; a
-    barge-in (epoch bump) silences the watchdog too."""
-    epoch0 = speak_epoch()
-    # 6s: local paths answer in 2-5s, so the first murmur only speaks when
-    # something is genuinely slow (model load, cloud fallback).
-    delays = os.environ.get("IGNIS_MURMUR_DELAYS", "6,14")
-    for i, d in enumerate(float(x) for x in delays.split(",") if x):
-        time.sleep(d)
-        if not os.path.isfile(marker) or speak_epoch() != epoch0:
-            return
-        line = random.choice(MURMUR_LINES[min(i, len(MURMUR_LINES) - 1)])
-        speak(line, ttl=15)
-        print(line)
-
-
 def greeting_reflex(text):
     """Sub-second reply to a greeting — a human answers 'hello' immediately,
     not after a cloud round-trip. Template only; never an LLM."""
@@ -926,9 +915,13 @@ def clarify_parts(text, pending=None):
         'feature bob suggested at lunch", "the thing we discussed"): if '
         'neither the context nor the memory identifies it, you MUST ask '
         'rather than pass the vague instruction through to an agent.\n'
-        'The controller understands: status reports, dispatching new tasks, '
-        'follow-up instructions to a task, reading a task\'s reply, stopping '
-        'tasks, listing projects, voicemode on/off. When the user\'s intent '
+        'The controller understands: status reports (the whole board, or one '
+        'named project — "how is the blog going" is a status request about '
+        'the blog, not an ambiguous one), dispatching new tasks, '
+        'follow-up instructions to a task, reading a task\'s reply, saying '
+        'what files a task changed, undoing a task\'s changes, stopping '
+        'tasks, reminders and timers, listing projects, voicemode on/off, '
+        'and "be quiet". When the user\'s intent '
         'clearly maps to one of these, phrase the command that way (e.g. '
         '"I don\'t need the clock feature" while a clock task exists -> '
         '{"command": "stop the clock task"}; "tell the clock session it '
@@ -940,6 +933,33 @@ def clarify_parts(text, pending=None):
         'Example with focus on task 11: "tell him to also add unit tests" -> '
         '{"command": "tell task 11 to also add unit tests"}; "what did it '
         'say" -> {"command": "what did task 11 say"}.\n'
+        'AGENTS ARE NOT TASKS. "claude" and "opencode" name the KIND of agent, '
+        'never an existing task: "have claude fix X", "get opencode to do Y", '
+        '"spin up an agent to Z" ask for a NEW task, even while a claude task '
+        'is already running in that project. Keep the agent word; never '
+        'rewrite it into a task number. Only a codename, a task number, or a '
+        'pronoun/vague reference ("it", "him", "that task") points at an '
+        'existing task.\n'
+        'KEEP THE USER\'S VERB. Repair words, never change what is being '
+        'asked: "what did task 4 change" asks for its file changes and stays '
+        '"change" — it is NOT "what did task 4 say"; "stop X" is not "read '
+        'X"; a question is not an instruction. If the verb itself is garbled, '
+        'repair it by SOUND ("thop task 3" -> "stop task 3", "reed" -> '
+        '"read") or ask — never substitute a different command for it.\n'
+        'CORRECTIONS. "It\'s not X, it\'s Y", "I meant Y", "no, Y" fixes a word '
+        'Ignis or a task got wrong. If X (or a near-homophone) appears in an '
+        'instruction a task was recently given, the command is a follow-up '
+        'to THAT task carrying the correction — e.g. task 11 was told to '
+        'replace "the CRAN model" and the user says "it\'s not cran, it\'s '
+        'Qwen" -> {"command": "tell task 11: correction — it is the Qwen '
+        'model, not CRAN"}. A correction NEVER dispatches a new task and '
+        'never becomes a read. If X names a task, it re-targets the last '
+        'command to Y instead.\n'
+        'REMARKS TO IGNIS. Anything said to Ignis about Ignis himself — his '
+        'pronunciation ("you keep saying that wrong", "spell it out, it\'s '
+        'tts-amd"), his manner, his mistakes — is conversation: pass it '
+        'through unchanged as the command. It is NEVER noise (it is plainly '
+        'addressed to you) and NEVER a control like voicemode or stop.\n'
         'GROUNDING RULE: the command must be grounded in what the user JUST '
         'said. History repairs words and resolves references — it must NEVER '
         'be the source of a new instruction. A bare acknowledgment ("yes", '
@@ -948,7 +968,14 @@ def clarify_parts(text, pending=None):
     if pending:
         parts.append("You previously asked: %s\nAbout the command: %s\n"
                      "The user's answer follows — produce the final combined "
-                     "command." % (pending["question"], pending["original"]))
+                     "command: the original request WITH the answer folded "
+                     "in. Never output the answer on its own — answering "
+                     "\"the blog\" to \"which project?\" for \"have claude "
+                     "add tests\" gives \"have claude add tests in the "
+                     "blog\", not \"the blog\". If the answer fills a "
+                     "different gap than the one asked about, still keep "
+                     "the original request in the command."
+                     % (pending["question"], pending["original"]))
     parts.append('Voice text: "%s"' % text)
     return parts
 
@@ -1079,8 +1106,8 @@ def speak_epoch():
 def speak(text, summarize=False, ttl=None):
     """Speak as Ignis. summarize=True routes long agent output through the
     agentspeak condenser; otherwise the text is spoken verbatim. ttl:
-    filler (acks, murmurs) that waits longer than this on the speech
-    lock is dropped — 90s-late 'bear with me' is worse than silence."""
+    filler (acks) that waits longer than this on the speech lock is
+    dropped — a 90s-late ack is worse than silence."""
     if os.environ.get("IGNIS_NO_SPEAK"):
         log("(no-speak) %s" % text[:120])
         return
@@ -1110,6 +1137,21 @@ def load_registry():
 
 def load_jobs():
     return ignis_agents.load_jobs(JOBS_DIR)
+
+
+def _same_words(a, b):
+    norm = lambda s: re.sub(r"[^a-z0-9]+", " ", s.lower()).split()  # noqa
+    return norm(a) == norm(b)
+
+
+def names_a_task(text):
+    """True if the utterance names a task on record by its codename."""
+    low = text.lower()
+    for j in load_jobs():
+        name = (j.get("name") or "").lower()
+        if name and re.search(r"\b%s\b" % re.escape(name), low):
+            return True
+    return False
 
 
 # Job records are read here and written in ignis_ops — the same split
@@ -1342,10 +1384,35 @@ def _ask(question, spoken, remember=None):
 
 
 def _bind_nothing(spoken):
-    """status.facts, projects.list, reminder.list, speech.cancel — the ops
-    with no arguments at all. Nothing to resolve, and the binder exists so
-    that `_BINDERS` covers the catalogue rather than nearly covering it."""
+    """projects.list, reminder.list, speech.cancel — the ops with no
+    arguments at all. Nothing to resolve, and the binder exists so that
+    `_BINDERS` covers the catalogue rather than nearly covering it."""
     return _bound(spoken["op"], {}, spoken)
+
+
+def _bind_status(spoken):
+    """status.facts — the whole board, or one project's corner of it.
+
+    "How is the live-animation work going?" is a status request that names
+    its own subject, and until 2026-08-15 there was nowhere to put the
+    subject: the op took no arguments, so the clarifier turned a perfectly
+    clear question into "which task or session are you referring to?" A
+    spoken project name resolves HERE, to the directory the op filters on,
+    because a name is speech and a directory is an identity (§5.3).
+
+    An unknown name is refused rather than widened to the whole board: "no
+    tasks in florb" and "no tasks at all" are different answers, and quietly
+    giving the second to a user who asked the first is how a status report
+    stops being trustworthy."""
+    where = (spoken.get("project") or "").strip()
+    if not where:
+        return _bound("status.facts", {}, spoken)
+    proj = resolve_project(where)
+    if proj is None:
+        return _refuse("status.facts", "unknown_project", spoken,
+                       project=where)
+    name, d = proj
+    return _bound("status.facts", {"project_dir": d}, spoken, project=name)
 
 
 def _bind_job_target(spoken):
@@ -1362,6 +1429,31 @@ def _bind_job_target(spoken):
     return _bound(spoken["op"], {"job_id": job["id"]}, spoken, job=job)
 
 
+# The words that ask for a task WITHOUT describing one. "Spin up a new task in
+# live-animation" is a request to create, not an instruction to carry out, and
+# the router hands it over as `instruction: "spin up a new task"` — which
+# would start a real agent on a real repo with nothing to do but interpret its
+# own summons. An empty instruction was already a question (§4.4); this is the
+# same hole with words in it.
+#
+# The test is ALL words, never any: one word outside this set is a task ("add
+# a new task runner", "start the server", "make a build script"), so a real
+# instruction cannot be swallowed by it. Dispatch only — a vacuous relay
+# wastes a turn, a vacuous dispatch spawns an agent.
+_EMPTY_DISPATCH = frozenset((
+    "a", "an", "the", "another", "one", "new", "some", "please", "for", "me",
+    "us", "in", "on", "to", "up", "off", "start", "starting", "spin", "kick",
+    "fire", "get", "going", "create", "make", "open", "begin", "set", "run",
+    "do", "task", "tasks", "job", "jobs", "agent", "session", "thing",
+    "something", "anything", "work", "working", "here", "there", "now"))
+
+
+def _says_nothing(instruction):
+    """Whether an instruction describes no work at all."""
+    words = norm(instruction)
+    return bool(words) and all(w in _EMPTY_DISPATCH for w in words)
+
+
 def _bind_dispatch(spoken):
     """job.dispatch — and the one question this layer is required to ask.
 
@@ -1371,25 +1463,40 @@ def _bind_dispatch(spoken):
     mismatch. The op answers a missing project with `project_required`;
     turning that into a question — and honouring IGNIS_DISPATCH_DEFAULT,
     which is a resolution POLICY and not a fact — is bind()'s
-    (docs/command-protocol.md §5.2)."""
-    instruction = (spoken.get("instruction") or "").strip()
-    if not instruction:
-        return _refuse("job.dispatch", "no_instruction", spoken)
+    (docs/command-protocol.md §5.2).
+
+    A MISSING INSTRUCTION IS THE SAME KIND OF MISS, and until 2026-08-15 it
+    was not treated like one: the project branch asked and remembered, while
+    the instruction branch refused — "I need to know what the task is. Do say
+    it again with the instruction." — and remembered NOTHING. So the next
+    utterance was routed from scratch, the project the user had already named
+    was gone with it, and asking twice got the same sentence twice. That is
+    the loop of 2026-08-15 09:26, in the user's own transcript. Both slots
+    now take the same route: ask, and carry what is already known into the
+    question so the answer completes the command instead of restarting it."""
     agent = spoken.get("agent") or "claude"
+    elevated = " with full permissions" if spoken.get("elevated") else ""
     proj = resolve_project(spoken.get("project"))
     if proj is None:
         if spoken.get("project"):
+            # Named something unknown: that is a fact about the machine, not
+            # a hole in the sentence, and it is answered before either
+            # question — asking what a task in a nonexistent project should
+            # do wastes the user's turn.
             return _refuse("job.dispatch", "unknown_project", spoken,
                            project=spoken["project"])
-        default = resolve_project(os.environ.get("IGNIS_DISPATCH_DEFAULT", ""))
-        if default is None:
-            return _ask("Which project is that for — tts-amd, or another? "
-                        "Say the name.", spoken,
-                        remember="have %s %s%s"
-                                 % (agent, instruction,
-                                    " with full permissions"
-                                    if spoken.get("elevated") else ""))
-        proj = default
+        proj = resolve_project(os.environ.get("IGNIS_DISPATCH_DEFAULT", ""))
+    instruction = (spoken.get("instruction") or "").strip()
+    if not instruction or _says_nothing(instruction):
+        where = " in %s" % proj[0] if proj else ""
+        return _ask("What should the task do%s? Say the instruction." % where,
+                    spoken,
+                    remember="have %s start a task%s%s" % (agent, where,
+                                                           elevated))
+    if proj is None:
+        return _ask("Which project is that for — tts-amd, or another? "
+                    "Say the name.", spoken,
+                    remember="have %s %s%s" % (agent, instruction, elevated))
     name, d = proj
     return _bound("job.dispatch",
                   {"agent": agent, "project_dir": d,
@@ -1415,10 +1522,16 @@ def _bind_send(spoken):
     sessions out of the candidates is what makes them hands-off, and that same
     filtering is exactly what would let a loose match carry the instruction
     into some OTHER session."""
+    target = spoken.get("target") or ""
     instruction = (spoken.get("instruction") or "").strip()
     if not instruction:
-        return _refuse("job.send", "no_instruction", spoken)
-    target = spoken.get("target") or ""
+        # Asks and REMEMBERS THE TARGET, for the reason spelled out in
+        # _bind_dispatch: "tell Prompto —" followed by a cough used to lose
+        # Prompto along with the half-sentence, and the answer to "what shall
+        # I tell it?" had to name the task all over again.
+        return _ask("What shall I tell it? Do repeat the instruction.", spoken,
+                    remember=("tell %s" % target.strip() if target.strip()
+                              else "relay this to the task under discussion"))
     prefer_session = "session" in target.lower()
     job = None if prefer_session else resolve_job_target(target)
     if job is None:
@@ -1502,7 +1615,12 @@ def _bind_reminder_create(spoken):
         # minutes") — one more chance before asking.
         secs = parse_when(text)
     if secs is None:
-        return _refuse("reminder.create", "no_when", spoken)
+        # And it asks holding the TEXT, so "remind me to stretch" + "in
+        # twenty minutes" is one reminder rather than two half-heard ones.
+        return _ask("When shall I remind you? Say something like 'in twenty "
+                    "minutes' or 'at six pm'.", spoken,
+                    remember=("remind me to %s" % text if text
+                              else "set a reminder"))
     return _bound("reminder.create", {"seconds": secs, "text": text or None},
                   spoken)
 
@@ -1551,7 +1669,7 @@ def _bind_voicemode(spoken):
 # pins this against `catalog("voice")`, so an op made speakable without a
 # resolver fails a test instead of silently falling through to chat.
 _BINDERS = {
-    "status.facts": _bind_nothing,
+    "status.facts": _bind_status,
     "projects.list": _bind_nothing,
     "reminder.list": _bind_nothing,
     "speech.cancel": _bind_nothing,
@@ -2091,9 +2209,28 @@ def _phrase_status(plan, r):
     §2.1).
 
     An empty list on a refusal is the same answer this already handles ("All
-    is quiet"), and execute() has already logged why."""
+    is quiet"), and execute() has already logged why.
+
+    A SCOPED REPORT SAYS ITS SCOPE, in both halves. "All is quiet" in answer
+    to "how is live-animation going?" is a claim about the whole machine that
+    was never checked, and the composed half is told the boundary for the
+    same reason it is told not to invent task numbers: the facts it was given
+    are complete for ONE project, not for the board."""
+    where = plan.get("project")
+
+    def keep(text):
+        """The composed report, recorded as the last one — unless it is
+        scoped, for the reason spelled out at `prev` below."""
+        if not where:
+            save_last_status(text)
+        return text
+
     facts = r["data"]["facts"] if r["ok"] else []
     if not facts:
+        if where:
+            return canned("Nothing is running in %s, and nothing is waiting "
+                          "on you there." % where,
+                          "%s is quiet — no tasks, no sessions." % where)
         return canned("All is quiet. No tasks running, nothing awaiting "
                       "your attention.",
                       "The board is clear — nothing running, nothing "
@@ -2106,7 +2243,17 @@ def _phrase_status(plan, r):
               "begin directly with the report. Refer to each task by its "
               "EXACT number from the facts — never invent, merge, or alter "
               "task numbers or counts. " + time_context() + "\n")
-    prev = last_status()
+    if where:
+        prompt += ("The user asked only about the project %s; these facts "
+                   "are everything happening there and nothing else on the "
+                   "machine. Report it as that project's state, and do not "
+                   "claim anything about any other project.\n" % where)
+    # THE DELTA IS BETWEEN COMPARABLE REPORTS. A scoped one neither reads
+    # the last full report nor becomes it: "you already reported: Prompto is
+    # still building" would have a report about live-animation answering
+    # "nothing has changed", and the reverse poisons the next full report
+    # with one project's quiet.
+    prev = last_status() if not where else None
     if prev:
         # Humans answer "anything new?" with the delta, not the whole board
         # again (four near-identical full reports in one 21:20-21:22 stretch).
@@ -2156,8 +2303,7 @@ def _phrase_status(plan, r):
                 "no numbering at all." % text[:200],
                 temperature=0.2, timeout=30).strip()
         if text and digits_ok(text):
-            save_last_status(text.strip('"'))
-            return text.strip('"')
+            return keep(text.strip('"'))
         if text:
             log("smart status rejected twice: %r" % text[:120])
     except Exception as e:
@@ -2165,13 +2311,11 @@ def _phrase_status(plan, r):
     try:
         text = llm_cloud(prompt, model=CLARIFY_MODEL, timeout=30).strip()
         if text:
-            save_last_status(text.strip('"'))
-            return text.strip('"')
+            return keep(text.strip('"'))
     except Exception as e:
         log("status LLM failed: %s" % e)
     fallback = ". ".join(facts[:3]) + "."
-    save_last_status(fallback)
-    return fallback
+    return keep(fallback)
 
 
 def _phrase_projects(plan, r):
@@ -2259,8 +2403,6 @@ _REFUSALS = {
         lambda p: canned("I have no tasks on record to send that to.",
                          "There is no task on my books to receive that, "
                          "I'm afraid."),
-    ("job.send", "no_instruction"):
-        lambda p: "What shall I tell it? Do repeat the instruction.",
     ("session.send", "private_named"):
         lambda p: ("%s is private — you asked me to leave it be. Say the "
                    "word and I shall, but not before."
@@ -2273,15 +2415,12 @@ _REFUSALS = {
                    % session_label(p["session"]).capitalize()),
     ("job.read", "nothing_to_read"):
         lambda p: "There is nothing on record to read back yet.",
-    ("job.dispatch", "no_instruction"):
-        lambda p: ("I need to know what the task is. Do say it again with "
-                   "the instruction."),
+    ("status.facts", "unknown_project"):
+        lambda p: ("I know of no project called %s. Ask me to list projects."
+                   % p["project"]),
     ("job.dispatch", "unknown_project"):
         lambda p: ("I do not know a project called %s. Ask me to list "
                    "projects." % p["project"]),
-    ("reminder.create", "no_when"):
-        lambda p: ("When shall I remind you? Say something like 'in twenty "
-                   "minutes' or 'at six pm'."),
     ("reminder.cancel", "none_pending"):
         lambda p: "There is nothing to cancel — no reminders pending.",
     ("reminder.cancel", "no_match"):
@@ -2343,8 +2482,8 @@ def perform(plan, caller="voice", original=None, reflex=None):
             # clarify-pending flow, which is why the question is remembered
             # rather than merely spoken.
             save_clarify_pending(plan["remember"], plan["question"])
-            log("dispatch: no project named, asking: %r"
-                % (plan["spoken"].get("instruction") or "")[:80])
+            log("bind asks %r, remembering %r"
+                % (plan["question"][:60], plan["remember"][:80]))
         return plan["question"]
     if kind == "refuse":
         return _phrase_refusal(plan)
@@ -2527,36 +2666,9 @@ def handle(text, do_speak=True):
     # (or its first streamed sentence) lands in 2-5s — faster than a spoken
     # ack finishes, so the filler only delayed the answer and produced
     # weird sequences ("Let me consider that." ... "Sorry — could you
-    # repeat that?"). The murmur watchdog below covers the genuinely slow
-    # cases (model load, cloud fallback) from ~6s.
-    # Mid-wait murmur: any cloud-bound path gets a watchdog that speaks a
-    # brief "bear with me" if the reply is still cooking after ~12s.
-    # hush() clears the marker just before the real reply speaks.
-    murmur = None
-    if do_speak and (pending or not is_fast or reflex is not None
-                     or re.match(r"status", text.strip(), re.I)):
-        murmur = os.path.join(AGENTS_DIR, ".murmur-%d" % os.getpid())
-        try:
-            now = time.time()
-            for f in os.listdir(AGENTS_DIR):  # sweep orphans of dead handlers
-                p = os.path.join(AGENTS_DIR, f)
-                if f.startswith(".murmur-") and now - os.path.getmtime(p) > 300:
-                    os.remove(p)
-            open(murmur, "w").close()
-            subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__), "murmur", murmur],
-                start_new_session=True, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception as e:
-            log("murmur spawn failed: %s" % e)
-            murmur = None
-
-    def hush():
-        if murmur:
-            try:
-                os.remove(murmur)
-            except OSError:
-                pass
+    # repeat that?"). The mid-wait murmur ("Bear with me a moment") that
+    # used to fill slow waits was removed too (2026-11-26, user request):
+    # a slow reply now stays silent until it is ready.
     # Clarification layer (smart local model, cloud fallback): repair STT
     # damage using context; if the instruction is genuinely unclear, ask
     # instead of guessing. Fails open. Bare acknowledgments skip it —
@@ -2567,7 +2679,11 @@ def handle(text, do_speak=True):
     skip_clarify = False
     if not pending and not is_fast:
         conf = stt_confidence(text)
-        if conf is not None and conf >= -0.30 and not VAGUE_REF.search(text):
+        # A codename is a reference too: only the clarifier sees the task
+        # list, so a clean "what did Locke say" that skipped it reached a
+        # router that has never heard of Locke, and became chat.
+        if conf is not None and conf >= -0.30 and not VAGUE_REF.search(text) \
+                and not names_a_task(text):
             skip_clarify = True
             log("clarify skipped (stt conf %.2f): %r" % (conf, text[:60]))
     if (pending or not is_fast) and not skip_clarify:
@@ -2584,19 +2700,25 @@ def handle(text, do_speak=True):
             # working memory either: junk context breeds junk repairs.
             log("clarify: noise discarded %r" % text[:80])
             emit_verdict("noise", "clarifier judged it overheard media")
-            hush()
             return ""
         if "question" in res:
             save_clarify_pending(
                 text if not pending else "%s (answer: %s)" % (pending["original"], text),
                 res["question"])
             log("clarify asks: %r for %r" % (res["question"], text))
-            hush()
             if may_speak():
                 speak(res["question"])
             print(res["question"])
             append_context(spoken_input, res["question"])
             return res["question"]
+        if pending and _same_words(res["command"], text):
+            # The merge echoed the answer and dropped the request it answers
+            # ("tts amd" to "what would you like to fix?" routed as
+            # projects.list — listen eval, 2026-11-26). Fold them together
+            # here, so bind() sees the original command with its new detail
+            # and asks for whatever is still missing.
+            res["command"] = "%s — %s" % (pending["original"], text)
+            log("clarify merge dropped the request; combined deterministically")
         if res["command"].strip() and res["command"] != text:
             log("clarified %r -> %r" % (text, res["command"]))
             text = res["command"]
@@ -2610,13 +2732,7 @@ def handle(text, do_speak=True):
     log("handle %r -> %s" % (text, json.dumps(spoken)))
     plan = bind(spoken, caller="voice")
     mode = plan_mode(plan)
-    if mode != "speak":
-        # A phraser that speaks for itself (read) or one that must not speak
-        # at all (silence): clear the murmur watchdog BEFORE it runs, exactly
-        # as the two bespoke branches here did.
-        hush()
     reply = perform(plan, caller="voice", original=text, reflex=reflex)
-    hush()
     if mode == "speak" and may_speak() and not _stream_spoke[0]:
         speak(reply)
     full = ("%s %s" % (reflex, reply)) if reflex else reply
@@ -2835,6 +2951,10 @@ def do_plan(argv):
     }
     if plan["kind"] == "ask":
         out["question"] = plan["question"]
+        # What perform() WOULD arm — reported here rather than armed, which is
+        # the whole point of this verb. A question that remembers nothing is
+        # the 2026-08-15 loop, and it is now visible without speaking a word.
+        out["remember"] = plan.get("remember")
     if plan["kind"] == "refuse":
         out["refusal"] = plan["code"]
     print(json.dumps(out, indent=1, sort_keys=True))
@@ -2868,9 +2988,9 @@ VERBS = {}
 
 
 def verb(name, args="", help="", group="main"):
-    """Register one CLI verb. `group` is "main" or "debug"; the five
-    bind/phrase helpers (`clarify`, `clarify-prompt`, `resolve`, `ack`,
-    `murmur`) and the two introspection verbs are "debug", which is drift
+    """Register one CLI verb. `group` is "main" or "debug"; the four
+    bind/phrase helpers (`clarify`, `clarify-prompt`, `resolve`, `ack`)
+    and the two introspection verbs are "debug", which is drift
     #9's answer: they are not ops and never will be, so they get a help
     section rather than a catalogue entry.
 
@@ -3011,12 +3131,6 @@ def _v_ack(args):
     if speak_epoch() == epoch0:  # user hasn't barged in meanwhile
         speak(ack, ttl=20)
     print(ack)
-
-
-@verb("murmur", "<marker>", "the mid-wait 'bear with me' watchdog",
-      group="debug")
-def _v_murmur(args):
-    murmur_watch(args[0])
 
 
 def usage():

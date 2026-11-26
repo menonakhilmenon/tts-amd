@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/.venv/bin/python
+#!/home/akhil/tts-amd/.venv/bin/python
 """Assemble the v10 dataset from TWO sources:
 
   A. training_data_v10/original — real FFXV Ignis clips re-cut from the
@@ -23,7 +23,7 @@ from snac import SNAC
 from transformers import AutoTokenizer
 from datasets import Dataset, Audio, Features, Value
 
-BASE_DIR = "/var/mnt/hdd/tts-amd/orpheus"
+BASE_DIR = "/home/akhil/tts-amd/orpheus"
 V10_DIR = os.path.join(BASE_DIR, "training_data_v10")
 
 ORIGINAL_DIR = os.path.join(V10_DIR, "original")

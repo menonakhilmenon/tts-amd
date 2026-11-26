@@ -3,7 +3,7 @@
 # machine-wide agent registry (read by Ignis). Always exits 0.
 set -uo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 INPUT="$(cat)"
 
 EVT="$(jq -r '.hook_event_name // ""' <<<"$INPUT" 2>/dev/null)"

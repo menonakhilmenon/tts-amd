@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 SOCKET="${REPO_DIR}/orpheus/.snac.sock"
 PYTHON="${REPO_DIR}/.venv/bin/python"
 SPEAK_PY="${REPO_DIR}/orpheus/speak.py"

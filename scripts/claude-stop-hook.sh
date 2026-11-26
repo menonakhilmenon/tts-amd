@@ -8,7 +8,7 @@
 # Gated by `voicemode on|off` (checked inside agentspeak).
 set -uo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 # Rotate by rename, never truncate (ntfs3); one previous generation.
 [ "$(stat -c%s "${REPO_DIR}/.voice/claude-hook.log" 2>/dev/null || echo 0)" -gt 2000000 ] && mv -f "${REPO_DIR}/.voice/claude-hook.log" "${REPO_DIR}/.voice/claude-hook.log.1" 2>/dev/null || true
 INBOX_DIR="${REPO_DIR}/.voice/agents/inbox"

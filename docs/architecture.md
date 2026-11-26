@@ -602,13 +602,11 @@ A mirror record goes to `reminders.jsonl`. A firing reminder speaks with force, 
 the voicemode gate, because a reminder you asked for is not the same thing as an agent
 chattering at you.
 
-Two things exist purely for conversational rhythm. Greetings, thanks and "how are you"
+One thing exists purely for conversational rhythm. Greetings, thanks and "how are you"
 match a template reflex spoken in under a second — time-of-day aware, never an LLM — with
-any composed continuation queued behind it and told not to greet again. And a reply still
-composing after about six seconds gets a spoken murmur, with a second one later; neutral
-fillers only, no progress claims, and a marker file cleared just before the real reply
-speaks silences the watchdog so you never hear "bear with me" immediately followed by the
-answer.
+any composed continuation queued behind it and told not to greet again. (A second one, a
+"bear with me" murmur spoken into a slow reply's silence, was removed on 2026-11-26: a
+slow reply is now silent until it is ready.)
 
 ---
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 OLLAMA_VERSION="v0.24.0"
 OLLAMA_HOST_PORT="8000"
 

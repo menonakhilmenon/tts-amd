@@ -237,6 +237,137 @@ main {
    quarantined the file — loud enough to notice, never loud enough to nag. */
 .agents-bad { font-size: 12px; color: var(--warn); margin-top: 6px; opacity: .85; }
 
+/* ---------- the hierarchy ---------- */
+/* The board used to be two flat lists — every task, then every session —
+   which is the one shape that cannot show the thing you most want to know:
+   WHICH of those sessions is the task above it. Rows now hang under the
+   project they work in, and a task's own session hangs under the task
+   (docs/web-protocol.md §3.1, the `job`/`session_id` edge). The rails are
+   plain left borders: a tree drawn with borders re-flows with the text, and
+   nothing here needs to be pixel-aligned with anything. */
+.agent-project + .agent-project { margin-top: 8px; }
+.proj-head {
+  display: flex; align-items: baseline; gap: 6px; width: 100%;
+  font: inherit; text-align: left; color: var(--fg-dim);
+  background: transparent; border: 0; border-radius: 6px;
+  padding: 3px 4px; cursor: pointer;
+}
+.proj-head:hover { background: var(--bg-3); color: var(--fg); }
+.proj-head:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.proj-caret {
+  font-size: 11px; line-height: 1; color: var(--fg-faint);
+  width: 10px; flex: 0 0 10px;
+}
+.proj-name { font-size: 12px; font-weight: 650; letter-spacing: .02em; }
+.proj-count {
+  flex: 1 1 auto; min-width: 0; text-align: right;
+  font-family: var(--mono); font-size: 10px; color: var(--fg-faint);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.agent-branch { margin-left: 4px; padding-left: 8px; border-left: 1px solid var(--line); }
+/* A task and the session it runs as are ONE process seen from two sides, so
+   the rail that joins them is dashed — the same language the map uses for
+   the same edge. */
+.agent-branch.is-runs-as { border-left-style: dashed; margin-left: 18px; }
+.branch-note {
+  font-family: var(--mono); font-size: 10px; color: var(--fg-faint);
+  padding: 2px 0 0 8px;
+}
+
+/* ---------- left-panel tabs ---------- */
+.tabs { display: flex; gap: 4px; }
+.tab {
+  font: inherit; font-size: 12px;
+  color: var(--fg-faint); background: transparent;
+  border: 1px solid transparent; border-radius: 7px;
+  padding: 3px 10px; cursor: pointer;
+}
+.tab:hover { color: var(--fg); }
+.tab.is-on { color: var(--fg); background: var(--bg-2); border-color: var(--line); }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ---------- agent map ---------- */
+.map {
+  flex: 1 1 auto; min-height: 0;
+  display: flex; flex-direction: column;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.map[hidden] { display: none; }
+.map-canvas { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 12px; }
+.map-canvas svg { display: block; }
+.map-empty { color: var(--fg-faint); font-size: 13px; padding: 6px 2px; }
+.map-legend {
+  flex: 0 0 auto; display: flex; gap: 14px; flex-wrap: wrap;
+  padding: 7px 12px; border-top: 1px solid var(--line);
+  font-size: 11px; color: var(--fg-faint);
+}
+.map-legend span { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+/* The swatch modifiers are `k-` prefixed because this page already has a
+   `.line` (a transcript row, display:grid) and a swatch called `line` quietly
+   inherited it — 16×11 with grid padding instead of a 2 px rule. Generic
+   modifier names in a single global stylesheet collide sooner or later. */
+.map-key {
+  display: inline-block; flex: 0 0 auto; align-self: center;
+  width: 8px; height: 8px; border-radius: 50%; background: var(--fg-faint);
+}
+.map-key.k-ok { background: var(--ok); }
+.map-key.k-warn { background: var(--warn); }
+.map-key.k-err { background: var(--err); }
+/* A dashed rule painted as a background, not as a zero-height box with a
+   border: the swatch keeps its size whatever the box model does with it. */
+.map-key.k-runs {
+  width: 16px; height: 2px; border-radius: 1px;
+  background: repeating-linear-gradient(90deg,
+    var(--accent) 0 4px, transparent 4px 7px);
+}
+.map-key.k-task { width: 3px; height: 12px; border-radius: 2px; background: var(--accent); }
+.map-key.k-gone {
+  width: 13px; height: 9px; border-radius: 3px;
+  background: transparent; border: 1px dashed var(--err);
+}
+.map-key.k-focus { background: transparent; box-shadow: 0 0 0 2px var(--accent); }
+/* The bottom strip: what the selected node is, and the same row actions the
+   board offers — built from the same descriptors, so a click means exactly
+   what it means over there. */
+.map-detail { flex: 0 0 auto; border-top: 1px solid var(--line); padding: 9px 12px; }
+.map-detail[hidden] { display: none; }
+.map-detail-head { display: flex; align-items: baseline; gap: 8px; }
+.map-detail-name { font-weight: 650; }
+.map-detail-meta { font-family: var(--mono); font-size: 11px; color: var(--fg-faint); }
+.map-detail-body {
+  margin-top: 4px; font-size: 12px; color: var(--fg-dim);
+  max-height: 3.6em; overflow: hidden;
+}
+.map-detail .agent-actions { opacity: 1; padding: 6px 0 0; }
+.map-detail .agent-confirm { padding: 6px 0 0; }
+
+/* The graph itself. Colour says status, exactly as the dots do on the board;
+   shape says what kind of thing a node is; and the dashed edge says "these
+   two rows are one process". */
+.node { cursor: pointer; }
+.node.is-inert { cursor: default; }
+.n-box { fill: var(--bg-3); stroke: var(--line); stroke-width: 1; }
+.node:hover .n-box { stroke: var(--accent); }
+.node.is-selected .n-box { stroke: var(--accent); stroke-width: 2; }
+.node.is-focus .n-box { stroke: var(--accent); stroke-dasharray: none; }
+.node.is-gone .n-box { stroke: var(--err); stroke-dasharray: 3 3; }
+.n-root { fill: color-mix(in srgb, var(--accent) 18%, var(--bg-3)); stroke: var(--accent); }
+.n-proj { fill: var(--bg-2); stroke: var(--line); }
+.n-name { fill: var(--fg); font: 650 12px var(--sans); }
+.n-name.dim { fill: var(--fg-dim); font-weight: 500; }
+.n-meta { fill: var(--fg-faint); font: 10px var(--mono); }
+.n-age { fill: var(--fg-faint); font: 10px var(--mono); text-anchor: end; }
+.n-tag { fill: var(--accent); opacity: .8; }
+.n-dot { fill: var(--fg-faint); }
+.n-dot.s-running, .n-dot.s-starting { fill: var(--ok); }
+.n-dot.s-needs_input, .n-dot.s-pending { fill: var(--warn); }
+.n-dot.s-failed { fill: var(--err); }
+.edge { fill: none; stroke: var(--line); stroke-width: 1.5; }
+.edge.is-runs { stroke: var(--accent); stroke-dasharray: 4 3; opacity: .75; }
+.edge.is-focus { stroke: var(--accent); }
+
 /* ---------- row actions ---------- */
 /* The row itself stays exactly what it was: a button that addresses the
    composer. Actions live in a SIBLING strip, because a control inside a
@@ -367,6 +498,9 @@ select {
 /* ---------- transcript ---------- */
 .loghead { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .loghead label { font-size: 12px; color: var(--fg-faint); display: flex; align-items: center; gap: 6px; }
+/* `hidden` has to beat the display above — "follow" belongs to the
+   transcript and means nothing while the map is up. */
+.loghead label[hidden] { display: none; }
 #log {
   flex: 1 1 auto;
   min-height: 0;
@@ -520,11 +654,32 @@ kbd {
   <div class="col left">
     <div id="pending"></div>
 
+    <!-- Two views of the same session, sharing the left column: what was
+         SAID (the transcript) and what is RUNNING (the map). The map is a
+         tab rather than an overlay on purpose — the talk bar, the composer
+         and "Be quiet" stay reachable underneath it, and Esc keeps meaning
+         "shut him up" instead of "close the dialog". -->
     <div class="loghead">
-      <span class="k">Transcript</span>
-      <label><input id="autoscroll" type="checkbox" checked> follow</label>
+      <div class="tabs" role="tablist" aria-label="Left panel view">
+        <button id="tab-log" class="tab is-on" type="button" role="tab"
+                aria-selected="true" aria-controls="log">Transcript</button>
+        <button id="tab-map" class="tab" type="button" role="tab"
+                aria-selected="false" aria-controls="map">Agent map</button>
+      </div>
+      <label id="follow-row"><input id="autoscroll" type="checkbox" checked> follow</label>
+      <span id="map-note" class="k" hidden></span>
     </div>
     <div id="log" role="log" aria-live="polite" aria-label="Transcript"></div>
+
+    <!-- The graph. Same snapshot the board renders, drawn as what it
+         actually is: Ignis, the projects he can reach, the tasks he
+         dispatched into them, and the sessions those tasks run as
+         (docs/web-protocol.md §3.6). -->
+    <div id="map" class="map" hidden aria-label="Agent map">
+      <div id="map-canvas" class="map-canvas"></div>
+      <div id="map-legend" class="map-legend"></div>
+      <div id="map-detail" class="map-detail" hidden></div>
+    </div>
 
     <div class="talkbar">
       <button id="ptt" type="button">Hold to talk  (or hold Space)</button>

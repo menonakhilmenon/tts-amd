@@ -276,7 +276,7 @@ The facts a spoken status report is composed from — never the report.
 
 | | |
 | --- | --- |
-| **args** | none |
+| **args** | `project_dir` (path, optional) — **narrow the report to one project**; absent means the whole board |
 | **data** | `{"facts": [str], "count": int}` — one plain sentence per fact, exactly the strings the report prompt is fed |
 | **confirm** | none |
 | **callers** | cli, ui, voice |
@@ -286,6 +286,32 @@ The facts a spoken status report is composed from — never the report.
 `do_status()` (`:1946-2026`) is **not** part of this op: it stays as `phrase()`,
 keeping the delta-awareness (`last_status`, `:1936`) and the digit guard
 (`:1994-2014`) on the composition side where they belong.
+
+**`project_dir` (2026-08-15).** "How is the live-animation work going?" is a
+status request that has already named its subject, and until this argument
+existed there was nowhere to put the subject: the whole board was the only
+answer available, so the clarifier turned a clear question into "which task or
+session are you referring to?" It is a **directory**, never a name — the name
+is speech and resolving it is `bind()`'s (§5.3) — and records are matched on
+`realpath`, because `/home/akhil` is a symlink to `/var/home/akhil` on this
+machine and both spellings are on disk in live records.
+
+Three consequences for `phrase()`, which owns them all:
+
+* A scoped report that finds nothing says **which** board is quiet. "All is
+  quiet" in answer to a question about one project is a claim about the whole
+  machine that was never checked.
+* The composed report is told its boundary, alongside the instruction never to
+  invent a task number: the facts it holds are complete for one project, not
+  for the machine.
+* A scoped report neither reads `last_status` nor becomes it. The delta is
+  between comparable reports — otherwise one project's quiet answers "anything
+  new?" for the board, and the next full report is measured against it.
+
+An unknown project name is **refused** (`unknown_project`), not widened to the
+whole board: "nothing in florb" and "nothing anywhere" are different answers,
+and quietly giving the second to someone who asked the first is how a status
+report stops being worth listening to.
 
 ### 2.2 `agents.snapshot`
 
@@ -1131,7 +1157,54 @@ A refusal carries a **code**, never a sentence, for the same reason an op's
 `Err` does: rewording the spoken line must not be able to change what `bind`
 decided. The `ask` shape carries what to *remember* rather than writing the
 clarify-pending record itself; the caller writes it, which is what keeps
-`plan` honest.
+`plan` honest — and `plan` reports the `remember` string beside the question,
+so a question that forgets is visible without speaking a word.
+
+**A MISSING SLOT IS A QUESTION, AND EVERY QUESTION REMEMBERS (2026-08-15).**
+This was half-true for a year and the other half cost the user a
+four-utterance loop at 09:26 that morning: `job.dispatch` missing its
+*project* asked and armed the clarify-pending merge, while `job.dispatch`
+missing its *instruction* **refused** — "I need to know what the task is. Do
+say it again with the instruction." — and remembered nothing at all. So the
+next utterance was routed from scratch, the project the user had already named
+went with it, and asking a second time earned the same sentence a second time.
+`job.send` without an instruction dropped its target the same way; so did
+`reminder.create` without a time, which forgot what the reminder was *for*.
+
+All four now take one route: **ask, and carry what is already known into the
+`remember` string** so the answer completes the command instead of restarting
+it.
+
+| Miss | Question | Remembers |
+| --- | --- | --- |
+| `job.dispatch`, no instruction | "What should the task do in *X*? Say the instruction." | `have <agent> start a task in <project>[ with full permissions]` |
+| `job.dispatch`, no project | "Which project is that for — tts-amd, or another?" | `have <agent> <instruction>[ with full permissions]` |
+| `job.send`, no instruction | "What shall I tell it? Do repeat the instruction." | `tell <target>` |
+| `reminder.create`, no time | "When shall I remind you? …" | `remind me to <text>` |
+
+The three refusal codes those paths used to raise — `job.dispatch`
+/`no_instruction`, `job.send`/`no_instruction`, `reminder.create`/`no_when` —
+are **retired**, along with their sentences. A refusal that a question answers
+better is not a refusal.
+
+**An instruction that only asks for a task is the same hole with words in
+it.** "Spin up a new task in live-animation" came back from the live router as
+`instruction: "spin up a new task"`, which binds, dispatches, and starts a
+real agent on a real repo whose entire brief is its own summons. Two guards,
+because the words come from a model and the consequence is a spawned process:
+
+* The router prompt says `instruction` is the *work*, never the request for
+  it, and to leave the field out when the user did not say what the task
+  should do — with an example that does exactly that.
+* `bind()` treats a **vacuous** instruction as a missing one: if *every* word
+  is a task-creation filler (`spin`, `up`, `new`, `task`, `one`, `please`, …)
+  it describes no work. The test is *all* words and never *any*, so one real
+  word makes it an instruction — "add a new task runner" and "start the
+  server" bind and dispatch untouched.
+
+`job.dispatch`'s `unknown_project` refusal is checked **before** either
+question: asking what a task in a nonexistent project should do spends the
+user's turn on an answer that cannot be used.
 
 What still guesses inside it, and deliberately: `resolve_job_target` (falls
 through to the most plausible task), `_match_session`, `resolve_project`,
@@ -1241,7 +1314,9 @@ On 2026-07-20 three dispatches about work living in *other* repos landed in the
 main repo, all failed, and one agent invented an entire feature in the repo
 root rather than admit the mismatch (`ignis-ctl.py:1420-1427`). `bind()` turns
 the error into the clarifying question the voice path asks today, via the
-clarify-pending merge flow (`:1432-1440`). `IGNIS_DISPATCH_DEFAULT` still
+clarify-pending merge flow (`:1432-1440`) — and since 2026-08-15 a missing
+*instruction* takes the same route rather than a dead-end refusal, which is
+§4.4's slot-filling rule. `IGNIS_DISPATCH_DEFAULT` still
 restores the old behaviour, and it is resolved in **bind**, not in the op — the
 op's contract is "a path or nothing", and an environment variable is a
 resolution policy.

@@ -8,7 +8,7 @@
 #   scripts/install-dream-timer.sh --uninstall  disable + remove
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 UNIT_DIR="${HOME}/.config/systemd/user"
 
 if [ "${1:-}" = "--uninstall" ]; then

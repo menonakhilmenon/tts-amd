@@ -4,7 +4,7 @@
 # Disable with: systemctl --user disable --now ignis-handsfree
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 
 mkdir -p "${HOME}/.config/systemd/user"
 cat > "${HOME}/.config/systemd/user/ignis-handsfree.service" <<EOF

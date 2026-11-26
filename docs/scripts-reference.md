@@ -71,6 +71,8 @@ Configuration values referenced throughout are catalogued in
 | [`validate-voice.sh`](#validate-voicesh) | Dev and eval | End-to-end validation of the voice ↔ coding-agent pipeline |
 | [`validate-ignis.sh`](#validate-ignissh) | Dev and eval | Automated validation of the Ignis controller |
 | [`bench-voice.sh`](#bench-voicesh) | Dev and eval | Stage-by-stage latency benchmark of the whole pipeline |
+| [`ignis-listen-eval.py`](#ignis-listen-evalpy) | Dev and eval | Speak generated commands at Ignis; assert the op he would run |
+| [`ignis-speak-eval.py`](#ignis-speak-evalpy) | Dev and eval | Render Ignis's speech through the live daemon; judge words and loudness |
 | [`stt-eval.py`](#stt-evalpy) | Dev and eval | Compare faster-whisper model sizes on this vocabulary |
 | [`stt-eval-engines.py`](#stt-eval-enginespy) | Dev and eval | Compare whisper against sherpa-onnx Parakeet |
 | [`stt-eval-sentences.txt`](#stt-eval-sentencestxt) | Dev and eval | The eval corpus, shared by the harnesses and the recorder |
@@ -150,7 +152,6 @@ rather than a catalogue entry:
 | `clarify-prompt <command>` | exactly what clarify would send a cloud model, with no LLM call |
 | `resolve [<target>]` | which task a fuzzy target resolves to |
 | `ack <command>` | compose (and speak) an acknowledgement |
-| `murmur <marker>` | the mid-wait 'bear with me' watchdog |
 
 > `stop-job` takes a **fuzzy target, not an id**, and that is not a typo in the table.
 > `ignis-ctl.py stop-job 7` with no task 7 on record stops whichever job scores highest,
@@ -180,7 +181,6 @@ singleton earlier the same day.
 | `IGNIS_STT_COMP` | unset | This utterance's compression ratio |
 | `IGNIS_STT_NO_SPEECH` | unset | This utterance's no-speech probability |
 | `IGNIS_NO_SPEAK` | unset | Any truthy value suppresses speech entirely and logs instead |
-| `IGNIS_MURMUR_DELAYS` | `6,14` | Comma-separated seconds before each mid-wait murmur |
 | `IGNIS_DISPATCH_DEFAULT` | empty | Project used when a dispatch names none; empty means Ignis asks |
 
 Because the controller imports `ignis_noise.py` and `ignis_memory.py`, it also inherits
@@ -189,7 +189,7 @@ every variable those read.
 State it owns, all under `IGNIS_AGENTS_DIR` unless noted: `jobs/`, `context.jsonl`,
 `clarify-pending.json`, `confirm/<id>.json` (one file per armed confirmation — the
 `pending.json` singleton it replaced was deleted on 2026-08-07), `focus.json`,
-`reminders.jsonl`, `inbox/`, `memory/last-status.json`, and short-lived murmur markers.
+`reminders.jsonl`, `inbox/`, and `memory/last-status.json`.
 Every one of those writes goes through `scripts/ignis_ops.py`, tmp file plus
 `os.replace`, never `O_TRUNC` — this disk is ntfs3 and two concurrent truncating writers
 have wedged it. Outside that root it reads `<repo>/.voice/stt-last.json` and
@@ -274,7 +274,7 @@ that is not named here.
 | `session.read` | `session` | — | no | none | cli/ui/voice |
 | `session.send` | `instruction`, `session` | — | yes | none | cli/ui/voice |
 | `speech.cancel` | — | — | yes | none | cli/ui/voice |
-| `status.facts` | — | — | no | none | cli/ui/voice |
+| `status.facts` | — | `project_dir` | no | none | cli/ui/voice |
 | `voicemode.set` | `on` | — | yes | none | cli/ui/voice |
 
 `confirm.redeem` is **`voice=False`**, and that is the invariant the whole confirmation
@@ -874,7 +874,17 @@ conversation, and a naive on/off pair would un-duck halfway through.
 | Variable | Default | Effect |
 |---|---|---|
 | `DUCK_PCT` | `30` | Volume percentage other streams are lowered to |
-| `DUCK_EXCLUDE` | `paplay` | Application name never ducked — this is Ignis's own playback |
+| `DUCK_EXCLUDE` | `paplay` | Application name never ducked — Ignis's own playback on the local path |
+| `DUCK_EXCLUDE_RE` | `firefox\|chrom\|brave\|…` | Case-insensitive regex of application names never ducked. Set it to `''` for the pre-browser behaviour |
+
+> **Browsers are never ducked** (2026-11-26). Since the browser front-end, Ignis's voice
+> *is* a browser stream. Ducking it lowered the tab to 30% (about −31 dB, since the
+> volume scale is cubic) while he spoke. `ignis-web.py` then lifted the duck when the last
+> slice was *sent*, about 150 ms before it was *played*. The result was "quiet while
+> talking, then real loud towards the end". A video in another tab is no longer ducked;
+> that is the price. The first `on` also resets an excluded stream sitting at exactly
+> `DUCK_PCT`, which clears a leaked duck that stream-restore persisted. Chromium was
+> found saved at 0.027 = 0.3³.
 
 State lives in `<repo>/.voice/duck-state` (one stream id and original volume per line)
 and `<repo>/.voice/duck-count`, serialized with `flock` on `<repo>/.voice/duck.lock`
@@ -893,7 +903,7 @@ with a five-second timeout.
 
 Barge-in. It writes a new nanosecond timestamp to `<repo>/.voice/speak-epoch` and kills
 the currently playing utterance. Speakers queued behind the speech lock — and in-flight
-acknowledgement, murmur and reply composition inside the controller — captured the epoch
+acknowledgement and reply composition inside the controller — captured the epoch
 when they enqueued, so a bumped epoch makes them discard themselves instead of speaking
 into a conversation that has moved on.
 
@@ -1222,7 +1232,7 @@ Automated validation of the controller: thirty-six checks covering routing, the 
 hook behaviour, stopping jobs, focus tracking, elevated-dispatch confirmation, undo,
 reminder parsing and the full reminder cycle, diffs, clarification, the media-noise
 gates, vocabulary correction, wake demotion, all three memory tiers, the dream (including
-its local fallback), murmurs, barge-in, the speech-to-text daemon, a real dispatch, and
+its local fallback), barge-in, the speech-to-text daemon, a real dispatch, and
 real speech.
 
 | Flag | Effect |
@@ -1233,7 +1243,7 @@ real speech.
 It exports `IGNIS_AGENTS_DIR` pointing at a fresh temporary directory, removed on exit,
 and `IGNIS_NO_SPEAK=1` for the bulk of the run; the final check deliberately drops
 `IGNIS_NO_SPEAK` so that real speech is exercised once. Individual checks set
-`IGNIS_STT_CONF`, `IGNIS_MURMUR_DELAYS`, the three `IGNIS_DREAM_*` variables, and
+`IGNIS_STT_CONF`, the three `IGNIS_DREAM_*` variables, and
 `VOICEMODE_TEST=1`. Some checks need numpy and therefore run under the project
 virtualenv's Python rather than the host's.
 
@@ -1283,6 +1293,65 @@ It compares `small`, `small.en`, `base.en` and `distil-small.en`; reads its corp
 `scripts/stt-eval-sentences.txt`; keeps clips in `<repo>/.voice/stt-eval`; and imports
 the production hotword builder directly from `orpheus/transcribe.py` so the evaluation
 uses exactly the list the daemon uses. It runs under the project virtualenv's Python.
+
+## `ignis-listen-eval.py`
+
+Speaks commands at Ignis with generated audio and checks what he would **do**. Each
+scenario in `scripts/ignis_eval_scenarios.py` seeds a throwaway sandbox (tasks, focus,
+recent conversation, sessions) and lists turns with the op and arguments each must bind
+to. Every turn is rendered by piper in a voice that is not Ignis's, resampled to the
+16 kHz the browser sends, transcribed in-process exactly as the STT daemon does for the
+web path (same model, `vad: false`, hotwords built from the sandbox's codenames, then
+`fix_vocab`), and run through the real `handle()` by `scripts/ignis_eval_driver.py`.
+That covers the noise gates, the clarifier and its pending-question merge, `route()`, and
+`bind()`. It records the bound op and executes nothing.
+
+It runs `handle()` and not `ignis-ctl.py plan` on purpose. `plan` is route plus bind
+only, and the delegation failures this was built for happened in the clarifier.
+
+| Flag | Effect |
+|---|---|
+| `-s NAME` | Run only the scenarios matching this glob (repeatable) |
+| `--oracle` | Also run on the written text. Fails on text = the brain; passes on text but fails on audio = STT |
+| `--text-only` | Skip audio, brain only |
+| `--repeat N` | Run each scenario N times and report the pass rate (the clarifier and router are LLMs) |
+| `--voices a,b` / `all` | piper voices: `lessac` (installed), `ryan`, `alan`, `joe` (fetched on first use) |
+| `--snr DB`, `--gain DB` | Add pink noise / scale the level |
+| `--json FILE` | Every turn's transcript, STT scores, clarifier rewrite and bound op |
+| `-v` | Print the transcript, clarifier rewrite and bound op per turn |
+
+Output is one `RESULT <name>[<mode>] PASS|FAIL|XFAIL|XPASS <n>/<m> <bound op>` line per
+scenario turn, then a routing pass rate and STT WER per mode. Scenarios marked `gap`
+document a known limit and never fail the run. Needs ollama on :8000, since the clarifier
+and router run on the smart local model. Writes nothing under `.voice/`. Audio is cached
+in `$XDG_RUNTIME_DIR/ignis-eval`. The driver refuses to run if `IGNIS_AGENTS_DIR` or
+`IGNIS_REGISTRY_ROOT` points at the live state. Run it under the project virtualenv's
+Python, which carries `piper-tts` (installed `--no-deps` so the ROCm torch is never
+re-resolved).
+
+## `ignis-speak-eval.py`
+
+Measures Ignis's own speech. Each sentence is sent to `orpheus/.snac.sock` exactly as
+`ignis-web.py` sends it, and the streamed PCM is kept: the bytes the page plays. Per clip
+it reports:
+
+- **intelligibility:** word error rate from faster-whisper `small.en` with no hotwords
+  and no vocab fix, because biasing would hide a mispronunciation;
+- **level:** RMS over voiced 250 ms windows, the drift from the first third to the last,
+  and clipping;
+- **pace and latency:** duration against word count, and time to first audio.
+
+The built-in set is short vocabulary-heavy sentences plus real long replies. `--text`
+(repeatable) compares candidate spellings. `--raw` asks the daemon for no normalisation
+and no sentence splitting, for A/B on the same daemon. `--only short|long`, `--repeat N`,
+`--save DIR` and `--curve` also exist.
+
+The fixes it drove live in `orpheus/pronounce.py` and `orpheus/speak.py`. Text is
+normalised for the ear: tts-amd → "TTS AMD", Qwen → "Kwen", codenames, file paths read
+by name, markdown stripped. Long text is then generated one sentence at a time and
+streamed back to back, so one Orpheus generation never runs the length of a paragraph.
+Every pronunciation entry was picked by judge score over several renders, not by guess.
+Re-run with `--text` before adding one.
 
 ## `stt-eval-engines.py`
 

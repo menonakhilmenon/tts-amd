@@ -9,7 +9,7 @@
 # brainless. ignis-handsfree orders itself after this unit.
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 
 mkdir -p "${HOME}/.config/systemd/user"
 cat > "${HOME}/.config/systemd/user/ignis-voicestack.service" <<EOF

@@ -16,7 +16,7 @@
 # is exactly the media noise the clarifier gates exist for.
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 STATE="${REPO_DIR}/.voice/gamemode.state"
 OLLAMA_BIN="${HOME}/.local/bin/ollama"
 OLLAMA_HOST_PORT="8000"

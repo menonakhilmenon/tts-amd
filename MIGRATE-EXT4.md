@@ -16,7 +16,7 @@ puts the working tree + models on NVMe instead of a spinning disk
 data stay on the HDD — games don't run the failure pattern (concurrent
 truncates from daemons) and FFXV stays installed for future mining.
 
-The path `/var/mnt/hdd/tts-amd` is hardcoded in ~30 files (see
+The path `/home/akhil/tts-amd` is hardcoded in ~30 files (see
 REPRODUCE.md §3) — solved with a bind mount, zero code changes.
 
 ### Steps (~30 min, akhil at the keyboard)
@@ -28,18 +28,18 @@ scripts/ollama.sh stop
 P='transcribe.py serve'; pkill -f "$P"; P='speak.py serve'; pkill -f "$P"
 
 # 1. Copy (HDD -> NVMe, ~88G; expect 10-20 min)
-sudo rsync -aHAX --info=progress2 /var/mnt/hdd/tts-amd/ /var/mnt/storage/tts-amd/
+sudo rsync -aHAX --info=progress2 /home/akhil/tts-amd/ /var/mnt/storage/tts-amd/
 
 # 2. Verify (quick spot check + git integrity)
-diff <(cd /var/mnt/hdd/tts-amd && git status --porcelain) \
+diff <(cd /home/akhil/tts-amd && git status --porcelain) \
      <(cd /var/mnt/storage/tts-amd && git status --porcelain)
 cd /var/mnt/storage/tts-amd && git fsck --no-dangling
 
 # 3. Keep the old path alive via bind mount
-sudo mv /var/mnt/hdd/tts-amd /var/mnt/hdd/tts-amd.ntfs-old
-sudo mkdir /var/mnt/hdd/tts-amd
-echo '/var/mnt/storage/tts-amd /var/mnt/hdd/tts-amd none bind 0 0' | sudo tee -a /etc/fstab
-sudo systemctl daemon-reload && sudo mount /var/mnt/hdd/tts-amd
+sudo mv /home/akhil/tts-amd /home/akhil/tts-amd.ntfs-old
+sudo mkdir /home/akhil/tts-amd
+echo '/var/mnt/storage/tts-amd /home/akhil/tts-amd none bind 0 0' | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload && sudo mount /home/akhil/tts-amd
 
 # 4. Restart the stack; the distrobox container must be restarted so it
 #    sees the new mount (it maps the host root at /run/host)
@@ -49,7 +49,7 @@ scripts/ollama.sh start
 bash scripts/validate-ignis.sh          # expect all green (61/0 at time of writing)
 
 # 5. After a few good days: delete the old copy
-sudo rm -rf /var/mnt/hdd/tts-amd.ntfs-old
+sudo rm -rf /home/akhil/tts-amd.ntfs-old
 ```
 
 Rollback at any point before step 5: unmount the bind, remove the

@@ -15,9 +15,9 @@ from peft import LoraConfig, get_peft_model
 from datasets import load_from_disk
 
 MODEL_NAME = "canopylabs/orpheus-3b-0.1-ft"
-DATASET_PATH = "/var/mnt/hdd/tts-amd/orpheus/training_data_v8/tokenized_dataset"
-LORA_OUTPUT = "/var/mnt/hdd/tts-amd/orpheus/ignis_lora_adapters_v9"
-MERGED_OUTPUT = "/var/mnt/hdd/tts-amd/orpheus/ignis_model_merged_v9"
+DATASET_PATH = "/home/akhil/tts-amd/orpheus/training_data_v8/tokenized_dataset"
+LORA_OUTPUT = "/home/akhil/tts-amd/orpheus/ignis_lora_adapters_v9"
+MERGED_OUTPUT = "/home/akhil/tts-amd/orpheus/ignis_model_merged_v9"
 
 print("Loading tokenizer...")
 tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
@@ -69,7 +69,7 @@ training_args = TrainingArguments(
     weight_decay=0.001,
     lr_scheduler_type="linear",
     seed=3407,
-    output_dir="/var/mnt/hdd/tts-amd/orpheus/outputs_v9",
+    output_dir="/home/akhil/tts-amd/orpheus/outputs_v9",
     bf16=True,
     use_cpu=True,
     report_to="none",

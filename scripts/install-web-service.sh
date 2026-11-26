@@ -13,7 +13,7 @@
 # Disable with: systemctl --user disable --now ignis-web
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 PYTHON="${REPO_DIR}/.venv/bin/python"
 SERVER="${REPO_DIR}/scripts/ignis-web.py"
 

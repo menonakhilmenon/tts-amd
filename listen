@@ -15,7 +15,7 @@
 # trample each other's toggle recordings.
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 VOICE_DIR="${REPO_DIR}/.voice"
 NAME="${LISTEN_NAME:-record}"
 PIDFILE="${VOICE_DIR}/${NAME}.pid"

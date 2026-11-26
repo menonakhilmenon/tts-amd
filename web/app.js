@@ -92,6 +92,17 @@
     agentsRefresh: $('agents-refresh'),
     agentsHint: $('agents-hint'),
 
+    // The left column's two views (protocol §3.6). The transcript is what
+    // was said; the map is what is running.
+    tabLog: $('tab-log'),
+    tabMap: $('tab-map'),
+    followRow: $('follow-row'),
+    map: $('map'),
+    mapCanvas: $('map-canvas'),
+    mapLegend: $('map-legend'),
+    mapDetail: $('map-detail'),
+    mapNote: $('map-note'),
+
     // The controls (protocol §3.4). Every one of these sends {"t":"op"}.
     targetForm: $('target-form'),
     targetName: $('target-name'),
@@ -185,7 +196,19 @@
     // Which folded session groups the user has opened, by kind|project|status
     // rather than by index: the board re-sorts itself as statuses change, and
     // an expansion that followed position would jump to a different group.
+    // Shared by both views — expand a group on the board and the map shows
+    // the same three nodes, because it is one question being asked twice.
     agentExpanded: {},
+    // Projects the user has folded away, by project key. Absent = open: a
+    // board that hides things by default is a board you stop trusting.
+    projCollapsed: {},
+
+    // ---- the left column's views (§3.6) --------------------------------
+    view: 'log', // log | map
+    // Which node the map is pointing at, by node key. Not the same thing as
+    // S.target: a project or the root can be inspected and neither can be
+    // addressed, and clicking an agent node does both.
+    mapPick: null,
 
     // ---- the command layer (protocol §3.3, §3.4) ----------------------
     // What this page may invoke, from {"t":"ops"} on connect. The controls
@@ -1320,27 +1343,35 @@
       b.tabIndex = -1;
     }
 
-    const acts = (o.actions || []).filter(Boolean);
+    const acts = actionsEl(o.actions);
 
     // No actions: the row is the whole thing, as it was before row actions
     // existed. Returning the bare button keeps that case byte-identical.
-    if (!acts.length) return b;
+    if (!acts) return b;
 
     const wrap = document.createElement('div');
     wrap.className = 'agent-wrap';
     wrap.appendChild(b);
+    wrap.appendChild(acts);
+    return wrap;
+  }
 
-    // A question armed for one of this row's actions replaces the strip
-    // rather than sitting beside it: while the row is asking, the answer is
-    // the only thing it should be possible to give it.
+  /* The action strip for one thing — or, while one of its actions is holding
+   * an armed question, that question instead: as long as a row is asking,
+   * the answer is the only thing it should be possible to give it. Null when
+   * there is nothing to draw.
+   *
+   * Shared with the map's detail strip, so a control there is the same
+   * control, with the same arguments and the same gate. */
+  function actionsEl(actions) {
+    const acts = (actions || []).filter(Boolean);
+    if (!acts.length) return null;
+
     let armed = null;
     acts.forEach((a) => {
       if (!armed && a.slot && S.confirm[a.slot]) armed = a.slot;
     });
-    if (armed) {
-      wrap.appendChild(confirmBar(armed, S.confirm[armed]));
-      return wrap;
-    }
+    if (armed) return confirmBar(armed, S.confirm[armed]);
 
     const strip = document.createElement('div');
     strip.className = 'agent-actions';
@@ -1353,8 +1384,7 @@
       btn.addEventListener('click', a.run);
       strip.appendChild(btn);
     });
-    wrap.appendChild(strip);
-    return wrap;
+    return strip;
   }
 
   /* What one job row can do. Every argument is closed over here, at render
@@ -1448,14 +1478,254 @@
     ];
   }
 
-  function groupLabel(text) {
-    const d = document.createElement('div');
-    d.className = 'agent-group';
-    d.textContent = text;
-    return d;
+  /* ------------------------------------------------------------------ *
+   * The hierarchy (protocol §3.1, §3.6)
+   *
+   * Two flat lists — every task, then every session — is the one shape that
+   * cannot answer the question you actually have in front of a board like
+   * this: which of those sessions IS the task above it. The snapshot has
+   * carried the answer since 2026-08-14 (`job.session_id` / `session.job`),
+   * and this is the model both views read it through, so the tree on the
+   * board and the graph on the map can never disagree about who spawned
+   * what. Neither view derives anything of its own from the payload.
+   * ------------------------------------------------------------------ */
+
+  // How much a status wants you. The server ranks rows with the same intent
+  // (JOB_ORDER, SESSION_ORDER); this applies it one level up, to projects.
+  const URGENCY = {
+    needs_input: 0, pending: 0, running: 1, starting: 1,
+    failed: 2, idle: 3, done: 4, stopped: 4,
+  };
+  const urgency = (st) => (st in URGENCY ? URGENCY[st] : 3);
+
+  function agentModel(a) {
+    const jobs = (a && a.jobs) || [];
+    const sessions = (a && a.sessions) || [];
+
+    // Sessions by exact identity, so a task can find the one it runs as. A
+    // folded row is excluded on purpose: it stands for several sessions and
+    // can name none of them — the same reason it offers no actions.
+    const byId = {};
+    sessions.forEach((s) => {
+      if (s.id && (s.count || 1) === 1) byId[s.kind + '|' + s.id] = s;
+    });
+
+    const projects = [];
+    const index = {};
+    /* Projects are keyed by NAME, not by directory. The same project reaches
+     * this page under two paths — `/home/akhil/tts-amd` from a job record,
+     * `/var/home/akhil/tts-amd` from a session record, because /home is a
+     * symlink on this machine — and one project split into two columns is a
+     * worse lie than two same-named projects sharing one. Every distinct dir
+     * seen is kept, and the header shows them when they differ. */
+    const project = (name, dir) => {
+      const key = name || '?';
+      let p = index[key];
+      if (!p) {
+        p = { key: key, name: key, dirs: [], tasks: [], sessions: [],
+              rank: 9, updated: 0 };
+        index[key] = p;
+        projects.push(p);
+      }
+      if (dir && p.dirs.indexOf(dir) < 0) p.dirs.push(dir);
+      return p;
+    };
+    const saw = (p, status, updated) => {
+      p.rank = Math.min(p.rank, urgency(status));
+      p.updated = Math.max(p.updated, updated || 0);
+    };
+
+    // Tasks first, so a session a task runs as is already spoken for by the
+    // time the session loop reaches it.
+    const claimed = {};
+    jobs.forEach((j) => {
+      const p = project(j.project, j.dir);
+      const sess = j.session_id ? byId[j.agent + '|' + j.session_id] : null;
+      if (sess) claimed[sess.kind + '|' + sess.id] = true;
+      p.tasks.push({ job: j, session: sess || null });
+      saw(p, j.status, j.status === 'running' || j.status === 'starting'
+                       ? j.started || j.updated : j.updated);
+    });
+
+    sessions.forEach((s) => {
+      if (claimed[s.kind + '|' + s.id]) return;   // drawn under its task
+      // A session whose task is off the board (aged out, or past JOB_MAX)
+      // still says whose it is — `job` rides in the row for exactly that.
+      const p = project(s.project, s.dir);
+      p.sessions.push(s);
+      saw(p, s.status, s.updated);
+    });
+
+    projects.forEach((p) => {
+      const bits = [];
+      const n = (pred, list) => list.filter(pred)
+        .reduce((t, x) => t + (x.count || 1), 0);
+      const tasks = p.tasks.map((t) => t.job);
+      const kids = p.tasks.map((t) => t.session).filter(Boolean);
+      const all = tasks.concat(kids, p.sessions);
+      const blocked = n((x) => x.status === 'needs_input', all);
+      const working = n((x) => x.status === 'running'
+                            || x.status === 'starting', all);
+      const idle = n((x) => x.status === 'idle', all);
+      if (blocked) bits.push(blocked + ' needs you');
+      if (working) bits.push(working + ' working');
+      if (idle) bits.push(idle + ' idle');
+      if (!bits.length) bits.push(all.length + (all.length === 1 ? ' record' : ' records'));
+      p.summary = bits.join(' · ');
+      p.total = all.length;
+    });
+
+    // Most wanting first, then most recent. Array.prototype.sort is stable,
+    // so a tie keeps the server's own ordering rather than inventing one.
+    projects.sort((x, y) => (x.rank - y.rank) || (y.updated - x.updated));
+    return { projects: projects };
   }
 
+  /* One task row, with every argument closed over from this record. */
+  function jobRowEl(j) {
+    const flags = [];
+    // A job whose runner is gone but whose record still says "running" died
+    // without ignis-job.sh writing the ending — say so, because otherwise it
+    // reads as a task that has been busy for hours.
+    if (j.live === false) flags.push({ text: '· process gone' });
+    if (j.perm === 'full') flags.push({ text: '· full permissions' });
+    if (j.focus) flags.push({ text: '· focus', accent: true });
+    // A task is Ignis's own dispatched job: it can be stopped (it has a
+    // process group) and it can be made the default for vague references. It
+    // is never "private" — that mark belongs to sessions the user owns, not
+    // to work Ignis started himself.
+    return agentRow({
+      status: j.status,
+      name: jobTitle(j),
+      actions: jobActions(j),
+      selected: targetKey() === 'job|' + j.id,
+      onSelect: () => selectTarget({ kind: 'job', id: String(j.id),
+                                     label: jobTitle(j), job: true }),
+      flags: flags,
+      meta: (j.name ? 'task ' + j.id + ' · ' : '') + j.agent + ' · '
+            + (STATUS_WORD[j.status] || j.status),
+      sub: j.prompt || j.last_message,
+      // An active task is interesting for how long it has been at it; a
+      // finished one for how long ago it ended.
+      since: j.status === 'running' || j.status === 'starting'
+        ? j.started || j.updated : j.updated,
+      title: j.last_message || j.prompt || '',
+    });
+  }
+
+  /* One session row. `opts.name` renames it for the case where the row sits
+   * under its own task and repeating the project would say nothing. */
+  function sessionRowEl(s, opts) {
+    opts = opts || {};
+    const n = s.count || 1;
+    const folded = n > 1;
+    const label = s.project || s.kind;
+    const flags = [];
+    if (s.private) flags.push({ text: '· private' });
+    if (s.job && !opts.underTask) {
+      flags.push({ text: '· ' + (s.job.name || 'task ' + s.job.id) });
+    }
+    return agentRow({
+      status: s.status,
+      // Inside a project group the project name says nothing — every row
+      // under that header shares it. What distinguishes three claude
+      // sessions in one project is which session each one is, so the row
+      // wears its own id (and a group wears the kind it folds).
+      name: opts.name || (folded ? s.kind + ' ×' + n
+                          : (s.id || s.kind).slice(0, 8)),
+      flags: flags,
+      meta: s.kind + ' · ' + (STATUS_WORD[s.status] || s.status),
+      sub: s.last_message,
+      since: s.updated,
+      selected: !folded && targetKey() === s.kind + '|' + s.id,
+      // Private and folded rows are shown but never addressable.
+      onSelect: (folded || s.private || !s.id) ? null
+        : () => selectTarget({ kind: s.kind, id: s.id, label: label,
+                               job: false }),
+      actions: folded ? [] : sessionActions(s, label),
+      title: (s.dir || '')
+        + (s.private ? '\nprivate — Ignis leaves this session alone' : '')
+        + (folded ? '\n' + n + ' sessions — newest shown'
+          : s.id ? '\n' + s.id : ''),
+    });
+  }
+
+  /* A folded group's "show them individually" line and, when open, the
+   * member rows it stands for. Appended to `into`. */
+  function foldedMembers(s, into) {
+    const n = s.count || 1;
+    const members = s.members || [];
+    if (n <= 1 || !members.length) return;
+    const key = s.kind + '|' + s.project + '|' + s.status;
+    const open = !!S.agentExpanded[key];
+    const label = s.project || s.kind;
+
+    const more = document.createElement('div');
+    more.className = 'agents-more is-link';
+    more.textContent = open
+      ? 'hide the ' + members.length + ' sessions'
+      : 'show the ' + members.length
+        + (members.length < n ? ' most recent' : '') + ' individually';
+    more.addEventListener('click', () => {
+      S.agentExpanded[key] = !open;
+      renderAgents();
+    });
+    into.appendChild(more);
+    if (!open) return;
+
+    const branch = document.createElement('div');
+    branch.className = 'agent-branch';
+    members.forEach((m) => {
+      // Expanded out of a group, each of these is now one exact session — so
+      // it gets the actions and the selection the summary could not carry.
+      const one = Object.assign({}, s, { id: m.id, count: 1,
+                                         updated: m.updated });
+      branch.appendChild(sessionRowEl(one, {
+        name: (m.id || '').slice(0, 8) || '?',
+      }));
+    });
+    into.appendChild(branch);
+  }
+
+  function projectHead(p) {
+    const collapsed = !!S.projCollapsed[p.key];
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'proj-head';
+    b.title = p.dirs.join('\n');
+    b.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+
+    const caret = document.createElement('span');
+    caret.className = 'proj-caret';
+    caret.textContent = collapsed ? '▸' : '▾';
+    b.appendChild(caret);
+
+    const name = document.createElement('span');
+    name.className = 'proj-name';
+    name.textContent = p.name;
+    b.appendChild(name);
+
+    const count = document.createElement('span');
+    count.className = 'proj-count';
+    count.textContent = p.summary;
+    b.appendChild(count);
+
+    b.addEventListener('click', () => {
+      S.projCollapsed[p.key] = !collapsed;
+      renderAgents();
+    });
+    return b;
+  }
+
+  /* Both views of the snapshot, always together: they are the same facts,
+   * and a board that had moved on while the map still showed the old graph
+   * would be worse than having only one of them. */
   function renderAgents() {
+    renderBoard();
+    renderMap();
+  }
+
+  function renderBoard() {
     const a = S.agents;
     const box = el.agents;
     box.textContent = '';
@@ -1484,135 +1754,55 @@
     const stale = S.conn !== 'live' ? ' · stale' : '';
     el.agentsSummary.textContent = (bits.length ? bits.join(' · ') : 'all quiet') + stale;
 
-    const jobs = a.jobs || [];
-    const sessions = a.sessions || [];
+    const model = agentModel(a);
 
-    if (jobs.length) {
-      box.appendChild(groupLabel('tasks'));
-      jobs.forEach((j) => {
-        const flags = [];
-        // A job whose runner is gone but whose record still says "running"
-        // died without ignis-job.sh writing the ending — say so, because
-        // otherwise it reads as a task that has been busy for hours.
-        if (j.live === false) flags.push({ text: '· process gone' });
-        if (j.perm === 'full') flags.push({ text: '· full permissions' });
-        if (j.focus) flags.push({ text: '· focus', accent: true });
-        // A task is Ignis's own dispatched job: it can be stopped (it has a
-        // process group) and it can be made the default for vague references.
-        // It is never "private" — that mark belongs to sessions the user
-        // owns, not to work Ignis started himself.
-        box.appendChild(
-          agentRow({
-            status: j.status,
-            name: jobTitle(j),
-            actions: jobActions(j),
-            selected: targetKey() === 'job|' + j.id,
-            onSelect: () => selectTarget({ kind: 'job', id: String(j.id),
-                                           label: jobTitle(j), job: true }),
-            flags,
-            meta:
-              (j.name ? 'task ' + j.id + ' · ' : '') +
-              j.agent +
-              ' · ' +
-              j.project +
-              ' · ' +
-              (STATUS_WORD[j.status] || j.status),
-            sub: j.prompt || j.last_message,
-            // An active task is interesting for how long it has been at it;
-            // a finished one for how long ago it ended.
-            since:
-              j.status === 'running' || j.status === 'starting'
-                ? j.started || j.updated
-                : j.updated,
-            title: j.last_message || j.prompt || '',
-          })
-        );
+    model.projects.forEach((p) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'agent-project';
+      wrap.appendChild(projectHead(p));
+      if (S.projCollapsed[p.key]) {
+        box.appendChild(wrap);
+        return;
+      }
+
+      const branch = document.createElement('div');
+      branch.className = 'agent-branch';
+      p.tasks.forEach((t) => {
+        branch.appendChild(jobRowEl(t.job));
+        // The edge that used to be invisible. A task and the session it runs
+        // as are ONE process; before 2026-08-14 they were a row near the top
+        // and an unrelated-looking row further down.
+        if (!t.session) return;
+        const sub = document.createElement('div');
+        sub.className = 'agent-branch is-runs-as';
+        const note = document.createElement('div');
+        note.className = 'branch-note';
+        note.textContent = 'runs as';
+        sub.appendChild(note);
+        sub.appendChild(sessionRowEl(t.session, {
+          underTask: true,
+          name: (t.session.id || '').slice(0, 8) || t.session.kind,
+        }));
+        branch.appendChild(sub);
       });
-    }
 
-    if (sessions.length) {
-      box.appendChild(groupLabel('sessions'));
-      sessions.forEach((s) => {
+      p.sessions.forEach((s) => {
         // `count` > 1 is an aggregate row: several sessions of the same kind
         // in the same project and the same state, folded together exactly as
         // the spoken status report folds them. The age and the last message
-        // belong to the most recently active one.
-        const n = s.count || 1;
-        const key = s.kind + '|' + s.project + '|' + s.status;
-        const open = !!S.agentExpanded[key];
-        const members = s.members || [];
-
-        // A folded row is a summary, and a row action on a summary is a lie:
-        // "make this private" would mark exactly one of the four sessions it
-        // claims to stand for. So a group offers expansion instead, and the
-        // actions live on the individual rows underneath it. It cannot be a
-        // send target either, for exactly the same reason — there is no one
-        // identity for the box to carry.
-        const label = s.project || s.kind;
-        const folded = n > 1;
-        box.appendChild(
-          agentRow({
-            status: s.status,
-            name: s.project + (folded ? ' ×' + n : ''),
-            flags: s.private ? [{ text: '· private' }] : [],
-            meta: s.kind + ' · ' + (STATUS_WORD[s.status] || s.status),
-            sub: s.last_message,
-            since: s.updated,
-            selected: !folded && targetKey() === s.kind + '|' + s.id,
-            // Private and folded rows are shown but never addressable.
-            onSelect: (folded || s.private || !s.id) ? null
-              : () => selectTarget({ kind: s.kind, id: s.id, label: label,
-                                     job: false }),
-            actions: folded ? [] : sessionActions(s, label),
-            title:
-              (s.dir || '') +
-              (s.private ? '\nprivate — Ignis leaves this session alone' : '') +
-              (folded ? '\n' + n + ' sessions — newest shown'
-                : s.id ? '\n' + s.id : ''),
-          })
-        );
-
-        if (folded && members.length) {
-          const more = document.createElement('div');
-          more.className = 'agents-more is-link';
-          more.textContent = open
-            ? 'hide the ' + members.length + ' sessions'
-            : 'show the ' + members.length +
-              (members.length < n ? ' most recent' : '') + ' individually';
-          more.addEventListener('click', () => {
-            S.agentExpanded[key] = !open;
-            renderAgents();
-          });
-          box.appendChild(more);
-          if (open) {
-            members.forEach((m) => {
-              // Expanded out of a group, each of these is now one exact
-              // session — so it gets the actions and the selection the
-              // summary above it could not carry.
-              const one = { ...s, id: m.id };
-              box.appendChild(
-                agentRow({
-                  status: s.status,
-                  name: (m.id || '').slice(0, 8) || '?',
-                  flags: [],
-                  meta: s.kind + ' · ' + s.project + ' · ' +
-                        (STATUS_WORD[s.status] || s.status),
-                  since: m.updated,
-                  selected: targetKey() === s.kind + '|' + m.id,
-                  onSelect: (s.private || !m.id) ? null
-                    : () => selectTarget({ kind: s.kind, id: m.id,
-                                           label: label, job: false }),
-                  actions: sessionActions(one, label),
-                  title: (s.dir || '') + (m.id ? '\n' + m.id : ''),
-                })
-              );
-            });
-          }
-        }
+        // belong to the most recently active one. A row action on a summary
+        // would be a lie — "make this private" would mark exactly one of the
+        // four — so a group offers expansion instead and the actions live on
+        // the rows underneath.
+        branch.appendChild(sessionRowEl(s));
+        foldedMembers(s, branch);
       });
-    }
 
-    if (!jobs.length && !sessions.length) {
+      wrap.appendChild(branch);
+      box.appendChild(wrap);
+    });
+
+    if (!model.projects.length) {
       const p = document.createElement('div');
       p.className = 'agents-empty';
       p.textContent = 'Nothing running.';
@@ -1655,6 +1845,398 @@
   el.agentsRefresh.addEventListener('click', () => {
     if (!sendJSON({ t: 'agents' })) sys('warn', 'Not connected — cannot refresh.');
   });
+
+  /* ------------------------------------------------------------------ *
+   * The agent map (protocol §3.6)
+   *
+   * The board answers "what is running". The map answers "how does any of
+   * it relate to the rest", which a list cannot: Ignis, the projects he can
+   * reach, the tasks he dispatched into them, and — the edge that was
+   * invisible until the snapshot carried it — the session each of those
+   * tasks actually IS.
+   *
+   * Drawn by hand into SVG because `web/` has no build step and no
+   * dependencies (§0), and a graph library would be both. The layout is the
+   * simple tidy-tree: leaves take the next free row, a parent sits at the
+   * midpoint of its children. That is exact for this shape (every node has
+   * one parent) and fits in a screenful of code.
+   *
+   * It is a TAB, not an overlay: the talk bar, the composer and "Be quiet"
+   * stay reachable underneath, and Esc keeps meaning "shut him up" rather
+   * than "close the dialog".
+   * ------------------------------------------------------------------ */
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const MAP_ROW = 40;      // node box height
+  const MAP_GAP = 8;       // vertical space between leaves
+  const MAP_HGAP = 44;     // horizontal space between columns
+  const MAP_W = { 0: 104, 1: 178, 2: 248 };   // box width by depth (2 = deeper)
+
+  function svgEl(tag, attrs) {
+    const e = document.createElementNS(SVG_NS, tag);
+    Object.keys(attrs || {}).forEach((k) => e.setAttribute(k, attrs[k]));
+    return e;
+  }
+
+  /* Text is clipped in code rather than by an SVG clip path: a name cut at a
+   * character boundary with an ellipsis reads; one sliced mid-glyph by a
+   * clip rectangle looks like a rendering bug. */
+  function fit(text, chars) {
+    const s = String(text || '');
+    return s.length <= chars ? s : s.slice(0, Math.max(1, chars - 1)) + '…';
+  }
+
+  const widthAt = (d) => MAP_W[d] || MAP_W[2];
+
+  /* The graph, from the same model the board draws. Nothing here reads the
+   * snapshot directly — see agentModel's note. */
+  function mapNodes(model) {
+    const sessionNode = (s, opts) => {
+      opts = opts || {};
+      const n = s.count || 1;
+      const folded = n > 1;
+      const label = s.project || s.kind;
+      const key = folded ? 'group|' + s.kind + '|' + s.project + '|' + s.status
+        : s.kind + '|' + s.id;
+      const groupKey = s.kind + '|' + s.project + '|' + s.status;
+      const node = {
+        key: key,
+        kind: 'session',
+        name: opts.name || (folded ? s.kind + ' ×' + n : (s.id || '?').slice(0, 8)),
+        meta: s.kind + ' · ' + (STATUS_WORD[s.status] || s.status)
+              + (s.private ? ' · private' : ''),
+        status: s.status,
+        since: s.updated,
+        body: s.last_message,
+        title: (s.dir || '') + (s.id ? '\n' + s.id : ''),
+        edge: opts.runs ? 'is-runs' : '',
+        children: [],
+        actions: (folded || s.private) ? [] : sessionActions(s, label),
+      };
+      // A folded group is one node that says how many it stands for, and
+      // opens into them on a click — the same expansion the board offers,
+      // through the same state, so the two views agree about what is open.
+      if (folded) {
+        node.title = n + ' sessions — expand to act on one';
+        node.onPick = () => {
+          S.agentExpanded[groupKey] = !S.agentExpanded[groupKey];
+          renderAgents();
+        };
+        if (S.agentExpanded[groupKey]) {
+          (s.members || []).forEach((m) => {
+            node.children.push(sessionNode(
+              Object.assign({}, s, { id: m.id, count: 1, updated: m.updated }),
+              {}));
+          });
+        }
+      } else if (s.private) {
+        // Inert here for the same reason as on the board: addressing it is
+        // the act the mark exists to prevent.
+        node.title += '\nprivate — Ignis leaves this session alone';
+      } else if (s.id) {
+        node.target = { kind: s.kind, id: s.id, label: label, job: false };
+      }
+      return node;
+    };
+
+    const projects = model.projects.map((p) => {
+      const kids = [];
+      p.tasks.forEach((t) => {
+        const j = t.job;
+        const node = {
+          key: 'job|' + j.id,
+          kind: 'job',
+          name: jobTitle(j),
+          meta: 'task ' + j.id + ' · ' + j.agent + ' · '
+                + (STATUS_WORD[j.status] || j.status)
+                + (j.perm === 'full' ? ' · full' : ''),
+          status: j.status,
+          since: j.status === 'running' || j.status === 'starting'
+            ? j.started || j.updated : j.updated,
+          body: j.prompt || j.last_message,
+          title: j.prompt || '',
+          focus: !!j.focus,
+          gone: j.live === false,
+          children: [],
+          actions: jobActions(j),
+          target: { kind: 'job', id: String(j.id), label: jobTitle(j),
+                    job: true },
+        };
+        if (t.session) {
+          node.children.push(sessionNode(t.session, {
+            runs: true,
+            name: (t.session.id || '').slice(0, 8) || t.session.kind,
+          }));
+        }
+        kids.push(node);
+      });
+      p.sessions.forEach((s) => kids.push(sessionNode(s, {})));
+      return {
+        key: 'proj|' + p.key,
+        kind: 'proj',
+        name: p.name,
+        meta: p.summary,
+        title: p.dirs.join('\n'),
+        children: kids,
+        actions: [],
+      };
+    });
+
+    return {
+      key: 'root',
+      kind: 'root',
+      name: 'IGNIS',
+      meta: projects.length + (projects.length === 1 ? ' project' : ' projects'),
+      title: 'this machine — everything below is reachable from here',
+      children: projects,
+      actions: [],
+    };
+  }
+
+  /* Tidy tree, left to right. Returns every node in draw order and the size
+   * of the drawing. */
+  function layoutMap(root) {
+    const colX = [0];
+    for (let d = 1; d < 8; d += 1) colX[d] = colX[d - 1] + widthAt(d - 1) + MAP_HGAP;
+    const flat = [];
+    let cursor = 0;
+    const walk = (n, d) => {
+      n.d = d;
+      n.w = widthAt(d);
+      n.x = colX[d];
+      flat.push(n);
+      if (n.children.length) {
+        n.children.forEach((c) => walk(c, d + 1));
+        const kids = n.children;
+        n.y = (kids[0].y + kids[kids.length - 1].y) / 2;
+      } else {
+        n.y = cursor;
+        cursor += MAP_ROW + MAP_GAP;
+      }
+    };
+    walk(root, 0);
+    let right = 0;
+    flat.forEach((n) => { right = Math.max(right, n.x + n.w); });
+    return { nodes: flat, width: right, height: Math.max(cursor - MAP_GAP, MAP_ROW) };
+  }
+
+  function edgePath(a, b) {
+    const x1 = a.x + a.w;
+    const y1 = a.y + MAP_ROW / 2;
+    const x2 = b.x;
+    const y2 = b.y + MAP_ROW / 2;
+    const mid = x1 + (x2 - x1) / 2;
+    return 'M' + x1 + ',' + y1 + ' C' + mid + ',' + y1
+      + ' ' + mid + ',' + y2 + ' ' + x2 + ',' + y2;
+  }
+
+  function mapNodeEl(n) {
+    const cls = ['node'];
+    if (S.mapPick === n.key) cls.push('is-selected');
+    else if (n.target && targetKey() === n.target.kind + '|' + n.target.id) {
+      cls.push('is-selected');
+    }
+    if (n.focus) cls.push('is-focus');
+    if (n.gone) cls.push('is-gone');
+    const act = n.target || n.onPick;
+    if (!act && n.kind !== 'proj' && n.kind !== 'root') cls.push('is-inert');
+
+    const g = svgEl('g', {
+      class: cls.join(' '),
+      transform: 'translate(' + n.x + ',' + n.y + ')',
+    });
+    const boxCls = 'n-box' + (n.kind === 'root' ? ' n-root'
+      : n.kind === 'proj' ? ' n-proj' : '');
+    g.appendChild(svgEl('rect', { class: boxCls, x: 0, y: 0,
+                                  width: n.w, height: MAP_ROW, rx: 8 }));
+
+    // A task is work IGNIS started; a session is one that was already there.
+    // Same box, one mark — the graph would otherwise draw the distinction
+    // only in the meta line, which is the line you read last.
+    if (n.kind === 'job') {
+      g.appendChild(svgEl('rect', { class: 'n-tag', x: 0, y: 9,
+                                    width: 3, height: MAP_ROW - 18, rx: 1.5 }));
+    }
+
+    let tx = 12;
+    if (n.status) {
+      g.appendChild(svgEl('circle', { class: 'n-dot s-' + n.status,
+                                      cx: 14, cy: MAP_ROW / 2, r: 4 }));
+      tx = 26;
+    }
+    const age = n.since ? ago(n.since) : '';
+    // Roughly 6.6 px per character at 12 px in the UI sans, 6 px at 10 px
+    // mono. Approximate on purpose: this decides where to put an ellipsis,
+    // and being a character out costs nothing.
+    const room = n.w - tx - 12 - (age ? age.length * 6.5 + 8 : 0);
+    const dim = n.status === 'idle' || n.status === 'done'
+      || n.status === 'stopped';
+    const name = svgEl('text', { class: 'n-name' + (dim ? ' dim' : ''),
+                                 x: tx, y: 17 });
+    name.textContent = fit(n.name, Math.max(4, Math.floor(room / 6.6)));
+    g.appendChild(name);
+    const meta = svgEl('text', { class: 'n-meta', x: tx, y: 30 });
+    meta.textContent = fit(n.meta, Math.max(4, Math.floor((n.w - tx - 10) / 6)));
+    g.appendChild(meta);
+    if (age) {
+      const t = svgEl('text', { class: 'n-age', x: n.w - 10, y: 17 });
+      t.textContent = age;
+      g.appendChild(t);
+    }
+
+    const title = svgEl('title', {});
+    title.textContent = [n.name, n.meta, n.title, n.body]
+      .filter(Boolean).join('\n');
+    g.appendChild(title);
+
+    // Every node can be inspected — that is what the strip below the graph
+    // is for — but only one that carries an exact identity can be addressed.
+    g.setAttribute('tabindex', '0');
+    g.setAttribute('role', 'button');
+    const pick = () => {
+      S.mapPick = n.key;
+      if (n.onPick) { n.onPick(); return; }
+      if (n.target) selectTarget(n.target);
+      else renderAgents();
+    };
+    g.addEventListener('click', pick);
+    g.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); }
+    });
+    return g;
+  }
+
+  // `k-` prefixed so a swatch cannot inherit an unrelated rule from this
+  // page's single global stylesheet — `line` did exactly that.
+  const LEGEND = [
+    ['k-ok', 'working'],
+    ['k-warn', 'needs you'],
+    ['', 'idle'],
+    ['k-task', 'a task Ignis dispatched'],
+    ['k-focus', 'focus — “tell him to…” means this'],
+    ['k-runs', 'runs as — one process, both rows'],
+    ['k-gone', 'process gone'],
+  ];
+
+  function renderMapLegend() {
+    if (el.mapLegend.childElementCount) return;   // static; built once
+    LEGEND.forEach(([kind, text]) => {
+      const s = document.createElement('span');
+      const key = document.createElement('i');
+      key.className = 'map-key' + (kind ? ' ' + kind : '');
+      s.appendChild(key);
+      const label = document.createElement('span');
+      label.textContent = text;
+      s.appendChild(label);
+      el.mapLegend.appendChild(s);
+    });
+  }
+
+  function renderMapDetail(nodes) {
+    const box = el.mapDetail;
+    box.textContent = '';
+    const n = nodes.filter((x) => x.key === S.mapPick)[0];
+    if (!n) { box.hidden = true; return; }
+    box.hidden = false;
+
+    const head = document.createElement('div');
+    head.className = 'map-detail-head';
+    const name = document.createElement('span');
+    name.className = 'map-detail-name';
+    name.textContent = n.name;
+    head.appendChild(name);
+    const meta = document.createElement('span');
+    meta.className = 'map-detail-meta';
+    meta.textContent = n.meta + (n.since ? ' · ' + ago(n.since) : '');
+    head.appendChild(meta);
+    box.appendChild(head);
+
+    const body = n.body || n.title;
+    if (body) {
+      const p = document.createElement('div');
+      p.className = 'map-detail-body';
+      p.textContent = body;
+      box.appendChild(p);
+    }
+    // The board's own action descriptors, rendered by the board's own
+    // builder: a click here IS the click over there, including which of them
+    // stops to ask first.
+    const acts = actionsEl(n.actions || []);
+    if (acts) box.appendChild(acts);
+  }
+
+  function renderMap() {
+    const canvas = el.mapCanvas;
+    // The graph is redrawn on every snapshot AND on every age tick, and
+    // replacing the children resets the scroll box. A map you had scrolled
+    // to the interesting corner would jump back to Ignis every 15 seconds.
+    const sx = canvas.scrollLeft || 0;
+    const sy = canvas.scrollTop || 0;
+    canvas.textContent = '';
+    renderMapLegend();
+
+    if (!S.agents) {
+      const p = document.createElement('div');
+      p.className = 'map-empty';
+      p.textContent = S.ws ? 'Waiting for the first snapshot…' : 'Not connected.';
+      canvas.appendChild(p);
+      el.mapDetail.hidden = true;
+      return;
+    }
+
+    const root = mapNodes(agentModel(S.agents));
+    if (!root.children.length) {
+      const p = document.createElement('div');
+      p.className = 'map-empty';
+      p.textContent = 'Nothing running — no tasks, no tracked sessions.';
+      canvas.appendChild(p);
+      el.mapDetail.hidden = true;
+      return;
+    }
+
+    const laid = layoutMap(root);
+    const svg = svgEl('svg', {
+      width: laid.width, height: laid.height,
+      viewBox: '0 0 ' + laid.width + ' ' + laid.height,
+      role: 'img', 'aria-label': 'Agents on this machine, as a graph',
+    });
+    // Edges under nodes, in one pass each: a line crossing a box would
+    // otherwise depend on which parent happened to be drawn last.
+    const edges = svgEl('g', {});
+    laid.nodes.forEach((n) => {
+      n.children.forEach((c) => {
+        edges.appendChild(svgEl('path', {
+          class: 'edge' + (c.edge ? ' ' + c.edge : '')
+                 + (n.focus || c.focus ? ' is-focus' : ''),
+          d: edgePath(n, c),
+        }));
+      });
+    });
+    svg.appendChild(edges);
+    laid.nodes.forEach((n) => svg.appendChild(mapNodeEl(n)));
+    canvas.appendChild(svg);
+    canvas.scrollLeft = sx;
+    canvas.scrollTop = sy;
+
+    renderMapDetail(laid.nodes);
+  }
+
+  function setView(v) {
+    S.view = v;
+    el.log.hidden = v !== 'log';
+    el.map.hidden = v !== 'map';
+    el.followRow.hidden = v !== 'log';
+    el.mapNote.hidden = v !== 'map';
+    el.mapNote.textContent = 'click a node to address it';
+    el.tabLog.classList.toggle('is-on', v === 'log');
+    el.tabMap.classList.toggle('is-on', v === 'map');
+    el.tabLog.setAttribute('aria-selected', String(v === 'log'));
+    el.tabMap.setAttribute('aria-selected', String(v === 'map'));
+    if (v === 'map') renderMap();
+  }
+
+  el.tabLog.addEventListener('click', () => setView('log'));
+  el.tabMap.addEventListener('click', () => setView('map'));
 
   /* ------------------------------------------------------------------ *
    * The send box (protocol §3.4)
@@ -2440,6 +3022,7 @@
   setConn('idle', 'Not connected');
   renderPills();
   renderMode();
+  setView(S.view);
   renderAgents();
   // The op-driven panels stay hidden until {"t":"ops"} says which of them
   // this page may actually invoke.

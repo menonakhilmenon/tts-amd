@@ -11,9 +11,9 @@ from peft import LoraConfig, get_peft_model
 from datasets import load_from_disk
 
 MODEL_NAME = "canopylabs/orpheus-3b-0.1-ft"
-DATASET_PATH = "/var/mnt/hdd/tts-amd/orpheus/training_data_v11/tokenized_dataset"
-LORA_OUTPUT = "/var/mnt/hdd/tts-amd/orpheus/ignis_lora_adapters_v11"
-MERGED_OUTPUT = "/var/mnt/hdd/tts-amd/orpheus/ignis_model_merged_v11"
+DATASET_PATH = "/home/akhil/tts-amd/orpheus/training_data_v11/tokenized_dataset"
+LORA_OUTPUT = "/home/akhil/tts-amd/orpheus/ignis_lora_adapters_v11"
+MERGED_OUTPUT = "/home/akhil/tts-amd/orpheus/ignis_model_merged_v11"
 
 print("Loading tokenizer...")
 tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
@@ -66,7 +66,7 @@ training_args = TrainingArguments(
     weight_decay=0.001,
     lr_scheduler_type="linear",
     seed=3407,
-    output_dir="/var/mnt/hdd/tts-amd/orpheus/outputs_v11",
+    output_dir="/home/akhil/tts-amd/orpheus/outputs_v11",
     bf16=True,
     use_cpu=False,
     report_to="none",
@@ -85,7 +85,7 @@ trainer = Trainer(
 )
 
 import glob
-ckpts = glob.glob("/var/mnt/hdd/tts-amd/orpheus/outputs_v11/checkpoint-*")
+ckpts = glob.glob("/home/akhil/tts-amd/orpheus/outputs_v11/checkpoint-*")
 trainer.train(resume_from_checkpoint=max(ckpts, key=lambda p: int(p.rsplit("-",1)[1])) if ckpts else None)
 
 print("Saving LoRA adapters...")

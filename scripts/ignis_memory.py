@@ -40,7 +40,7 @@ import subprocess
 import sys
 import time
 
-REPO = "/var/mnt/hdd/tts-amd"
+REPO = "/home/akhil/tts-amd"
 AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR",
                             os.path.join(REPO, ".voice", "agents"))
 MEM_DIR = os.path.join(AGENTS_DIR, "memory")

@@ -64,12 +64,12 @@ speech path, close the descriptor.
 
 **4. The utterance was discarded by the barge-in epoch.** Every recording start runs
 `scripts/hush.sh`, which bumps `.voice/speak-epoch`. Anything that captured the old
-epoch — a queued `agentspeak`, an ack, a murmur, a streaming reply sentence —
+epoch — a queued `agentspeak`, an ack, a streaming reply sentence —
 re-checks it under the lock and discards itself rather than speaking over your new
 recording. The text is still logged and still answerable; it just never plays.
 Discard reasons are recorded in `.voice/speak-debug.log`.
 
-**5. `--ttl` expired.** Acks and murmurs are only worth hearing *now*, so they pass a
+**5. `--ttl` expired.** Acks are only worth hearing *now*, so they pass a
 TTL and are dropped if they waited longer than that for the lock. That is correct
 behaviour, not a fault, but it does mean a busy speech queue eats short utterances.
 
@@ -1110,7 +1110,7 @@ journalctl --user -u ydotoold -n 50
 | Command | What it proves |
 |---|---|
 | `bash <repo>/scripts/validate-voice.sh` | End-to-end voice flows: Ollama on 8000, `ydotoold`, TTS to WAV, WAV to STT, a null-sink loopback through `listen`, physical mic peak, `agentspeak`, the voicemode gate, simulated Stop and Notification hooks, real agent round-trips, the plugin recursion guard, and hotkey registration. `--quick` skips the slow agent round-trips. |
-| `bash <repo>/scripts/validate-ignis.sh` | The controller: routing, registry, hooks, job stop, focus, elevated-dispatch confirmation, undo, reminder parsing and firing, diff, clarification, media-noise gates, vocabulary fixing, wake demotion, memory tiers, dream with local fallback, murmurs, barge-in, the STT daemon, a real dispatch and real speech. Runs against a sandboxed agents directory. `--quick` skips the slow checks. |
+| `bash <repo>/scripts/validate-ignis.sh` | The controller: routing, registry, hooks, job stop, focus, elevated-dispatch confirmation, undo, reminder parsing and firing, diff, clarification, media-noise gates, vocabulary fixing, wake demotion, memory tiers, dream with local fallback, barge-in, the STT daemon, a real dispatch and real speech. Runs against a sandboxed agents directory. `--quick` skips the slow checks. |
 | `bash <repo>/scripts/bench-voice.sh` | Per-stage latency, silent and sandboxed: STT, clarify, route, ack, status, chat, recall, TTS, and a cloud reference call. Appends to `.voice/bench-history.log`. |
 | `<repo>/transcribe <repo>/.voice/stt-test.wav` | STT round-trip; also the way to warm the daemon after a reboot |
 | `_speak_raw "testing"` | TTS only — no LLM, no lock, no voicemode gate |

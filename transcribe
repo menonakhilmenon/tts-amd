@@ -4,7 +4,7 @@
 # Unix socket directly from the host for low latency.
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 SOCKET="${REPO_DIR}/orpheus/.stt.sock"
 PYTHON="${REPO_DIR}/.venv/bin/python"
 STT_PY="${REPO_DIR}/orpheus/transcribe.py"
@@ -23,7 +23,7 @@ STT_LOG="${REPO_DIR}/.voice/stt-daemon.log"
 check_daemon() {
     /usr/bin/python3 - "$SOCKET" <<'EOF' 2>/dev/null
 import sys, os
-sys.path.insert(0, os.path.join("/var/mnt/hdd/tts-amd", "orpheus"))
+sys.path.insert(0, os.path.join("/home/akhil/tts-amd", "orpheus"))
 from ipc import ping
 sys.exit(0 if ping(sys.argv[1]) else 1)
 EOF

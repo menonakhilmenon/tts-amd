@@ -34,7 +34,7 @@ set -euo pipefail
 # DIFFERENT variable from ignis_agents.py's IGNIS_AGENTS_DIR, which redirects
 # only the mutable job state — this one moves the machine-wide records too,
 # which is exactly what a test wants and exactly what a hook must not do.
-AGENTS_ROOT="${IGNIS_REGISTRY_ROOT:-/var/mnt/hdd/tts-amd/.voice/agents}"
+AGENTS_ROOT="${IGNIS_REGISTRY_ROOT:-/home/akhil/tts-amd/.voice/agents}"
 
 REG_DIR="${AGENTS_ROOT}/registry"
 # Privacy marks live OUTSIDE the record they describe, and that is the whole

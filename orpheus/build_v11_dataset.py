@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/.venv/bin/python
+#!/home/akhil/tts-amd/.venv/bin/python
 """Build the v11 original-audio dataset from transcribed Ignis clips.
 
 Applies the final quality gate to ignis_transcripts.tsv, resamples the
@@ -18,7 +18,7 @@ import csv
 import torch
 import torchaudio
 
-BASE = "/var/mnt/hdd/tts-amd/orpheus/training_data_v11"
+BASE = "/home/akhil/tts-amd/orpheus/training_data_v11"
 TRANSCRIPTS = os.path.join(BASE, "ignis_transcripts.tsv")
 WAV_DIR = os.path.join(BASE, "wav")
 OUT_DIR = os.path.join(BASE, "original")

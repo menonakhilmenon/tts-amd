@@ -340,7 +340,6 @@ that tightens those floors while the room is noisy.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `IGNIS_MURMUR_DELAYS` | `6,14` | Comma-separated seconds at which Ignis murmurs something while a long call is still running, so a wait does not sound like a hang. Empty disables the murmurs. |
 | `IGNIS_DISPATCH_DEFAULT` | `""` (empty) | Project name to assume when a dispatch command names none. Empty means Ignis asks which project instead of guessing. |
 | `SWEEP_H` | `12` | Hours after which an agent session still marked `running` or `needs_input` is reconciled to `ended` by the registry sweep. Stale records otherwise pollute every status report. |
 
@@ -488,7 +487,6 @@ cloud-only and will simply error; use plain `speak` instead.
 | Want | Set |
 |---|---|
 | No wake and dismiss chimes | `HANDSFREE_NO_ACK=1` |
-| No "still working on it" murmurs | `IGNIS_MURMUR_DELAYS=` (empty) |
 | Other audio ducked less severely | `DUCK_PCT=60` |
 | Nothing spoken at all, but still acted on | `IGNIS_NO_SPEAK=1` |
 | Nothing spoken, nothing acted on | `voicemode off` |

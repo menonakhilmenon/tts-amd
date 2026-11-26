@@ -12,7 +12,7 @@
 # with a lock so overlapping calls queue instead of talking over each other.
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 VOICE_DIR="${REPO_DIR}/.voice"
 LOCK="${VOICE_DIR}/speak.lock"
 EPOCH_FILE="${VOICE_DIR}/speak-epoch"
@@ -81,8 +81,7 @@ speak_locked() {
     _h="$(mktemp "${VOICE_DIR}/.holder.XXXXXX" 2>/dev/null)" \
         && printf 'since %s pid=%s: %s' "$(date '+%F %T')" "$$" "${1:0:80}" > "$_h" \
         && mv -f "$_h" "${VOICE_DIR}/speak-lock-holder" 2>/dev/null || true
-    # --ttl: acks and murmurs are only worth hearing NOW — one spoken
-    # "bear with me" landing 90s late (behind a long reply on this lock)
+    # --ttl: acks are only worth hearing NOW — one landing 90s late (behind a long reply on this lock)
     # is worse than silence. Expired filler drops; real replies never
     # set a TTL.
     if [ "$TTL" -gt 0 ] && [ $(( $(date +%s) - ENQUEUE_TS )) -gt "$TTL" ]; then

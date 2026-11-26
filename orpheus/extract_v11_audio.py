@@ -19,7 +19,7 @@ import subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from earc_extract import parse, read_entry
 
-BASE = "/var/mnt/hdd/tts-amd/orpheus/training_data_v11"
+BASE = "/home/akhil/tts-amd/orpheus/training_data_v11"
 INDEX = os.path.join(BASE, "earc_audio_index.tsv")
 RAW_DIR = os.path.join(BASE, "raw_banks")
 WAV_DIR = os.path.join(BASE, "wav")

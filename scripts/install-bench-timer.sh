@@ -7,7 +7,7 @@
 # during game mode: ExecCondition skips while gamemode.state exists.
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 UNIT_DIR="${HOME}/.config/systemd/user"
 mkdir -p "$UNIT_DIR"
 

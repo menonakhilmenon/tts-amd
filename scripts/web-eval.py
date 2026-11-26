@@ -38,7 +38,7 @@ Exit status is 0 only if every assertion passed.
 **Run it under the project venv** — it needs numpy, `websockets`, and
 faster-whisper's audio decoder:
 
-    /var/mnt/hdd/tts-amd/.venv/bin/python scripts/web-eval.py --suite all
+    /home/akhil/tts-amd/.venv/bin/python scripts/web-eval.py --suite all
 
 Two deliberate constraints, both about not breaking the live machine:
 
@@ -67,7 +67,7 @@ import socket
 import sys
 import time
 
-REPO = "/var/mnt/hdd/tts-amd"
+REPO = "/home/akhil/tts-amd"
 
 try:
     import numpy as np

@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-REPO = "/var/mnt/hdd/tts-amd"
+REPO = "/home/akhil/tts-amd"
 CLIP_DIR = os.path.join(REPO, ".voice", "stt-eval")
 SPEAK = os.path.join(REPO, "orpheus", "speak.py")
 VENV_PY = os.path.join(REPO, ".venv", "bin", "python")

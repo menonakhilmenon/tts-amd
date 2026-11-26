@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/.venv/bin/python
+#!/home/akhil/tts-amd/.venv/bin/python
 """Select Ignis clips (kNN scores) and transcribe with Whisper medium.
 
 Selection: (knn_ignis > 0.5 AND margin > 0.08 AND 1s <= dur <= 15s)
@@ -16,7 +16,7 @@ import csv
 import torch
 import whisper
 
-BASE = "/var/mnt/hdd/tts-amd/orpheus/training_data_v11"
+BASE = "/home/akhil/tts-amd/orpheus/training_data_v11"
 SCORES = os.path.join(BASE, "speaker_scores_knn.tsv")
 WAV_DIR = os.path.join(BASE, "wav")
 OUT = os.path.join(BASE, "ignis_transcripts.tsv")

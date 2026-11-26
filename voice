@@ -14,7 +14,7 @@
 # via local Orpheus TTS. Say or type "quit" to exit.
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 AGENT="claude"
 MODEL=""
 SPEAK=1

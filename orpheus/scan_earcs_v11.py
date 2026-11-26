@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from earc_extract import parse
 
 ROOT = "/var/mnt/hdd/SteamLibrary/steamapps/common/FINAL FANTASY XV/datas"
-OUT = "/var/mnt/hdd/tts-amd/orpheus/training_data_v11/earc_audio_index.tsv"
+OUT = "/home/akhil/tts-amd/orpheus/training_data_v11/earc_audio_index.tsv"
 
 
 def main():

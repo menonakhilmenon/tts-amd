@@ -4,7 +4,7 @@
 # voicemode toggle) and pushes to the phone in case he's away.
 set -uo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 TEXT="${1:-this is the reminder you asked for.}"
 
 "${REPO_DIR}/agentspeak" --force --raw --source ignis -- \

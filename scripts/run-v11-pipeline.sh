@@ -4,8 +4,8 @@
 # extraction; see ignis_v8.md). Run inside the container:
 #   ./scripts/dbox.sh run scripts/run-v11-pipeline.sh
 set -euo pipefail
-cd /var/mnt/hdd/tts-amd/orpheus
-V=/var/mnt/hdd/tts-amd/.venv/bin/python
+cd /home/akhil/tts-amd/orpheus
+V=/home/akhil/tts-amd/.venv/bin/python
 
 echo "=== Phase 5: assemble + SNAC tokenize (v11) ==="
 # gfx1201 GPU occasionally throws HSA exceptions mid-encode; the map

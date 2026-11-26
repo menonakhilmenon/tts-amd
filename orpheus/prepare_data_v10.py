@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/.venv/bin/python
+#!/home/akhil/tts-amd/.venv/bin/python
 """v10 data prep: re-cut the ORIGINAL FFXV Ignis game audio into clips.
 
 Recovered from the deleted v1 prepare_data.py (git 5103676^). v8 and v9
@@ -26,7 +26,7 @@ from datasets import Dataset, Audio, Features, Value
 import soundfile as sf
 
 SOURCE_AUDIO = "/home/akhil/Downloads/Final Fantasy XV_ All Ignis Voice Sounds.mp3"
-OUTPUT_DIR = "/var/mnt/hdd/tts-amd/orpheus/training_data_v10/original"
+OUTPUT_DIR = "/home/akhil/tts-amd/orpheus/training_data_v10/original"
 CLIPS_DIR = os.path.join(OUTPUT_DIR, "clips")
 METADATA_PATH = os.path.join(OUTPUT_DIR, "metadata.csv")
 DATASET_PATH = os.path.join(OUTPUT_DIR, "raw_dataset")

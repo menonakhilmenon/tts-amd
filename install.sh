@@ -25,7 +25,7 @@ set -euo pipefail
 
 # The path this repo was authored against. Every script in the tree carries it
 # as a literal; the `relocate` stage rewrites it to wherever you cloned.
-SENTINEL_PATH="/var/mnt/hdd/tts-amd"
+SENTINEL_PATH="/home/akhil/tts-amd"
 
 # Where this script actually lives — the real repo root.
 REPO_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"

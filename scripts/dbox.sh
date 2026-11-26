@@ -2,7 +2,7 @@
 set -euo pipefail
 
 CONTAINER_NAME="tts-amd"
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 
 check_container() {
     if ! distrobox list 2>/dev/null | grep -q "${CONTAINER_NAME}"; then

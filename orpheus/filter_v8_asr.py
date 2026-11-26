@@ -8,10 +8,10 @@ import wave
 import struct
 import numpy as np
 
-INPUT_DIR = "/var/mnt/hdd/tts-amd/orpheus/training_data_v8/synthetic"
-METADATA_PATH = "/var/mnt/hdd/tts-amd/orpheus/training_data_v8/synthetic_metadata.csv"
-OUTPUT_DIR = "/var/mnt/hdd/tts-amd/orpheus/training_data_v8/synthetic_clean"
-OUTPUT_CSV = "/var/mnt/hdd/tts-amd/orpheus/training_data_v8/filter_results.csv"
+INPUT_DIR = "/home/akhil/tts-amd/orpheus/training_data_v8/synthetic"
+METADATA_PATH = "/home/akhil/tts-amd/orpheus/training_data_v8/synthetic_metadata.csv"
+OUTPUT_DIR = "/home/akhil/tts-amd/orpheus/training_data_v8/synthetic_clean"
+OUTPUT_CSV = "/home/akhil/tts-amd/orpheus/training_data_v8/filter_results.csv"
 
 BLOCKED_WORD = "ignis"
 MIN_DURATION = 0.3

@@ -7,7 +7,7 @@
 # Most checks run with IGNIS_NO_SPEAK=1; the final check exercises real speech.
 set -uo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 CTL="${REPO_DIR}/scripts/ignis-ctl.py"
 SPEAK_LOG="${REPO_DIR}/.voice/agentspeak.log"
 QUICK=0
@@ -34,15 +34,14 @@ trap 'rm -rf "$IGNIS_AGENTS_DIR"' EXIT
 # ...and sweep what a previous run could not remove. The EXIT trap cannot win
 # this race and no trap could: `append_context` and `remember_status` both open
 # their file through `os.makedirs(..., exist_ok=True)`, so a controller process
-# that outlives this shell — the detached `ack`/`murmur` children handle()
-# spawns with `start_new_session=True`, or a `handle` still running when the
+# that outlives this shell — a detached `ack` child spawned with
+# `start_new_session=True`, or a `handle` still running when the
 # suite is interrupted — RE-CREATES the directory seconds after `rm -rf`
 # removed it. The debris is real and dated: the leftovers found on 2026-08-07
 # each held one `context.jsonl` turn whose `user` field is "status report",
 # which only `handle` writes. Sweeping at the start rather than chasing the
 # race at the end costs nothing, cleans up after a run that was killed, and
-# cannot touch a live one: no suite has ever taken an hour. Same idiom as the
-# orphaned-murmur sweep in `ignis-ctl.py`.
+# cannot touch a live one: no suite has ever taken an hour.
 find /tmp -maxdepth 1 -name 'ignis-validate-*' -type d -mmin +60 \
      -exec rm -rf {} + 2>/dev/null || true
 JOBS_DIR="${IGNIS_AGENTS_DIR}/jobs"
@@ -994,6 +993,97 @@ if [ "$(jq -r .stage <<<"$OUT")" = "refuse" ] \
     ok "plan-refusal-is-a-code"
 else bad "plan-refusal-is-a-code" "$OUT"; fi
 
+# THE LOOP OF 2026-08-15 09:26, ASSERTED. A half-said command used to split in
+# two: a missing PROJECT asked and remembered, a missing INSTRUCTION refused
+# and remembered nothing — so the next utterance was routed from scratch, the
+# project the user had already named went with it, and asking twice earned the
+# same sentence twice. Every hole is a question now, and every question
+# carries what was already known into the clarify-pending merge.
+#
+# Bind-level rather than through `plan`, deliberately: these are decisions,
+# not repairs, and pinning them must not depend on what a model does with a
+# sentence today. `load_projects` is stubbed for the same reason — the user's
+# own project list is not a fixture.
+rm -f "${IGNIS_AGENTS_DIR}/clarify-pending.json"
+R="$(python3 - "$CTL" 2>&1 <<'PYEOF'
+import importlib.util, json, os, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+spec = importlib.util.spec_from_file_location("ctl", sys.argv[1])
+ctl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ctl)
+import ignis_ops as ops
+ctl.load_projects = lambda *a, **k: {"blog": "/tmp/ignis-validate-blog"}
+
+p = ctl.bind({"op": "job.dispatch", "instruction": "", "project": "blog"},
+             caller="voice")
+assert p["kind"] == "ask", p
+assert "blog" in p["question"], p
+assert p["remember"] and "blog" in p["remember"], p
+
+p = ctl.bind({"op": "job.dispatch", "instruction": "", "elevated": True},
+             caller="voice")
+assert p["kind"] == "ask" and "full permissions" in p["remember"], p
+
+# The same hole with words in it: an instruction that only ASKS FOR a task
+# describes no work, and starting an agent whose entire brief is "spin up a
+# new task" is worse than asking. All words filler, never any — one real word
+# makes it a task.
+for said in ("spin up a new task", "create a new one", "make a new job"):
+    p = ctl.bind({"op": "job.dispatch", "instruction": said,
+                  "project": "blog"}, caller="voice")
+    assert p["kind"] == "ask", (said, p)
+for said in ("add a new task runner", "start the server", "run the tests"):
+    p = ctl.bind({"op": "job.dispatch", "instruction": said,
+                  "project": "blog"}, caller="voice")
+    assert p["kind"] == "op" and p["args"]["instruction"] == said, (said, p)
+
+p = ctl.bind({"op": "job.send", "instruction": "", "target": "task two"},
+             caller="voice")
+assert p["kind"] == "ask" and p["remember"] == "tell task two", p
+
+p = ctl.bind({"op": "reminder.create", "when": "whenever", "text": "stretch"},
+             caller="voice")
+assert p["kind"] == "ask" and "stretch" in p["remember"], p
+
+# Still pure: a question is ARMED by perform(), never by bind().
+assert not os.path.exists(os.path.join(ctl.AGENTS_DIR,
+                                       "clarify-pending.json")), "bind armed"
+
+# And a named project narrows the status report — to a DIRECTORY, resolved
+# here, because a name is speech and a directory is an identity.
+p = ctl.bind({"op": "status.facts", "project": "blog"}, caller="voice")
+assert p["args"] == {"project_dir": "/tmp/ignis-validate-blog"}, p
+p = ctl.bind({"op": "status.facts", "project": "florb"}, caller="voice")
+assert p["kind"] == "refuse" and p["code"] == "unknown_project", p
+assert ctl.bind({"op": "status.facts"}, caller="voice")["args"] == {}, "board"
+
+# The op really filters, and the router is really told it may ask for one.
+now = int(time.time())
+for jid, d in ((8801, "/tmp/ignis-validate-blog"), (8802, "/tmp/somewhere")):
+    with open(os.path.join(ops.JOBS_DIR, "job-%d.json" % jid), "w") as fh:
+        json.dump({"id": jid, "agent": "claude", "project": os.path.basename(d),
+                   "dir": d, "prompt": "x", "status": "running",
+                   "started": now, "updated": now}, fh)
+try:
+    board = ops.execute("status.facts", {}, ctl._ctx("cli"))["data"]["facts"]
+    scoped = ops.execute("status.facts",
+                         {"project_dir": "/tmp/ignis-validate-blog"},
+                         ctl._ctx("cli"))["data"]["facts"]
+finally:
+    for jid in (8801, 8802):
+        os.remove(os.path.join(ops.JOBS_DIR, "job-%d.json" % jid))
+assert [f for f in board if "8801" in f] and [f for f in board if "8802" in f]
+assert [f for f in scoped if "8801" in f], scoped
+assert not [f for f in scoped if "8802" in f], scoped
+line = [l for l in ctl.ROUTER_PROMPT.splitlines()
+        if l.startswith('- "status.facts"')]
+assert line and "project" in line[0], line
+print("OK")
+PYEOF
+)"
+if [ "$R" = "OK" ]; then ok "bind-asks-and-remembers"
+else bad "bind-asks-and-remembers" "$R"; fi
+
 # THE ONE THE ROUTER CANNOT BE TRUSTED WITH. The schema a model answers is
 # GENERATED from catalog("voice"), and no exact identity may appear in it: a
 # model asked for a `job_id` invents one, which is why do_status carries a
@@ -1067,7 +1157,7 @@ if [ "$R" = "ok" ]; then ok "plan-intent-map"; else bad "plan-intent-map" "$R"; 
 
 # EVERY VERB THAT STILL HAS A CALLER WORKS. agentspeak, ignis-job.sh, hush.sh,
 # the Claude hooks, the `ignis` wrapper, ignis-web.py, this suite and
-# ignis-ctl.py itself (`ack` and `murmur` are re-entrant: handle() spawns them)
+# ignis-ctl.py itself (`ack` is re-entrant)
 # shell out to these by name, so a rename is a broken machine rather than a
 # failed refactor. And the help that names them is GENERATED from the same
 # table main() dispatches on, which is drift #1-#10 closed by construction: the
@@ -1089,7 +1179,7 @@ import ignis_ops
 
 KEPT = {"handle", "route", "dispatch", "stop-job", "send", "read", "diff",
         "undo", "parse-when", "jobs", "status", "status-facts", "clarify",
-        "clarify-prompt", "resolve", "ack", "murmur"}
+        "clarify-prompt", "resolve", "ack"}
 gone = sorted(KEPT - set(ctl.VERBS))
 assert not gone, "verbs dropped: %s" % gone
 for new in ("op", "ops", "plan"):
@@ -1097,10 +1187,11 @@ for new in ("op", "ops", "plan"):
 # Retired in Phase 5, and asserted gone rather than merely unlisted: a verb
 # quietly re-added is a second route into an op, with its own arguments and
 # its own guesses, which is the shape this layer exists to delete.
-RETIRED = {"stop-job-id", "focus-job", "reminders"}
+# `murmur` went 2026-11-26 with the mid-wait filler it ran (user request).
+RETIRED = {"stop-job-id", "focus-job", "reminders", "murmur"}
 back = sorted(RETIRED & set(ctl.VERBS))
 assert not back, "retired verbs are back: %s" % back
-for wrapper in ("do_stop_id", "do_focus_id"):
+for wrapper in ("do_stop_id", "do_focus_id", "murmur_watch"):
     assert not hasattr(ctl, wrapper), "%s survived its verb" % wrapper
 
 text = ctl.usage()
@@ -1493,16 +1584,6 @@ T1=$(date +%s)
 if grep -qiE "of course|my pleasure|think nothing" <<<"$OUT" && [ $((T1 - T0)) -le 3 ]; then
     ok "greeting-reflex"
 else bad "greeting-reflex" "out='$OUT' took $((T1 - T0))s"; fi
-
-say "Mid-wait murmur"
-MK="${IGNIS_AGENTS_DIR}/.murmur-test"
-touch "$MK"
-OUT="$(IGNIS_MURMUR_DELAYS=1 python3 "$CTL" murmur "$MK" 2>/dev/null)"
-rm -f "$MK"
-OUT2="$(IGNIS_MURMUR_DELAYS=1 python3 "$CTL" murmur "$MK" 2>/dev/null)"
-if grep -qiE "still|bear with|moment|nearly|wait" <<<"$OUT" && [ -z "$OUT2" ]; then
-    ok "murmur"
-else bad "murmur" "fired='$OUT' silent='$OUT2'"; fi
 
 say "Barge-in (queued speech discards after hush)"
 DEBUG="${REPO_DIR}/.voice/speak-debug.log"

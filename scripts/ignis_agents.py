@@ -29,7 +29,7 @@ import re
 import sys
 import time
 
-REPO = "/var/mnt/hdd/tts-amd"
+REPO = "/home/akhil/tts-amd"
 VOICE = os.path.join(REPO, ".voice")
 # Same two definitions as ignis-ctl.py:50-52, deliberately: IGNIS_AGENTS_DIR
 # redirects the mutable job state for sandboxed validation runs, while the
@@ -325,6 +325,28 @@ def snapshot(now=None):
         if j is not None:
             jobs.append(j)
 
+    # THE ONE EDGE THIS BOARD ALWAYS HAD AND NEVER SAID. A dispatched task IS
+    # a session: `ignis-job.sh` records the id its agent came up with, and
+    # that same agent registers itself through the Claude hooks / the OpenCode
+    # plugin, so it lands in the registry too. Until 2026-08-14 the snapshot
+    # carried both halves and named neither, and one agent showed up as two
+    # unrelated rows — a task working in tts-amd, and, further down, a claude
+    # session idling in tts-amd. Same process. The link is (agent kind,
+    # session id) because that is exactly how the registry names a record.
+    #
+    # Built from every job parsed above, not from the capped `shown_jobs`
+    # below: a session whose task has aged off the board is still that task's
+    # session, and saying so is strictly better than the row it used to get.
+    job_sessions = {}
+    for j in jobs:
+        sid = j.get("session_id")
+        if sid:
+            job_sessions[(j.get("agent") or "?", str(sid))] = {
+                "id": j.get("id"),
+                "name": j.get("name") or None,
+                "status": j.get("status") or "?",
+            }
+
     shown_jobs, hidden_jobs = [], 0
     for j in jobs:
         status = j.get("status") or "?"
@@ -343,6 +365,10 @@ def snapshot(now=None):
             "status": status,
             "live": live,
             "perm": j.get("perm") or None,
+            # The other end of the edge above, so the page can draw it from
+            # either side without indexing the whole board twice. Empty until
+            # the agent has reported an id (a task in `starting` has none yet).
+            "session_id": str(j.get("session_id") or ""),
             "prompt": _clip(j.get("prompt"), PROMPT_CHARS),
             "last_message": _clip(j.get("last_message"), MESSAGE_CHARS),
             "started": j.get("started") or 0,
@@ -373,6 +399,9 @@ def snapshot(now=None):
             hidden_sessions += 1
             continue
         private = is_private(s.get("kind"), s.get("session_id"), marks)
+        # The task this session IS, if it is one (see job_sessions above).
+        owner = job_sessions.get((s.get("kind") or "?",
+                                  str(s.get("session_id") or "")))
         row = {
             "id": s.get("session_id") or "",
             "kind": s.get("kind") or "?",
@@ -382,6 +411,11 @@ def snapshot(now=None):
             "updated": updated,
             "count": 1,
             "private": private,
+            # {"id", "name", "status"} of the task this session runs as, or
+            # null for a session the user started himself. The distinction is
+            # the spine of the hierarchy the page draws: Ignis dispatched the
+            # first kind and did not dispatch the second.
+            "job": owner,
             # The Stop hook stores the reply under `last_reply`; SessionStart
             # and the OpenCode plugin write `last_message`. Either is the
             # last thing this session said. A private session should have no
@@ -397,8 +431,12 @@ def snapshot(now=None):
         # blocked, and each needs its own line. A private one is never merged
         # either: folding it into a public group would put a session Ignis
         # must not touch behind a row that invites you to address it.
+        # A session that IS a task is never merged either: it has a name, a
+        # prompt and a row of its own one level up, and folding it into "3
+        # claude sessions in tts-amd" would hide the one edge on this board
+        # that explains why any of them are there.
         key = (row["kind"], row["project"], status)
-        if status == "needs_input" or private:
+        if status == "needs_input" or private or owner:
             sessions.append(row)
         elif key in groups:
             g = groups[key]

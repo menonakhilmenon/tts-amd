@@ -70,7 +70,7 @@ server).
 
 ## 3. Clone — the path is load-bearing
 
-Every script hardcodes `REPO_DIR=/var/mnt/hdd/tts-amd`; the literal appears
+Every script hardcodes `REPO_DIR=/home/akhil/tts-amd`; the literal appears
 in ~65 tracked files, including `orpheus/Modelfile.ignis`, `distrobox.ini`
 and the systemd unit templates inside the installers.
 
@@ -80,8 +80,8 @@ rest of this section describes the original fixed-path layout.
 
 ```bash
 sudo mkdir -p /var/mnt/hdd && sudo chown $USER /var/mnt/hdd
-git clone <remote> /var/mnt/hdd/tts-amd
-cd /var/mnt/hdd/tts-amd               # no submodules — a plain clone is complete
+git clone <remote> /home/akhil/tts-amd
+cd /home/akhil/tts-amd               # no submodules — a plain clone is complete
 ```
 
 Now restore the backed-up artifacts from §1: the `*.gguf` files into
@@ -109,7 +109,7 @@ older notes and backups may still show it there.)
 
 ```bash
 ./scripts/dbox.sh enter
-cd /var/mnt/hdd/tts-amd
+cd /home/akhil/tts-amd
 uv venv --python 3.12                            # pin the interpreter — the
                                                  # container's system python is
                                                  # 3.10 and this stack wants 3.12

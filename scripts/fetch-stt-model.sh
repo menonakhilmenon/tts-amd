@@ -12,7 +12,7 @@
 #
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 MODELS_DIR="${REPO_DIR}/models/stt"
 
 MODEL_NAME="sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"

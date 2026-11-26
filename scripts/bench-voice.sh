@@ -7,8 +7,8 @@ set -uo pipefail
 # Scripts under test come from REPO_DIR (override with IGNIS_REPO_DIR to
 # bench a worktree); heavy runtime assets (STT daemon, TTS venv, test wav)
 # always live in the main checkout.
-REPO_DIR="${IGNIS_REPO_DIR:-/var/mnt/hdd/tts-amd}"
-RUNTIME_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="${IGNIS_REPO_DIR:-/home/akhil/tts-amd}"
+RUNTIME_DIR="/home/akhil/tts-amd"
 CTL="${REPO_DIR}/scripts/ignis-ctl.py"
 WAV="${RUNTIME_DIR}/.voice/stt-test.wav"
 SANDBOX="$(mktemp -d /tmp/bench-voice.XXXXXX)"

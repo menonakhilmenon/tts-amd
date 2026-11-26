@@ -2,7 +2,7 @@
 # Barge-in: silence Ignis NOW and flush everything he was going to say.
 #
 # 1. Bumps .voice/speak-epoch — speakers queued on the speech lock (and
-#    in-flight ack/murmur/reply composition in ignis-ctl) compare their
+#    in-flight ack/reply composition in ignis-ctl) compare their
 #    enqueue-time epoch and discard themselves instead of speaking.
 # 2. Kills the active utterance: paplay (immediate silence) and its
 #    speak.py --text driver so the rest of the sentence never resumes.
@@ -10,7 +10,7 @@
 #
 # Called by: listen (on every recording start — pressing the talk key means
 # "I'm talking now"), and ignis's silence intent ("be quiet").
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 VOICE_DIR="${REPO_DIR}/.voice"
 mkdir -p "$VOICE_DIR"
 

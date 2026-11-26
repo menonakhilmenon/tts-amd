@@ -3,7 +3,7 @@
 # Purely observational — always exits 0. Gated by voicemode (in agentspeak).
 set -uo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 INPUT="$(cat)"
 
 MSG="$(jq -r '.message // ""' <<<"$INPUT" 2>/dev/null)"

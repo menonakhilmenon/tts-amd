@@ -21,6 +21,8 @@ import requests
 import torch
 from snac import SNAC
 
+from pronounce import normalize as tts_normalize, split_sentences
+
 TOKEN_BASE = 128256
 START_TOKENS = {TOKEN_BASE + 4, TOKEN_BASE + 5, TOKEN_BASE + 1}
 END_TOKENS = {TOKEN_BASE + 2, TOKEN_BASE + 6, TOKEN_BASE + 3, 128009}
@@ -62,6 +64,79 @@ class GenGuard:
             else:
                 self.repeats = 0
         return None
+
+
+def tts_segments(text: str, normalize: bool = True,
+                 split: bool = True) -> list[str]:
+    """The pieces one speak request is generated as. Normalised for the ear
+    (orpheus/pronounce.py) and cut into sentence-sized generations: one
+    Orpheus generation per piece, streamed back to back, so a babble loop or
+    a GenGuard cut costs one sentence rather than the rest of the reply.
+    `normalize`/`split` false is the pre-2026-11-26 behaviour, kept reachable
+    so scripts/ignis-speak-eval.py --raw can A/B it on the live daemon."""
+    if normalize:
+        text = tts_normalize(text)
+    if not text:
+        return []
+    return split_sentences(text) if split else [text]
+
+
+class GenStop:
+    """Why the last orpheus_tokens() call stopped early, if it did."""
+    reason: str | None = None
+
+
+def orpheus_tokens(ollama_url: str, model: str, text: str, voice: str,
+                   stop: GenStop):
+    """Yield the audio token ids of ONE Orpheus generation for `text`.
+
+    The one copy of the request + token-filter loop both speak paths used to
+    carry inline. GenGuard is per generation, as before: its budget scales
+    with this piece's text. Sets stop.reason when the guard cuts."""
+    prompt = text if voice == "ignis" else f"{voice}: {text}"
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+        # Per-request keep-alive: the live ollama server was found
+        # running the 5m default (not ollama.sh's 24h), silently
+        # cold-reloading Orpheus after every idle lull.
+        "keep_alive": "24h",
+    }
+    guard = GenGuard(text)
+    seen: list[int] = []
+    past_start = False
+    stop.reason = None
+    with requests.post(f"{ollama_url}/api/chat", json=payload, stream=True,
+                       timeout=300) as resp:
+        resp.raise_for_status()
+        for line in resp.iter_lines(decode_unicode=True):
+            if not line:
+                continue
+            try:
+                chunk = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if "message" in chunk and "content" in chunk["message"]:
+                content = chunk["message"]["content"]
+            elif chunk.get("done"):
+                return
+            else:
+                continue
+            for match in TOKEN_RE.finditer(content):
+                token_id = int(match.group(1)) + TOKEN_BASE
+                if token_id in START_TOKENS:
+                    past_start = True
+                    continue
+                if not past_start:
+                    continue
+                if token_id in END_TOKENS:
+                    return
+                seen.append(token_id)
+                stop.reason = guard.check(seen)
+                if stop.reason:
+                    return
+                yield token_id
 
 
 def check_gpu():
@@ -306,23 +381,7 @@ def stream_speak(
     frames_per_chunk: int,
     output_path: str | None = None,
 ) -> list[int]:
-    prompt = text if voice == "ignis" else f"{voice}: {text}"
-    url = f"{ollama_url}/api/chat"
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": True,
-        # Per-request keep-alive: the live ollama server was found
-        # running the 5m default (not ollama.sh's 24h), silently
-        # cold-reloading Orpheus after every idle lull.
-        "keep_alive": "24h",
-    }
-
     all_tokens: list[int] = []
-    decoder = ChunkDecoder(snac_model, frames_per_chunk)
-    past_start = False
-    guard = GenGuard(text)
-
     t_gen_start = time.time()
     t_first_audio = None
     total_audio_samples = 0
@@ -331,52 +390,24 @@ def stream_speak(
     print(f"\n  \"{text}\"", flush=True)
 
     try:
-        with requests.post(url, json=payload, stream=True, timeout=300) as resp:
-            resp.raise_for_status()
-            for line in resp.iter_lines(decode_unicode=True):
-                if not line:
-                    continue
-                try:
-                    chunk = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-
-                content = ""
-                if "message" in chunk and "content" in chunk["message"]:
-                    content = chunk["message"]["content"]
-                elif chunk.get("done"):
-                    break
-
-                stop_early = None
-                for match in TOKEN_RE.finditer(content):
-                    token_id = int(match.group(1)) + TOKEN_BASE
-                    if token_id in START_TOKENS:
-                        past_start = True
-                        continue
-                    if not past_start:
-                        continue
-                    if token_id in END_TOKENS:
-                        break
-                    all_tokens.append(token_id)
-                    stop_early = guard.check(all_tokens)
-                    if stop_early:
-                        print(f"\n  [guard] cut generation: {stop_early}", flush=True)
-                        break
-
-                    audio = decoder.add(token_id)
-                    if len(audio):
-                        t_first_audio, total_audio_samples = _play_chunk(
-                            stream, audio, t_first_audio, total_audio_samples
-                        )
-                else:
-                    continue
-                break
-
-        audio = decoder.flush()
-        if len(audio):
-            t_first_audio, total_audio_samples = _play_chunk(
-                stream, audio, t_first_audio, total_audio_samples
-            )
+        for piece in tts_segments(text):
+            decoder = ChunkDecoder(snac_model, frames_per_chunk)
+            stop = GenStop()
+            for token_id in orpheus_tokens(ollama_url, model, piece, voice,
+                                           stop):
+                all_tokens.append(token_id)
+                audio = decoder.add(token_id)
+                if len(audio):
+                    t_first_audio, total_audio_samples = _play_chunk(
+                        stream, audio, t_first_audio, total_audio_samples
+                    )
+            if stop.reason:
+                print(f"\n  [guard] cut generation: {stop.reason}", flush=True)
+            audio = decoder.flush()
+            if len(audio):
+                t_first_audio, total_audio_samples = _play_chunk(
+                    stream, audio, t_first_audio, total_audio_samples
+                )
 
     except requests.ConnectionError:
         print(f"\nERROR: Cannot connect to Ollama at {ollama_url}", file=sys.stderr)
@@ -617,22 +648,9 @@ class SnacDaemon:
         frames_per_chunk = msg.get("frames_per_chunk", self.frames_per_chunk)
         output_path = msg.get("output")
 
-        prompt = text if voice == "ignis" else f"{voice}: {text}"
-        url = f"{ollama_url}/api/chat"
-        payload = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "stream": True,
-            # Per-request keep-alive: the live ollama server was found
-            # running the 5m default (not ollama.sh's 24h), silently
-            # cold-reloading Orpheus after every idle lull.
-            "keep_alive": "24h",
-        }
-
         all_tokens: list[int] = []
-        decoder = ChunkDecoder(self.snac_model, frames_per_chunk)
-        past_start = False
-        guard = GenGuard(text)
+        segments = tts_segments(text, normalize=msg.get("normalize", True),
+                                split=msg.get("split", True))
 
         t_gen_start = time.time()
         t_first_audio = None
@@ -654,45 +672,20 @@ class SnacDaemon:
             _sock_send_json(conn, {"type": "status", "msg": "Generating..."})
             _sock_send_json(conn, {"type": "text", "data": text})
 
-            with requests.post(url, json=payload, stream=True, timeout=300) as resp:
-                resp.raise_for_status()
-                for line in resp.iter_lines(decode_unicode=True):
-                    if not line:
-                        continue
-                    try:
-                        chunk = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-
-                    content = ""
-                    if "message" in chunk and "content" in chunk["message"]:
-                        content = chunk["message"]["content"]
-                    elif chunk.get("done"):
-                        break
-
-                    stop_early = None
-                    for match in TOKEN_RE.finditer(content):
-                        token_id = int(match.group(1)) + TOKEN_BASE
-                        if token_id in START_TOKENS:
-                            past_start = True
-                            continue
-                        if not past_start:
-                            continue
-                        if token_id in END_TOKENS:
-                            break
-                        all_tokens.append(token_id)
-                        stop_early = guard.check(all_tokens)
-                        if stop_early:
-                            _sock_send_json(conn, {"type": "status",
-                                                   "msg": f"guard cut: {stop_early}"})
-                            break
-
-                        send_audio(decoder.add(token_id))
-                    else:
-                        continue
-                    break
-
-            send_audio(decoder.flush())
+            # One generation per segment, back to back on this one reply:
+            # the protocol is unchanged (audio..., done), and a client that
+            # hangs up mid-reply still aborts it — the next send raises.
+            for piece in segments:
+                decoder = ChunkDecoder(self.snac_model, frames_per_chunk)
+                stop = GenStop()
+                for token_id in orpheus_tokens(ollama_url, model, piece,
+                                               voice, stop):
+                    all_tokens.append(token_id)
+                    send_audio(decoder.add(token_id))
+                if stop.reason:
+                    _sock_send_json(conn, {"type": "status",
+                                           "msg": f"guard cut: {stop.reason}"})
+                send_audio(decoder.flush())
 
             if output_path and all_tokens:
                 save_wav(all_tokens, self.snac_model, output_path)

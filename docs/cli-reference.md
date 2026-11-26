@@ -435,8 +435,8 @@ State it owns:
 > downstream used to inherit the lock file descriptor and hold the speech lock
 > forever.
 >
-> `--ttl` exists because the 120 s lock wait can otherwise stall a hook. Acks and
-> murmurs, which are only worth hearing *now*, always pass one.
+> `--ttl` exists because the 120 s lock wait can otherwise stall a hook. Acks, which
+> are only worth hearing *now*, always pass one.
 >
 > Since the web sink (`_speak_raw`, above), there are two queues an utterance can go
 > stale in, not one: the local `flock` wait covered by this flag, and — if `_speak_raw`

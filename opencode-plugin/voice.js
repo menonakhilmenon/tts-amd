@@ -13,9 +13,9 @@
 
 import { existsSync } from "node:fs";
 
-const AGENTSPEAK = "/var/mnt/hdd/tts-amd/agentspeak";
-const REGISTRY = "/var/mnt/hdd/tts-amd/scripts/agent-registry.sh";
-const PRIVATE_DIR = "/var/mnt/hdd/tts-amd/.voice/agents/private";
+const AGENTSPEAK = "/home/akhil/tts-amd/agentspeak";
+const REGISTRY = "/home/akhil/tts-amd/scripts/agent-registry.sh";
+const PRIVATE_DIR = "/home/akhil/tts-amd/.voice/agents/private";
 
 export const VoiceSpeakPlugin = async ({ client, $ }) => {
   if (process.env.OPENCODE_TTS_DISABLE) return {};

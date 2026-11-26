@@ -87,7 +87,13 @@ class El {
   appendChild(c) { c.parent = this; this.children.push(c); return c; }
   removeChild(c) { this.children = this.children.filter((x) => x !== c); }
   remove() { if (this.parent) this.parent.removeChild(this); }
-  setAttribute(k, v) { this.attrs[k] = v; }
+  /* `class` is routed to className so an SVG node — which has no writable
+     `className` in a real browser either, and is built with setAttribute for
+     that reason — is still findable with withClass(). */
+  setAttribute(k, v) {
+    this.attrs[k] = v;
+    if (k === 'class') this.className = v;
+  }
   getAttribute(k) { return this.attrs[k]; }
   addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); }
   removeEventListener() {}
@@ -124,7 +130,7 @@ class El {
 const byId = {};
 /* The tag matters only where app.js reads a tag-specific property. */
 const TAGS = {
-  button: /^(connect|disconnect|cancel|ptt|agents-refresh|reminders-refresh|projects-refresh|vm-on|vm-off|target-clear)$/,
+  button: /^(connect|disconnect|cancel|ptt|agents-refresh|reminders-refresh|projects-refresh|vm-on|vm-off|target-clear|tab-log|tab-map)$/,
   form: /^(compose|dispatch-form|remind-form|target-form)$/,
   input: /^(text|autoscroll|openmic|d-instruction|d-elevated|r-mins|r-text|target-text|target-elev)$/,
   select: /^(device|d-agent|d-project)$/,
@@ -138,6 +144,9 @@ function tagFor(id) {
 global.document = {
   activeElement: null,
   createElement: (t) => new El(t),
+  /* The map is SVG (app.js §"agent map"). Same shim: the only difference in
+     a browser is the namespace, and nothing here depends on it. */
+  createElementNS: (ns, t) => new El(t),
   getElementById: (id) => byId[id] || (byId[id] = Object.assign(new El(tagFor(id)), { id })),
   addEventListener() {},
   hidden: false,
@@ -251,7 +260,7 @@ function main() {
     reply(req.rid, { ok: true, op: name, data: data });
   };
   answer('projects.list', {
-    projects: [{ name: 'tts-amd', dir: '/var/mnt/hdd/tts-amd' },
+    projects: [{ name: 'tts-amd', dir: '/home/akhil/tts-amd' },
                { name: 'site', dir: '/home/akhil/site' }],
     count: 2,
   });
@@ -412,6 +421,89 @@ function main() {
       && lastOp().args.session.id === 'sess-open'
       && lastOp().args.instruction === 'have another look at the logs',
       JSON.stringify(lastOp().args));
+
+  /* ---- the hierarchy (protocol §3.1 job/session_id, §3.6) --------- */
+  res('page-groups-rows-by-project',
+      board().withClass('proj-head').some((h) => h.textContent.includes('tts-amd'))
+      && board().withClass('proj-head').length === 3,
+      'tts-amd, secret, many — a project header each, most wanting first');
+
+  /* THE EDGE THAT WAS INVISIBLE. A dispatched task IS a session; before the
+   * snapshot named the link, the two halves were a task row near the top and
+   * an unrelated-looking session row further down. */
+  const linked = {
+    t: 'agents', ts: now,
+    jobs: [{ id: 42, name: 'Locke', agent: 'claude', project: 'tts-amd',
+             dir: '/tmp', status: 'running', live: true, perm: 'edits',
+             session_id: 'sess-of-42', prompt: 'build the thing',
+             started: now - 60, updated: now, focus: false }],
+    sessions: [
+      { id: 'sess-of-42', kind: 'claude', project: 'tts-amd', dir: '/tmp',
+        status: 'running', updated: now, count: 1, private: false,
+        job: { id: 42, name: 'Locke', status: 'running' }, last_message: 'working' },
+      { id: 'sess-mine', kind: 'claude', project: 'tts-amd', dir: '/tmp',
+        status: 'idle', updated: now, count: 1, private: false, job: null,
+        last_message: 'hi' },
+      { id: 'sess-fold', kind: 'opencode', project: 'many', dir: '/tmp',
+        status: 'idle', updated: now, count: 3, private: false, job: null,
+        last_message: 'x', members: [{ id: 'm1', updated: now },
+                                     { id: 'm2', updated: now }] },
+    ],
+    counts: {}, hidden: {}, invalid: 0,
+  };
+  say(linked);
+
+  const runsAs = board().withClass('is-runs-as');
+  res('page-nests-a-task-session-under-its-task',
+      runsAs.length === 1
+      && runsAs[0].textContent.includes('runs as')
+      && runsAs[0].textContent.includes('sess-of-'),
+      'one process, one place on the board — not two rows that look unrelated');
+  res('page-does-not-list-a-task-session-twice',
+      board().withClass('agent').filter((r) => r.textContent.includes('sess-of-')).length === 1,
+      'the session hangs under its task and nowhere else');
+
+  /* ---- the map (§3.6) -------------------------------------------- */
+  byId['tab-map'].dispatch('click');
+  res('page-map-is-a-tab-not-an-overlay',
+      byId['map'].hidden === false && byId['log'].hidden === true
+      && byId['ptt'].hidden === false,
+      'the talk bar stays reachable, so Esc keeps meaning “be quiet”');
+
+  const canvas = () => byId['map-canvas'];
+  const nodes = () => canvas().withClass('node');
+  const nodeNamed = (s) => nodes().find((n) => n.textContent.includes(s));
+  res('page-map-draws-the-whole-chain',
+      !!nodeNamed('IGNIS') && !!nodeNamed('tts-amd') && !!nodeNamed('Locke')
+      && !!nodeNamed('sess-of-'),
+      'Ignis → project → task → the session it runs as');
+  res('page-map-marks-the-runs-as-edge',
+      canvas().withClass('is-runs').length === 1,
+      'the one edge that says two rows are one process');
+
+  nodeNamed('Locke').dispatch('click');
+  res('page-map-node-carries-an-exact-id',
+      byId['target-form'].hidden === false
+      && byId['target-name'].textContent.includes('Locke'),
+      'a node click selects by identity, exactly as a row click does');
+  byId['map-detail'].press('focus');
+  res('page-map-detail-actions-are-the-board-actions',
+      lastOp().op === 'job.focus' && lastOp().args.job_id === 42,
+      JSON.stringify(lastOp().args) + ' — the same descriptors, the same args');
+
+  const groupNode = nodeNamed('×3');
+  res('page-map-folds-a-group-like-the-board',
+      !!groupNode && groupNode.textContent.includes('opencode'),
+      'a summary node stands for three sessions and names none of them');
+  groupNode.dispatch('click');
+  res('page-map-expansion-is-the-boards-expansion',
+      board().withClass('agent').some((r) => r.textContent.includes('m1'))
+      && !!nodeNamed('m1'),
+      'one state, two views — expand it anywhere and both agree');
+
+  byId['tab-log'].dispatch('click');
+  res('page-tabs-restore-the-transcript',
+      byId['log'].hidden === false && byId['map'].hidden === true);
 
   /* ---- dispatch --------------------------------------------------- */
   byId['d-agent'].value = 'opencode';

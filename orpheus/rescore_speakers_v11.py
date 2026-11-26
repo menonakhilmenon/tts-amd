@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/.venv/bin/python
+#!/home/akhil/tts-amd/.venv/bin/python
 """Re-score speaker similarity with kNN over clean spoken seeds.
 
 The centroid approach in classify_speakers_v11.py mixed battle grunts
@@ -15,7 +15,7 @@ import csv
 
 import torch
 
-BASE = "/var/mnt/hdd/tts-amd/orpheus/training_data_v11"
+BASE = "/home/akhil/tts-amd/orpheus/training_data_v11"
 SCORES = os.path.join(BASE, "speaker_scores.tsv")
 EMB_CACHE = os.path.join(BASE, "embeddings.pt")
 OUT = os.path.join(BASE, "speaker_scores_knn.tsv")

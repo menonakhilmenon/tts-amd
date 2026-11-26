@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/.venv/bin/python
+#!/home/akhil/tts-amd/.venv/bin/python
 """Assemble the v11 dataset: game-extracted Ignis clips ONLY.
 
 No synthetic clips this time — v8/v9 showed training on v7_2's own
@@ -20,7 +20,7 @@ from snac import SNAC
 from transformers import AutoTokenizer
 from datasets import Dataset, Audio, Features, Value
 
-BASE_DIR = "/var/mnt/hdd/tts-amd/orpheus"
+BASE_DIR = "/home/akhil/tts-amd/orpheus"
 V11_DIR = os.path.join(BASE_DIR, "training_data_v11")
 
 ORIGINAL_DIR = os.path.join(V11_DIR, "original")

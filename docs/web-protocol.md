@@ -8,7 +8,7 @@ this document; change it here first, never in one component only.
 
 | Thing | Where |
 | --- | --- |
-| Server | `scripts/ignis-web.py`, runs **on the host** under `/var/mnt/hdd/tts-amd/.venv/bin/python` |
+| Server | `scripts/ignis-web.py`, runs **on the host** under `/home/akhil/tts-amd/.venv/bin/python` |
 | Front-end | `web/index.html`, `web/app.js`, `web/worklet-capture.js`, `web/worklet-playback.js` |
 | Segmenter | `scripts/ignis_segment.py` (host, needs `.venv` for numpy + silero) |
 | Bind | `127.0.0.1:8787` — **never** `0.0.0.0` |
@@ -100,11 +100,11 @@ never disagree with what he says.
 {"t": "agents", "ts": 1786106309,
  "jobs": [{"id": 42, "name": "Locke", "agent": "claude", "project": "tts-amd",
            "dir": "…", "status": "running", "live": true, "perm": "full",
-           "prompt": "…", "last_message": "…",
+           "session_id": "<session-id>", "prompt": "…", "last_message": "…",
            "started": 1786100000, "updated": 1786105000, "focus": true}],
  "sessions": [{"id": "<session-id>", "kind": "claude", "project": "tts-amd",
                "dir": "…", "status": "idle", "updated": 1786103148,
-               "count": 4, "private": false, "last_message": "…",
+               "count": 4, "private": false, "job": null, "last_message": "…",
                "members": [{"id": "<session-id>", "updated": 1786103148}]}],
  "counts": {"jobs_active": 1, "jobs_pending": 0, "needs_input": 0,
             "sessions_running": 1, "sessions_idle": 4},
@@ -117,10 +117,29 @@ never disagree with what he says.
   `ignis-job.sh` writing the ending, and the page says so rather than showing a
   task that has been busy since Tuesday. PIDs recycle, so it is a hint — it
   never rewrites the record. `null` means "not applicable / unknown".
+- **`session_id`** on a job and **`job`** on a session are the two ends of one
+  edge: **a dispatched task IS a session.** `ignis-job.sh` records the id its
+  agent came up with, and that same agent registers itself through the Claude
+  hooks or the OpenCode plugin, so it appears in the registry as well. Until
+  2026-08-14 the snapshot carried both halves and named neither, and one
+  process showed up on the board as two unrelated rows — "task 42 · working"
+  near the top, and "a claude session in tts-amd · idle" further down. The
+  match is on `(kind, session id)`, which is exactly how the registry names a
+  record; `session_id` is `""` for a task whose agent has not reported one yet
+  (anything still `starting`), and `job` is `null` for a session the user
+  started himself. `job` carries `{id, name, status}` — enough for a row to
+  name its task without a second lookup, and the task may legitimately be off
+  the board (aged out, or past `JOB_MAX`) while its session is still live.
+  **This is the spine of the hierarchy §3.6 draws:** Ignis dispatched the one
+  kind and did not dispatch the other.
 - **`count`** folds sessions of the same kind, project and status into one row,
   exactly as the spoken report does ("2 claude sessions in tts-amd are active").
-  `needs_input` is **never** folded: each one is a separate person blocked. The
-  row's `updated`, `id` and `last_message` belong to the newest of the group.
+  `needs_input` is **never** folded: each one is a separate person blocked. A
+  session with a `job` is never folded either — it has a name, a prompt and a
+  row of its own one level up, and folding it into "3 claude sessions in
+  tts-amd" would hide the one edge on this board that explains why any of them
+  are there. The row's `updated`, `id` and `last_message` belong to the newest
+  of the group.
 - **`private`** is a session the user has told Ignis to leave alone
   (`ignis private on`, or `IGNIS_PRIVATE=1` at launch). It is the one place the
   panel and the spoken report deliberately **disagree**: the report omits it
@@ -498,6 +517,67 @@ held, 975 ms peak). Slicing is what decoupled buffer depth from chunk size.
 Do not regress `ORPHEUS_FIRST_FRAMES=3`'s small first chunk while tuning this —
 time-to-first-audio matters more than buffer depth.
 
+### 3.6 The hierarchy, and the map
+
+**2026-08-14.** No new messages: this section is entirely about what the page
+does with the snapshot it already receives. It is here because the two views
+below must not be allowed to disagree, and the rule that keeps them honest is
+a protocol-level one.
+
+Until now the board was **two flat lists** — every task, then every session —
+which is the one shape that cannot answer the question you actually have in
+front of it: *which of those sessions is the task above it?* One dispatched
+agent appeared twice, as "task 42 · working" near the top and "a claude
+session in tts-amd · idle" further down, with nothing anywhere saying they
+were the same process. §3.1's `session_id`/`job` pair is that missing edge,
+and both views are built from it.
+
+**One model, two renderings.** `web/app.js`'s `agentModel()` turns the
+snapshot into projects, each holding its tasks (with the session each task
+runs as hanging off it) and the sessions the user started himself. The board
+and the map both render *that*; neither derives anything of its own from the
+payload. A change to how the hierarchy is decided therefore lands in both, or
+in neither — which is the same rule `ignis_agents.py` enforces one layer
+down for the panel and the spoken report.
+
+- **Projects are keyed by name, not by directory.** The same project reaches
+  the page under two paths — `/home/akhil/tts-amd` from a job record,
+  `/var/home/akhil/tts-amd` from a session record, because `/home` is a
+  symlink on this machine — and one project split into two groups is a worse
+  lie than two same-named projects sharing one. Every distinct dir is kept and
+  shown in the group's tooltip.
+- **Ordering is urgency, then recency, and the sort is stable**, so a tie
+  keeps the server's own ordering rather than inventing a second one.
+- **A folded group is still a dead end with an exit** (§3.1, §3.4): it is one
+  row (or one node), it offers no actions, and it expands into its `members`.
+  The expansion is one piece of state shared by both views — expand it on the
+  board and the map shows the same three nodes.
+
+**The map is a tab, not an overlay.** It shares the left column with the
+transcript. That is deliberate: the talk bar, the composer and **Be quiet**
+stay reachable while it is up, so <kbd>Esc</kbd> keeps meaning "shut him up"
+rather than "close the dialog". It draws:
+
+```
+IGNIS ──▶ project ──▶ task ⇢ the session it runs as
+                 └──▶ session (one the user started)
+```
+
+Colour is status, exactly as the board's dots are. A left bar marks a task
+**Ignis dispatched** — the distinction between work he started and work that
+was already there is the point of the graph, and the meta line is the line you
+read last. A dashed accent edge is `runs as`; an accent box is the focus task;
+a dashed red box is a record claiming to run whose process is gone (§3.1's
+`live`). Nodes carry `<title>` for the detail, and the strip under the graph
+shows the selected node with **the board's own action descriptors** — the same
+ops, the same arguments, the same confirmation gates (§3.3). It is drawn by
+hand into SVG because `web/` has no build step and no dependencies (§0), and a
+graph library would be both.
+
+A node click carries an exact identity, exactly as a row click does (§3.2).
+The map introduces no way to act on anything the board could not act on, and
+no way to act on a folded group, a private session, or a row without an id.
+
 ## 4. Segmenter API — `scripts/ignis_segment.py`
 
 Lifted from `scripts/ignis-handsfree.py:396-498` with **the constants and
@@ -649,7 +729,7 @@ that treats any successful HTTP response as "delivered" will collapse `2` into
 silently makes the local fallback unreachable as soon as the service is
 installed, and every producer on the machine goes quiet for the wrong reason.
 `--force` callers depend on this distinction for their gating: the controller's
-`speak()` and `speak_bg()` both pass `--force`, so a reply, an ack or a murmur
+`speak()` and `speak_bg()` both pass `--force`, so a reply or an ack
 bypasses the presence flag entirely. (This paragraph used to cite
 `ignis-ctl.py:852`, which has not been `speak()` for some time — drift #20 in
 `docs/command-protocol.md` §6. Line numbers in a file that is refactored every

@@ -47,7 +47,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ignis_agents  # noqa: E402  the one shared reader; ops never re-implement one
 
-REPO = "/var/mnt/hdd/tts-amd"
+REPO = "/home/akhil/tts-amd"
 VOICE = os.path.join(REPO, ".voice")
 # Resolved here rather than imported from ignis-ctl.py for the same reason
 # ignis_agents.py resolves them itself: this module is imported by BOTH
@@ -1370,14 +1370,37 @@ def session_dismiss(ctx, session):
 # still returns the sentence it returned before.
 
 
+def _same_dir(a, b):
+    """One directory as another, symlinks and trailing slashes settled.
+
+    `/home/akhil` is a symlink to `/var/home/akhil` on this machine, and the
+    two spellings are BOTH on disk in live records — the registry records
+    whatever an agent's cwd printed, the projects file records what the user
+    typed. Comparing the strings would put the same project in two places,
+    which is the bug the browser board works around by keying projects on
+    their name."""
+    if not a or not b:
+        return False
+    return (os.path.realpath(str(a).rstrip("/"))
+            == os.path.realpath(str(b).rstrip("/")))
+
+
 @op("status.facts",
-    args={},
+    args={"project_dir": {"type": "path"}},
     mutates=False, confirm="none",
-    speech="Report what every task and session is currently doing.",
-    voice_args={},
+    speech=("Report what tasks and sessions are doing — everything, or only "
+            "one project when the user names one."),
+    voice_args={"project": "project_dir"},
     cli=True, ui=True, voice=True)
-def status_facts(ctx):
+def status_facts(ctx, project_dir):
     """The facts a spoken status report is composed from — never the report.
+
+    `project_dir` NARROWS IT, and is optional (2026-08-15). "How is the
+    live-animation work going?" used to have no op at all: the whole board
+    was the only thing this could answer with, so the clarifier asked "which
+    task or session are you referring to?" for a question that had already
+    named its subject. A directory, never a name — the name is speech, and
+    bind() is where speech becomes an identity (§5.3).
 
     The one op whose `data` is prose, and deliberately (§2.1): these strings
     ARE the prompt `do_status` feeds the model, so they cannot be structured
@@ -1393,7 +1416,20 @@ def status_facts(ctx):
     one of them (§5.1)."""
     now = time.time()
     facts = []
+
+    def here(rec):
+        """Whether one record belongs to the project asked about.
+
+        Compared on the DIRECTORY both records already carry, not on the
+        display name: two projects may share a basename, and the job's
+        `project` field is whatever was spoken when it was dispatched."""
+        if not project_dir:
+            return True
+        return _same_dir(rec.get("dir"), project_dir)
+
     for j in load_jobs():
+        if not here(j):
+            continue
         age_s = now - j.get("updated", now)
         if j.get("status") in ("running", "starting"):
             facts.append("%s (%s on %s) has been at work for %s: %s"
@@ -1419,6 +1455,8 @@ def status_facts(ctx):
         # the browser panel, tagged, so the user's own board is still
         # complete.
         if ignis_agents.is_private(s.get("kind"), s.get("session_id"), marks):
+            continue
+        if not here(s):
             continue
         age_s = now - s.get("updated", 0)
         proj = os.path.basename(s.get("dir", "").rstrip("/")) or "unknown project"

@@ -1,4 +1,4 @@
-#!/var/mnt/hdd/tts-amd/.venv/bin/python
+#!/home/akhil/tts-amd/.venv/bin/python
 """Assemble the v8 dataset from the filtered v8 clips (single source: the
 v7 clips no longer exist on disk; v8 regenerates everything from the
 current model, which is the pattern anyway)."""
@@ -13,7 +13,7 @@ from snac import SNAC
 from transformers import AutoTokenizer
 from datasets import Dataset, Audio, Features, Value
 
-BASE_DIR = "/var/mnt/hdd/tts-amd/orpheus"
+BASE_DIR = "/home/akhil/tts-amd/orpheus"
 V8_DIR = os.path.join(BASE_DIR, "training_data_v8")
 
 FINAL_REVIEWED_DIR = os.path.join(V8_DIR, "final_clean")

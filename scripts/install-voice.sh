@@ -4,7 +4,7 @@
 # hotkey, and the ydotoold user service. Safe to re-run.
 set -euo pipefail
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 
 # NOTE: the Stop hook is deliberately SYNCHRONOUS (no "async") — it can
 # return {"decision":"block"} to deliver Ignis inbox relays into the

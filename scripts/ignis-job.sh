@@ -10,7 +10,7 @@
 set -uo pipefail
 export PATH="$PATH:$HOME/.local/bin:$HOME/.opencode/bin:/home/linuxbrew/.linuxbrew/bin"
 
-REPO_DIR="/var/mnt/hdd/tts-amd"
+REPO_DIR="/home/akhil/tts-amd"
 JOB="$1"
 MODE="${2:-run}"
 EXTRA="${3:-}"
