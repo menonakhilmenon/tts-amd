@@ -70,15 +70,18 @@ LOG = os.path.join(VOICE, "ignis.log")
 OLLAMA = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 # The one model behind clarify, routing and all user-facing prose. There is
 # no fallback model: when it is down, each caller degrades to a template.
-# num_gpu=24 leaves room for the resident Orpheus TTS model on the 16GB card;
-# higher values make the two models evict each other. Do not raise it without
-# checking `ollama ps` still shows BOTH models after a speak, and keep num_ctx
-# identical across ALL call sites (a mismatch reloads the model every call).
+# UD-Q3_K_XL, not Q4_K_M: same 58/58 routing and the same prose on the eval,
+# and its smaller experts let more of them sit on the GPU. num_gpu=99 puts
+# every layer on the GPU; ollama.sh's LLAMA_ARG_N_CPU_MOE keeps N layers'
+# expert weights in RAM (1.5 -> 1.0 s median think at the same ~9 GB VRAM).
+# Keep num_gpu and num_ctx identical across ALL call sites (a mismatch
+# reloads the model every call), and check `ollama ps` still shows Qwen,
+# Orpheus and the embedder together after a speak.
 SMART_MODEL = os.environ.get(
     "IGNIS_SMART_MODEL",
-    "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M")
+    "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q3_K_XL")
 # "auto" omits num_gpu and lets ollama fit the layers itself.
-_ngpu = os.environ.get("IGNIS_SMART_NUM_GPU", "24")
+_ngpu = os.environ.get("IGNIS_SMART_NUM_GPU", "99")
 SMART_NUM_GPU = None if _ngpu == "auto" else int(_ngpu)
 CONTEXT_FILE = os.path.join(AGENTS_DIR, "context.jsonl")
 CLARIFY_PENDING = os.path.join(AGENTS_DIR, "clarify-pending.json")

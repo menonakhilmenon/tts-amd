@@ -51,8 +51,8 @@ ensure_opencode() {
 # match ignis-ctl.py's SMART settings — a mismatch makes ollama reload the
 # 19GB model on every call and can evict the TTS model from the 16GB card.
 OLLAMA_URL="${OLLAMA_URL:-http://localhost:8000}"
-LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M}"
-LOCAL_LLM_NUM_GPU="${LOCAL_LLM_NUM_GPU:-24}"
+LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q3_K_XL}"
+LOCAL_LLM_NUM_GPU="${LOCAL_LLM_NUM_GPU:-99}"
 
 # llm_run_local <prompt> [temperature] [max-time] — the resident Qwen
 # via ollama. Factual/JSON callers should pass a low temperature (the

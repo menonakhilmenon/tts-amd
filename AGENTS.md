@@ -147,10 +147,14 @@ unset it). Ollama on the host at :8000 (not 11434); SNAC/STT daemons in the cont
   logs rotate by rename** — readers never see a half-written file, and concurrent O_TRUNC
   wedged inodes in unkillable D-state when this lived on ntfs3. Nothing is on ntfs3 any
   more (repo on btrfs, `/var/mnt/hdd` on ext4), but keep the discipline: it is free.
-- **`num_ctx=8192` and `num_gpu=24` identical at every Qwen call site** (`ignis-ctl.py
+- **`num_ctx=8192` and `num_gpu=99` identical at every Qwen call site** (`ignis-ctl.py
   _llm_body`, `scripts/llm.sh llm_run_local`, the `ignis-web.py` warm-up) — any
-  mismatch reloads the 19 GB model per call. After any change, `ollama ps` after a speak
-  must show BOTH Qwen and ignis-orpheus, with second-call `load_duration` ≈ 0.
+  mismatch reloads the model per call. Qwen (UD-Q3_K_XL) fits beside the voice because
+  `ollama.sh start` sets `LLAMA_ARG_N_CPU_MOE` (`IGNIS_N_CPU_MOE`, 21): every layer on
+  the GPU except 21 layers' expert weights, ~9.1 GB. Ollama doesn't know about that env
+  var and predicts the full size, so a Qwen load evicts a resident Orpheus; load Qwen
+  first (ignis-web's warm-up does). After any change, `ollama ps` after a speak must
+  show Qwen, ignis-orpheus and the embedder, with second-call `load_duration` ≈ 0.
 - **Ollama ≥ 0.40 drops a Modelfile `TEMPLATE` on `/api/chat`, and `/api/chat` + `format`
   flips Qwen's slot choices.** Orpheus is called raw on `/api/generate`, the controller's
   Qwen calls use `/api/generate`, and `Modelfile.ignis` pins the sampler (0.40 dropped

@@ -97,9 +97,21 @@ start_ollama() {
     link_rocm_libs
 
     echo "Starting Ollama server on port ${OLLAMA_HOST_PORT}..."
+    # MoE placement for the brain: every layer on the GPU (num_gpu=99 at the
+    # call sites) except the expert weights of N layers, which stay in RAM.
+    # Attention and shared tensors never leave the GPU, which beats plain
+    # layer splitting (num_gpu=24): 1.5 -> 1.0 s median think on the eval.
+    # Dense models (Orpheus, the embedder) have no expert tensors, so this
+    # does not touch them. llama-server reads LLAMA_ARG_* from the env that
+    # ollama passes through. N=21 puts Qwen3-30B-A3B UD-Q3_K_XL at ~9.1 GB,
+    # leaving Orpheus (2.6) and the embedder (0.8) room: 15.5 of 17.1 GB.
+    # (Q4_K_M needs N=28 for the same footprint.) Ollama still predicts the
+    # full model size, so Qwen must load BEFORE Orpheus or it evicts it;
+    # ignis-web's warm-up does that order.
     env -u HSA_OVERRIDE_GFX_VERSION -u HIP_VISIBLE_DEVICES \
         OLLAMA_HOST="0.0.0.0:${OLLAMA_HOST_PORT}" \
         OLLAMA_KEEP_ALIVE=24h \
+        LLAMA_ARG_N_CPU_MOE="${IGNIS_N_CPU_MOE:-21}" \
         nohup "$OLLAMA_BIN" serve &>"$OLLAMA_LOG" &
 
     local retries=15

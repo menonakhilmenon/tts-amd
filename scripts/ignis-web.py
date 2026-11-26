@@ -427,8 +427,8 @@ def _release_gpu_blocking():
 
 SMART_MODEL = os.environ.get(
     "IGNIS_SMART_MODEL",
-    "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M")
-SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "24"))
+    "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q3_K_XL")
+SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "99"))
 WARM_BRAIN = os.environ.get("IGNIS_WEB_WARM", "1") != "0"
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 
@@ -454,6 +454,22 @@ def _warm_brain_blocking():
         log("brain warm in %.1fs" % (time.time() - t0))
     except Exception as e:
         log("brain warm-up failed (the first command will load it): %s" % e)
+        return
+    # Then the voice. Ollama predicts Qwen at its full size (it does not see
+    # LLAMA_ARG_N_CPU_MOE), so loading Qwen evicts a resident Orpheus; loaded
+    # AFTER Qwen, Orpheus is sized against real free memory and both stay.
+    try:
+        body = json.dumps({"model": "ignis-orpheus", "raw": True,
+                           "prompt": "<custom_token_3>.<|eot_id|>",
+                           "stream": False, "keep_alive": "24h",
+                           "options": {"num_predict": 1}}).encode()
+        req = urllib.request.Request(
+            OLLAMA_URL + "/api/generate", data=body,
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            r.read()
+    except Exception as e:
+        log("voice warm-up failed (the first reply will load it): %s" % e)
 
 
 def warm_brain_soon():

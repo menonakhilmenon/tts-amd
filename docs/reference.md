@@ -313,10 +313,11 @@ Without `oneshot`, `llm_run` (the dream) fails; with a tool-ful agent the model 
 
 | Variable | Default | Effect |
 |---|---|---|
-| `IGNIS_SMART_MODEL` | `hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M` | The one live LLM (controller, `ignis-web` warm-up). No fallback model; each caller degrades to a template |
-| `IGNIS_SMART_NUM_GPU` | `24` | Ollama `num_gpu` for it (controller, `ignis-web`). Must equal `LOCAL_LLM_NUM_GPU` |
+| `IGNIS_SMART_MODEL` | `hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q3_K_XL` | The one live LLM (controller, `ignis-web` warm-up). No fallback model; each caller degrades to a template |
+| `IGNIS_SMART_NUM_GPU` | `99` | Ollama `num_gpu` for it (controller, `ignis-web`). Must equal `LOCAL_LLM_NUM_GPU`. `auto` omits it |
+| `IGNIS_N_CPU_MOE` | `21` | Read by `ollama.sh start`: becomes `LLAMA_ARG_N_CPU_MOE`, the number of layers whose MoE expert weights stay in RAM. Restart Ollama to change it. Lower = faster Qwen but more VRAM |
 | `LOCAL_LLM_MODEL` | same Qwen tag | Model for `llm.sh llm_run_local` (agentspeak, ignisify, gamemode warm-up, dream fallback). Keep equal to `IGNIS_SMART_MODEL` |
-| `LOCAL_LLM_NUM_GPU` | `24` | `num_gpu` for `llm_run_local` |
+| `LOCAL_LLM_NUM_GPU` | `99` | `num_gpu` for `llm_run_local` |
 | `OLLAMA_URL` | `http://localhost:8000` | Chat/embedding endpoint. Does **not** move speech synthesis (`speak.py --ollama-url`) or `ollama.sh`'s hardcoded port |
 | `LLM_MODEL` | `zai-coding-plan/glm-5.1` | Cloud model for `llm_run` |
 | `IGNIS_DREAM_MODEL` | `zai-coding-plan/glm-5.1` | Cloud model for the dream |
@@ -328,7 +329,7 @@ Without `oneshot`, `llm_run` (the dream) fails; with a tool-ful agent the model 
 | `OPENCODE_TTS_DISABLE` | unset | Set `1` in the server's env so the plugin never speaks internal calls |
 
 `num_ctx` is `8192` at every call site; any mismatch, or a differing `num_gpu`, makes
-Ollama reload the 19 GB model per call and evict the TTS model.
+Ollama reload Qwen per call and evict the TTS model.
 
 **Speech synthesis** (`orpheus/speak.py`)
 
@@ -560,7 +561,10 @@ Healthy warm figures: status ~2 s, chat ~4 s, dispatch ~4 s, "stop task N" ~1.3 
 
 - **Model reloads:** `num_ctx` (8192) and `num_gpu` must match at every call site
   (`IGNIS_SMART_NUM_GPU` = `LOCAL_LLM_NUM_GPU`). Check `ollama ps` after a speak shows
-  both Qwen and `ignis-orpheus`; if not, lower both `num_gpu` values.
+  both Qwen and `ignis-orpheus`; if not, raise `IGNIS_N_CPU_MOE` and restart Ollama
+  (`scripts/ollama.sh stop-ollama && scripts/ollama.sh start-ollama`). Orpheus loaded
+  before Qwen gets evicted by it (Ollama predicts Qwen's full size), so reload Qwen
+  first, then the voice.
 - **Qwen not loaded at all:** with no fallback, a cold or unreachable Qwen makes routing
   time out into chat and replies fall back to templates. Check `curl -s
   localhost:8000/api/ps`.

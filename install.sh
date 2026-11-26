@@ -36,7 +36,7 @@ VENV_PY="${VENV_DIR}/bin/python"
 
 # Ollama models the stack cannot run without.
 OLLAMA_PORT=8000
-SMART_MODEL="hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M"
+SMART_MODEL="hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q3_K_XL"
 EMBED_MODEL="qwen3-embedding:0.6b"
 VOICE_MODEL_NAME="ignis-orpheus"
 
