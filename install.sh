@@ -37,7 +37,7 @@ VENV_PY="${VENV_DIR}/bin/python"
 # Ollama models the stack cannot run without.
 OLLAMA_PORT=8000
 SMART_MODEL="hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M"
-EMBED_MODEL="nomic-embed-text"
+EMBED_MODEL="qwen3-embedding:0.6b"
 VOICE_MODEL_NAME="ignis-orpheus"
 
 STAGES=(preflight relocate container rocm venv ollama opencode services validate)

@@ -98,8 +98,9 @@ long-term = `long-term.json` (3500-char budget, ages: condensed after 14 d, evic
 archive when stale); archival = `archive/` (dream reports, `facts.jsonl`, rotated context).
 Working + long-term are injected into clarify and chat prompts. `ignis-dream.timer` runs
 the dream at 03:30 (cloud GLM, `IGNIS_DREAM_MODEL`; local Qwen fallback). Recall: `ignis
---recall "<q>"`, nomic-embed-text with `search_query:`/`search_document:` prefixes (bump
-`EMB_VER` when the vector format changes); keyword fallback when Ollama is down.
+--recall "<q>"`, qwen3-embedding:0.6b with an `Instruct:…Query:` query prefix, cutoff 0.52
+(per-model styles in `_EMB_STYLES`; bump `EMB_VER` when the vector format changes); keyword
+fallback when Ollama is down.
 
 ## Daily commands
 

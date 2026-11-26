@@ -16,7 +16,7 @@ doing, and answers in character (Ignis Scientia, FFXV) in a fine-tuned Orpheus v
 The local boundary: text-to-speech (`ignis-orpheus` on Ollama plus a resident SNAC decoder),
 speech-to-text (faster-whisper on CPU, so the GPU stays free), clarification, routing,
 spoken composition and summaries (Qwen3-30B-A3B on Ollama), and memory embeddings
-(`nomic-embed-text`) all run on this machine. Two things do not: the coding agents' own
+(`qwen3-embedding:0.6b`) all run on this machine. Two things do not: the coding agents' own
 inference, and the nightly memory consolidation, which uses a cloud model through the
 OpenCode server and falls back to local Qwen. Pull the network and Ignis still hears, talks,
 remembers and routes; it just cannot dispatch a coding job.
@@ -351,9 +351,11 @@ it retries, then consolidates on local Qwen at temperature 0.2 and records the p
 only a double failure leaves the night unconsolidated. Cloud calls run in their own process
 group and are `killpg`'d on timeout, so an orphaned client cannot hold the provider slot.
 
-**Recall** ("do you remember …" routes to chat; `ignis --recall "<q>"`): `nomic-embed-text`,
-cosine ≥ 0.5, with mandatory `search_query:` / `search_document:` prefixes (without them it
-cannot separate related from unrelated). Vectors cached in `facts-emb.jsonl` under `EMB_VER`;
+**Recall** ("do you remember …" routes to chat; `ignis --recall "<q>"`): `qwen3-embedding:0.6b`,
+an `Instruct: … Query:` prefix on the question, cosine ≥ 0.52. Chosen 2026-11-26 on the live
+archive: 14/14 paraphrased questions answered and 0/10 unanswerable near-misses leaked, where
+`nomic-embed-text` at its 0.5 cutoff leaked all 10 into the chat prompt
+(`IGNIS_EMBED_MODEL=nomic-embed-text` still works, with its own prefixes and cutoff). Vectors cached in `facts-emb.jsonl` under `EMB_VER`;
 keyword scoring when Ollama is down.
 
 ---

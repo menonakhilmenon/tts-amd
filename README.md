@@ -52,7 +52,7 @@ Stages, all idempotent (re-running is the supported repair): `preflight` (host c
 `relocate` (rewrites the baked-in repo path in ~65 tracked files to wherever you cloned;
 expect a large diff) → `container` (ubuntu:22.04 distrobox with `/dev/kfd`, `/dev/dri`) →
 `rocm` → `venv` (Python 3.12 `.venv`, then `scripts/ollama.sh fix-torch` to swap in ROCm
-torch) → `ollama` (Ollama on port 8000, pulls Qwen3-30B-A3B and `nomic-embed-text`, creates
+torch) → `ollama` (Ollama on port 8000, pulls Qwen3-30B-A3B and `qwen3-embedding:0.6b`, creates
 `ignis-orpheus` if the GGUF is present) → `opencode` (writes the tool-less `oneshot` agent
 into `~/.config/opencode/opencode.jsonc`) → `services` (Claude hooks, OpenCode plugin,
 Meta+Alt+I, systemd units `ignis-voicestack`, `opencode-server` + health timer, `ignis-web`,

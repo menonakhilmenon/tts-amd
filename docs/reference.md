@@ -322,7 +322,7 @@ Without `oneshot`, `llm_run` (the dream) fails; with a tool-ful agent the model 
 | `IGNIS_DREAM_MODEL` | `zai-coding-plan/glm-5.1` | Cloud model for the dream |
 | `IGNIS_DREAM_TIMEOUT` | `300` | Seconds per cloud dream attempt (process group killed on timeout) |
 | `IGNIS_DREAM_RETRIES` | `1` | Cloud retries (30 s cooldown) before the local-Qwen fallback; `0` to skip straight to local |
-| `IGNIS_EMBED_MODEL` | `nomic-embed-text` | Recall embeddings; without it recall is keyword-only |
+| `IGNIS_EMBED_MODEL` | `qwen3-embedding:0.6b` | Recall embeddings; without it recall is keyword-only |
 | `OPENCODE_PORT` | `4096` | OpenCode port; baked into the unit at install — re-run `install-opencode-service.sh` after changing |
 | `OPENCODE_LOG` | `<repo>/.opencode-serve.log` | Log of an unsupervised fallback server |
 | `OPENCODE_TTS_DISABLE` | unset | Set `1` in the server's env so the plugin never speaks internal calls |
@@ -681,7 +681,7 @@ Check `systemctl --user list-timers ignis-dream.timer`,
 `journalctl --user -u ignis-dream -n 50`, `ignis --memory`, `ignis --recall "q"`. Run now:
 `systemctl --user start ignis-dream.service`. The dream needs `opencode` on the unit's
 `PATH` for the cloud attempt and falls back to local Qwen; recall needs
-`OLLAMA_HOST=localhost:8000 ollama pull nomic-embed-text`.
+`OLLAMA_HOST=localhost:8000 ollama pull qwen3-embedding:0.6b`.
 
 ### Health checks
 

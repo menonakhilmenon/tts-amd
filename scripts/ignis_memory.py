@@ -306,12 +306,25 @@ STOPWORDS = {"the", "a", "an", "is", "was", "are", "were", "what", "did",
 
 
 EMB_FILE = os.path.join(MEM_DIR, "facts-emb.jsonl")
-EMB_MODEL = os.environ.get("IGNIS_EMBED_MODEL", "nomic-embed-text")
-# nomic-embed-text needs task prefixes; without them unrelated texts all
-# land around 0.4-0.5 cosine and no threshold separates signal from noise.
+EMB_MODEL = os.environ.get("IGNIS_EMBED_MODEL", "qwen3-embedding:0.6b")
+# Per model: (document format, query format, cosine cutoff). Measured on the
+# live archive (14 paraphrased questions + 10 unanswerable near-misses):
+# qwen3-embedding at 0.52 kept 14/14 answers and leaked 0/10; nomic had no
+# cutoff that did both (at its 0.5 it leaked all 10 into the chat prompt).
+# nomic also needs its task prefixes, or every pair lands near 0.45.
+_EMB_STYLES = {
+    "qwen3-embedding": ("{topic}: {text}",
+                        "Instruct: Given a question, retrieve the memory "
+                        "records that answer it\nQuery: {q}", 0.52),
+    "nomic-embed-text": ("search_document: {topic}: {text}",
+                         "search_query: {q}", 0.5),
+}
+EMB_DOC, EMB_QUERY, EMB_CUTOFF = next(
+    (v for k, v in _EMB_STYLES.items() if EMB_MODEL.startswith(k)),
+    _EMB_STYLES["qwen3-embedding"])
 # Bump EMB_VER whenever the embedding text format changes so stale cache
-# lines are ignored and re-embedded.
-EMB_VER = 2
+# lines are ignored and re-embedded. Cache lines also carry the model.
+EMB_VER = 3
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 
 
@@ -346,7 +359,7 @@ def _recall_semantic(query, facts, n):
         for line in open(EMB_FILE):
             try:
                 rec = json.loads(line)
-                if rec.get("ver") == EMB_VER:
+                if rec.get("ver") == EMB_VER and rec.get("m") == EMB_MODEL:
                     cache[rec["k"]] = rec["v"]
             except (ValueError, KeyError):
                 continue
@@ -354,15 +367,16 @@ def _recall_semantic(query, facts, n):
         pass
     missing = [f for f in facts if _fact_key(f) not in cache]
     if missing:
-        vecs = _embed(["search_document: %s: %s"
-                       % (f.get("topic", ""), f.get("text", ""))
+        vecs = _embed([EMB_DOC.format(topic=f.get("topic", ""),
+                                      text=f.get("text", ""))
                        for f in missing])
         with open(EMB_FILE, "a") as out:
             for f, v in zip(missing, vecs):
                 cache[_fact_key(f)] = v
                 out.write(json.dumps({"k": _fact_key(f), "v": v,
-                                      "ver": EMB_VER}) + "\n")
-    qv = _embed(["search_query: " + query])[0]
+                                      "ver": EMB_VER, "m": EMB_MODEL})
+                          + "\n")
+    qv = _embed([EMB_QUERY.format(q=query)])[0]
     words = {w for w in re.sub(r"[^a-z0-9 ]", " ", query.lower()).split()
              if w not in STOPWORDS and len(w) > 2}
     scored = []
@@ -372,10 +386,8 @@ def _recall_semantic(query, facts, n):
         s += 0.05 * sum(1 for w in words if w in hay)
         scored.append((s, f.get("ts", 0), f))
     scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
-    # Measured with the search_query/search_document prefixes: related
-    # facts score 0.6+, unrelated ones top out around 0.47 — 0.5 cuts the
-    # noise while the keyword bonus still lifts exact codename matches in.
-    return [t for t in scored[:n] if t[0] >= 0.5]
+    # The keyword bonus still lifts exact codename matches over the cutoff.
+    return [t for t in scored[:n] if t[0] >= EMB_CUTOFF]
 
 
 def recall(query, n=5):
