@@ -78,8 +78,6 @@ Configuration values referenced throughout are catalogued in
 | [`stt-eval-sentences.txt`](#stt-eval-sentencestxt) | Dev and eval | The eval corpus, shared by the harnesses and the recorder |
 | [`record-eval-set.sh`](#record-eval-setsh) | Dev and eval | Guided recording of the eval corpus in your own voice |
 | [`stt-mine.py`](#stt-minepy) | Dev and eval | Mine transcription history for mishears and hotword candidates |
-| [`run-v8-pipeline.sh`](#fine-tuning-pipelines) | Dev and eval | Voice fine-tune pipeline, v8 generations |
-| [`run-v8-probe.sh`](#fine-tuning-pipelines) | Dev and eval | Prompt-format A/B probe for the v8 pipeline |
 | [`run-v11-pipeline.sh`](#fine-tuning-pipelines) | Dev and eval | Voice fine-tune pipeline, v11 generation |
 
 ---
@@ -1428,8 +1426,6 @@ arguments or read environment variables.
 
 | Script | What it runs |
 |---|---|
-| `run-v8-pipeline.sh` | Phases two through six: `generate_synthetic_v8.py --retry-count 3 --bare` (up to six retries), `filter_v8_asr.py --model medium`, an inline promotion of survivors into `training_data_v8/final_clean`, `assemble_dataset_v8.py`, then `train_v8.py` |
-| `run-v8-probe.sh` | An A/B comparison of prefixed against bare prompt formats over `probe.csv` |
 | `run-v11-pipeline.sh` | `assemble_dataset_v11.py` (up to three retries) followed by `train_v11.py` |
 
 > The retry counts are structural, not cosmetic. Synthetic generation and dataset

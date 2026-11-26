@@ -30,7 +30,7 @@ forever if the original machine dies without a backup.
 
 | Artifact | Where it lives | If lost |
 |---|---|---|
-| **Fine-tuned voice weights** `orpheus/ignis-orpheus-{Q4_K_M,F16}-v11.gguf` (and `-v7_2`, the synthetic-generation base) | main checkout `orpheus/` (gitignored `*.gguf`; ~2.1 GB Q4, ~6.6 GB F16) | Retrain from FFXV game files (§8) — hours of work, needs the game |
+| **Fine-tuned voice weights** `orpheus/ignis-orpheus-{Q4_K_M,F16}-v11.gguf` | main checkout `orpheus/` (gitignored `*.gguf`; ~2.1 GB Q4, ~6.6 GB F16) | Retrain from FFXV game files (§8) — hours of work, needs the game |
 | **Ignis's memory** (`long-term.json`, `archive/facts.jsonl`, dream reports) | `.voice/agents/memory/` (gitignored) | Ignis forgets everything he learned; no rebuild possible |
 | Canned hands-free acks (`ack-wake.wav`, `ack-dismiss.wav`) | `.voice/handsfree/` | Regenerate: `speak.py --text "Sir?" --output ...` (needs TTS working) |
 | Provider credentials for the cloud fallback (zai / glm-5.1) | `~/.config/opencode/` auth state | Re-authenticate opencode with your provider |
