@@ -159,9 +159,20 @@ class Ear:
     """The STT daemon's web path, in-process: no socket, and nothing written
     to the live stt-last.json / stt-history.jsonl."""
 
-    def __init__(self, model_name):
-        from faster_whisper import WhisperModel
+    def __init__(self, model_name, engine="whisper"):
         self.tr = importlib.import_module("transcribe")
+        self.engine = engine
+        if engine == "parakeet":
+            import sherpa_onnx
+            d = self.tr.PARAKEET_DIR
+            self.model = sherpa_onnx.OfflineRecognizer.from_transducer(
+                encoder=os.path.join(d, "encoder.int8.onnx"),
+                decoder=os.path.join(d, "decoder.int8.onnx"),
+                joiner=os.path.join(d, "joiner.int8.onnx"),
+                tokens=os.path.join(d, "tokens.txt"),
+                model_type="nemo_transducer", num_threads=4)
+            return
+        from faster_whisper import WhisperModel
         self.model = WhisperModel(model_name, device="cpu",
                                   compute_type="int8")
 
@@ -171,6 +182,13 @@ class Ear:
             hot = self.tr.build_hotwords("")
         except Exception:
             hot = ""
+        if self.engine == "parakeet":
+            # The daemon's own decode; parakeet reports no whisper-scale
+            # scores, so the gates see None exactly as they do live.
+            text, _, _ = self.tr.SttDaemon._decode_parakeet(self, wav)
+            if os.environ.get("IGNIS_STT_FIX", "1") != "0":
+                text, _ = self.tr.fix_vocab(text, hot)
+            return {"text": text, "conf": None, "comp": None, "nos": None}
         segs, info = self.model.transcribe(
             wav, language="en", beam_size=5, vad_filter=False,
             vad_parameters={"min_silence_duration_ms": 300},
@@ -329,6 +347,8 @@ def main():
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--stt-model", default=os.environ.get("STT_MODEL",
                                                           "small"))
+    ap.add_argument("--stt-engine", choices=("whisper", "parakeet"),
+                    default=os.environ.get("STT_ENGINE", "whisper"))
     ap.add_argument("--json", help="write every turn's full result here")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true",
@@ -352,7 +372,7 @@ def main():
     if a.oracle or a.text_only:
         modes.append("text")
 
-    ear = None if a.text_only else Ear(a.stt_model)
+    ear = None if a.text_only else Ear(a.stt_model, a.stt_engine)
     # One live pid every "running" seed job points at, so a liveness check in
     # a binder sees a running task.
     sleeper = subprocess.Popen(["sleep", "3600"])

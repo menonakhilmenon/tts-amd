@@ -56,6 +56,14 @@ port_busy() { ss -ltnH 2>/dev/null | awk '{print $4}' | grep -q ":${PORT}\$"; }
 FLAG_WAS=0
 [ -f "$ENABLED_FLAG" ] && FLAG_WAS=1
 
+# The suite's sentences are transcribed for real, so it starts the shared STT
+# daemon if none is up — with this sandbox's environment (IGNIS_WEB_LOG in
+# /dev/shm, IGNIS_NO_SPEAK=1), where it then outlived the run and kept a CPU
+# model resident while the real service was stopped (seen 2026-11-26). Stop
+# it again if, and only if, this run started it.
+stt_pids() { python3 "${REPO_DIR}/scripts/stt-daemon-pids.py"; }
+STT_WAS="$(stt_pids)"
+
 SANDBOX=""
 SRV_PID=""
 cleanup() {
@@ -78,6 +86,11 @@ cleanup() {
         mkdir -p "$(dirname "$ENABLED_FLAG")" && : >> "$ENABLED_FLAG"
     else
         rm -f "$ENABLED_FLAG"
+    fi
+    if [ -z "$STT_WAS" ]; then
+        for pid in $(stt_pids); do
+            kill "$pid" 2>/dev/null && note "stopped the STT daemon this run started (pid $pid)"
+        done
     fi
     [ -n "$SANDBOX" ] && rm -rf "$SANDBOX"
     return $rc

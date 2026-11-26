@@ -30,7 +30,18 @@ REG_DIR="${IGNIS_REGISTRY_ROOT}/registry"
 LOCK_DIR="${IGNIS_REGISTRY_ROOT}/locks"
 RETIRED_DIR="${IGNIS_REGISTRY_ROOT}/retired"
 BAD_DIR="${IGNIS_REGISTRY_ROOT}/registry-bad"
-trap 'rm -rf "$IGNIS_AGENTS_DIR"' EXIT
+# The voice section transcribes for real and so may start the shared STT
+# daemon, with this sandbox's env (IGNIS_NO_SPEAK=1); it then outlived the
+# run (seen 2026-11-26). Stop it on exit if, and only if, this run started it.
+STT_WAS="$(python3 "${REPO_DIR}/scripts/stt-daemon-pids.py")"
+stop_own_stt() {
+    [ -n "$STT_WAS" ] && return 0
+    local pid
+    for pid in $(python3 "${REPO_DIR}/scripts/stt-daemon-pids.py"); do
+        kill "$pid" 2>/dev/null
+    done
+}
+trap 'rm -rf "$IGNIS_AGENTS_DIR"; stop_own_stt' EXIT
 # ...and sweep what a previous run could not remove. The EXIT trap cannot win
 # this race and no trap could: `append_context` and `remember_status` both open
 # their file through `os.makedirs(..., exist_ok=True)`, so a controller process
