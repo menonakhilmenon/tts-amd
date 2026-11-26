@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Idempotent installer for the voice <-> coding-agent integrations that live
-# OUTSIDE this repo: Claude Code hooks, the OpenCode plugin, the KDE global
-# hotkey, and the ydotoold user service. Safe to re-run.
+# OUTSIDE this repo: Claude Code hooks, the OpenCode plugin and the KDE
+# global hotkey (Meta+Alt+I -> ignis). Safe to re-run.
 set -euo pipefail
 
 REPO_DIR="/home/akhil/tts-amd"
@@ -31,46 +31,6 @@ echo "== OpenCode plugin (global ~/.config/opencode/plugin/)"
 mkdir -p "${HOME}/.config/opencode/plugin"
 ln -sf "${REPO_DIR}/opencode-plugin/voice.js" "${HOME}/.config/opencode/plugin/voice.js"
 echo "   symlinked voice.js"
-
-echo "== ydotoold user service (keystroke injection for hotkey typing)"
-mkdir -p "${HOME}/.config/systemd/user"
-cat > "${HOME}/.config/systemd/user/ydotoold.service" <<'EOF'
-[Unit]
-Description=ydotool user daemon (virtual uinput keyboard)
-
-[Service]
-ExecStart=/usr/bin/ydotoold
-Restart=on-failure
-
-[Install]
-WantedBy=default.target
-EOF
-systemctl --user daemon-reload
-systemctl --user enable --now ydotoold.service
-echo "   service active: $(systemctl --user is-active ydotoold.service)"
-
-echo "== KDE global hotkey (Meta+Alt+V -> listen --toggle --type --notify)"
-mkdir -p "${HOME}/.local/share/applications"
-cat > "${HOME}/.local/share/applications/net.local.voice-listen.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Voice Input Toggle
-Comment=Toggle mic recording; transcription is typed into the focused window
-Exec=${REPO_DIR}/listen --toggle --type --notify
-X-KDE-Shortcuts=Meta+Alt+V
-NoDisplay=true
-StartupNotify=false
-Terminal=false
-EOF
-if command -v kbuildsycoca6 >/dev/null 2>&1; then
-    kbuildsycoca6 2>/dev/null || true
-    echo "   desktop file written; shortcut registers live via ksycoca"
-else
-    echo "   WARNING: kbuildsycoca6 not found -- this is not KDE, so X-KDE-Shortcuts"
-    echo "            is ignored and NO hotkey was registered. Bind the Exec= line"
-    echo "            above in your desktop's own shortcut settings."
-    echo "            See docs/installation.md#hotkeys-on-non-kde-desktops"
-fi
 
 echo "== KDE global hotkey (Meta+Alt+I -> ignis --toggle)"
 cat > "${HOME}/.local/share/applications/net.local.ignis.desktop" <<EOF

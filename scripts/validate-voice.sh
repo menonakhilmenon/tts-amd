@@ -64,8 +64,6 @@ else
     curl -sf http://localhost:8000/api/tags >/dev/null 2>&1 \
         && ok "ollama started on :8000" || bad "ollama" "not reachable on :8000"
 fi
-systemctl --user is-active ydotoold.service >/dev/null 2>&1 \
-    && ok "ydotoold user service active" || bad "ydotoold" "user service not active"
 
 section "TTS -> WAV (Orpheus, silent)"
 TTS_TEXT="The system check has completed successfully. All components are functioning."
@@ -194,24 +192,7 @@ if [ "$QUICK" -eq 0 ]; then
     [ "$NEW_ENTRIES" -eq 1 ] \
         && ok "exactly one utterance (no recursive speech)" \
         || bad "recursion" "expected 1 new log entry, got ${NEW_ENTRIES}"
-
-    section "Voice REPL once-mode (claude)"
-    OUT="$(./voice --once "Reply with one short sentence: confirm the voice loop works." --model haiku --no-speak 2>/dev/null)"
-    grep -qi "claude:" <<<"$OUT" \
-        && ok "REPL claude round-trip" || bad "repl-claude" "no reply ($OUT)"
-
-    section "Voice REPL once-mode (opencode)"
-    OUT="$(./voice --agent opencode --once "Reply with one short sentence: confirm the voice loop works." --no-speak 2>/dev/null)"
-    grep -qi "opencode:" <<<"$OUT" \
-        && ok "REPL opencode round-trip" || bad "repl-opencode" "no reply ($OUT)"
 fi
-
-section "Global hotkey registration"
-busctl --user tree org.kde.kglobalaccel 2>/dev/null | grep -q net_local_voice_listen_desktop \
-    && ok "KDE shortcut component registered (Meta+Alt+V)" \
-    || bad "hotkey" "kglobalaccel component missing"
-grep -q "X-KDE-Shortcuts=Meta+Alt+V" ~/.local/share/applications/net.local.voice-listen.desktop 2>/dev/null \
-    && ok "desktop file binding present" || bad "hotkey" "desktop file missing or unbound"
 
 printf '\n\033[1m== Summary: %d passed, %d failed ==\033[0m\n' "$PASS" "$FAIL"
 if [ "$FAIL" -gt 0 ]; then

@@ -158,14 +158,13 @@ CONTAINER_CMDS=(podman distrobox)
 # Audio. pw-record/wpctl come from pipewire-utils, the rest from pulseaudio-utils.
 AUDIO_CMDS=(pactl paplay parecord pw-record wpctl)
 # Everything below degrades gracefully, but something visible stops working.
-OPTIONAL_CMDS=(claude opencode ydotool ydotoold wl-copy notify-send kbuildsycoca6 kdeconnect-cli bc)
+OPTIONAL_CMDS=(claude opencode wl-copy notify-send kbuildsycoca6 kdeconnect-cli bc)
 
 pkg_hint() {
     # Best-effort mapping from a missing command to an install hint.
     case "$1" in
         pw-record|wpctl)            echo "pipewire-utils / wireplumber" ;;
         pactl|paplay|parecord)      echo "pulseaudio-utils" ;;
-        ydotool|ydotoold)           echo "ydotool" ;;
         wl-copy)                    echo "wl-clipboard" ;;
         notify-send)                echo "libnotify" ;;
         kbuildsycoca6)              echo "kf6-kservice (KDE only)" ;;
@@ -232,17 +231,6 @@ stage_preflight() {
     fi
     if [ -z "${WAYLAND_DISPLAY:-}" ]; then
         warn "not a Wayland session — 'listen --copy' uses wl-copy and will not work"
-    fi
-
-    # --- uinput, for ydotool keystroke injection ---
-    if [ -e /dev/uinput ]; then
-        if [ -w /dev/uinput ]; then
-            ok "/dev/uinput is writable — ydotoold will work"
-        else
-            warn "/dev/uinput exists but is not writable by you. 'listen --type' (the Meta+Alt+V dictation hotkey) will silently do nothing. See docs/installation.md § ydotool for the udev rule."
-        fi
-    else
-        warn "/dev/uinput missing — load the uinput module (modprobe uinput) or 'listen --type' will not work"
     fi
 
     # --- filesystem ---
@@ -591,9 +579,9 @@ stage_services() {
     say "  This registers, in your user session:"
     say "    - Claude Code hooks in ~/.claude/settings.json (backed up first)"
     say "    - an OpenCode plugin symlink in ~/.config/opencode/plugin/"
-    say "    - systemd user units: ydotoold, opencode-server, opencode-health.timer,"
+    say "    - systemd user units: opencode-server, opencode-health.timer,"
     say "      ignis-voicestack, ignis-web, ignis-dream.timer, ignis-bench.timer"
-    say "    - KDE global shortcuts Meta+Alt+V and Meta+Alt+I"
+    say "    - KDE global shortcut Meta+Alt+I"
     say ""
     confirm "Proceed?" || { warn "skipped host integrations"; return 0; }
 
@@ -616,7 +604,7 @@ stage_services() {
     step "  opencode-server.service + health timer"
     run bash "${REPO_DIR}/scripts/install-opencode-service.sh"
 
-    step "  hooks, plugin, ydotoold, hotkeys"
+    step "  hooks, plugin, hotkey"
     run bash "${REPO_DIR}/scripts/install-voice.sh"
 
     # The browser front-end, which replaced the always-on desktop listener on
@@ -643,7 +631,7 @@ stage_services() {
     fi
 
     if ! have kbuildsycoca6; then
-        warn "kbuildsycoca6 is absent, so the Meta+Alt+V / Meta+Alt+I shortcuts were NOT registered. Bind them in your own desktop's shortcut settings — see docs/installation.md § hotkeys."
+        warn "kbuildsycoca6 is absent, so the Meta+Alt+I shortcut was NOT registered. Bind them in your own desktop's shortcut settings — see docs/installation.md § hotkeys."
     fi
 
     did "host integrations installed"
