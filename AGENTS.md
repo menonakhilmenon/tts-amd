@@ -150,6 +150,11 @@ unset it). Ollama on the host at :8000 (not 11434); SNAC/STT daemons in the cont
   _llm_body`, `scripts/llm.sh llm_run_local`, the `ignis-web.py` warm-up) — any
   mismatch reloads the 19 GB model per call. After any change, `ollama ps` after a speak
   must show BOTH Qwen and ignis-orpheus, with second-call `load_duration` ≈ 0.
+- **Ollama ≥ 0.40 drops a Modelfile `TEMPLATE` on `/api/chat`, and `/api/chat` + `format`
+  flips Qwen's slot choices.** Orpheus is called raw on `/api/generate`, the controller's
+  Qwen calls use `/api/generate`, and `Modelfile.ignis` pins the sampler (0.40 dropped
+  `repeat_penalty` to 1.0 and the voice looped). After any ollama upgrade, run
+  `ignis-speak-eval.py --fresh`, `validate-ignis.sh` and the listen eval.
 - **Keep `~/.config/opencode/opencode.jsonc`'s tool-less `oneshot` agent** — without it
   `llm_run` errors, and the default agent has bash and acts on prompts.
 - **`opencode-server` `WorkingDirectory=` must be the repo** — served from `$HOME` it
