@@ -1,20 +1,16 @@
 /* app.js — Ignis browser front-end.
  *
- * Built against docs/web-protocol.md §1 (audio formats) and §3 (WS messages).
- * No frameworks, no build step, no network fetches beyond this origin: the
- * page has to work with the machine offline, because the whole stack is
- * local.
+ * Implements docs/web-protocol.md §1 (audio formats) and §3 (WS messages).
+ * No frameworks, no build step, no fetches beyond this origin: the whole
+ * stack is local and must work offline.
  *
- * Shape of the thing:
  *   - Two AudioContexts (16 kHz capture, 24 kHz playback) so the browser
- *     owns every sample-rate conversion. See docs/web-migration.md §5.3.
- *   - One WebSocket carrying binary PCM both ways plus JSON control frames.
- *   - The audio thread is the clock. Timers in a background tab get
- *     throttled to once a minute; audio callbacks do not. So the heartbeat,
- *     the mic-silence watchdog and the reconnect bookkeeping are all driven
- *     off capture-worklet messages, with a slow setInterval only as a
- *     backstop for the case where audio itself has stopped flowing
- *     (migration doc §5.10).
+ *     owns every sample-rate conversion (docs/architecture.md §3.4).
+ *   - One WebSocket: binary PCM both ways plus JSON control frames.
+ *   - The audio thread is the clock. Background-tab timers are throttled to
+ *     once a minute; audio callbacks are not. Heartbeat, mic watchdog and
+ *     reconnect bookkeeping run off capture-worklet messages, with a slow
+ *     setInterval only as a backstop (migration doc §5.10).
  */
 
 (function () {
@@ -42,18 +38,14 @@
   const RECONNECT_BASE = 500;
   const RECONNECT_MAX = 15000;
 
-  // Don't let the socket's send queue become a second, invisible audio
-  // buffer. If the WS stalls, dropping mic frames is strictly better than
-  // delivering a minute-old backlog to the segmenter.
+  // If the WS stalls, drop mic frames rather than queue a stale backlog.
   const MAX_BUFFERED = 128 * 1024;
 
   const MAX_LOG_LINES = 800;
   const MAX_SYS_LINES = 200;
 
-  // A confirm button is armed only after this long on screen. The whole
-  // point of button confirmation (migration doc §5.8) is that it cannot be
-  // triggered by accident; an Enter or a click already in flight when the
-  // card appears would defeat that.
+  // A confirm button arms only after this long on screen, so a click or
+  // Enter already in flight cannot confirm by accident (migration doc §5.8).
   const CONFIRM_ARM_MS = 400;
 
   /* ------------------------------------------------------------------ *
@@ -193,50 +185,36 @@
     // Last {"t":"agents"} payload. Kept so the age column can be re-rendered
     // on a local timer without asking the server for anything.
     agents: null,
-    // Which folded session groups the user has opened, by kind|project|status
-    // rather than by index: the board re-sorts itself as statuses change, and
-    // an expansion that followed position would jump to a different group.
-    // Shared by both views — expand a group on the board and the map shows
-    // the same three nodes, because it is one question being asked twice.
+    // Which folded session groups are open, keyed kind|project|status, not
+    // by index: the board re-sorts as statuses change. Shared by both views.
     agentExpanded: {},
-    // Projects the user has folded away, by project key. Absent = open: a
-    // board that hides things by default is a board you stop trusting.
+    // Projects folded away, by project key. Absent = open.
     projCollapsed: {},
 
     // ---- the left column's views (§3.6) --------------------------------
     view: 'log', // log | map
-    // Which node the map is pointing at, by node key. Not the same thing as
-    // S.target: a project or the root can be inspected and neither can be
-    // addressed, and clicking an agent node does both.
+    // The map's selected node key. Distinct from S.target: a project or the
+    // root can be inspected but not addressed.
     mapPick: null,
 
     // ---- the command layer (protocol §3.3, §3.4) ----------------------
-    // What this page may invoke, from {"t":"ops"} on connect. The controls
-    // are built from it: which ones exist at all, the agent picker's
-    // choices, the reminder field's range. Not a copy of the schema kept
-    // here — that is the drift the registry exists to delete.
+    // What this page may invoke, from {"t":"ops"} on connect. Controls are
+    // built from it; no schema is copied here.
     catalog: null,
-    // Outstanding {"t":"op"} requests, by the `rid` they will be answered
-    // on. A result has to say which request it answers: the page can have
-    // several in flight (a board refresh, a read, a dispatch).
+    // Outstanding {"t":"op"} requests by `rid`; several can be in flight.
     opSeq: 0,
     opWait: {},
-    // Armed confirmations, by SLOT — a string naming the control that asked,
-    // e.g. "job|42|job.stop" or "dispatch". Several controls may legitimately
-    // hold their own question at once; the server's store is keyed by the
-    // token, which is derived from (op, args), so they cannot be confused.
-    // Each entry keeps the exact args it armed with, because the second click
-    // must re-send them byte for byte.
+    // Armed confirmations by slot (the control that asked, e.g.
+    // "job|42|job.stop" or "dispatch"). Each keeps the exact args it armed
+    // with, because the second click must re-send them byte for byte.
     confirm: {},
-    // Which row the send box points at: {kind, id, label, job}. An EXACT
-    // identity, never a sentence — this is what replaced the composer prefill
-    // that docs/command-layer.md §1.1 exists to describe.
+    // Which row the send box points at: {kind, id, label, job}. An exact
+    // identity, never a sentence.
     target: null,
     projects: null,
     reminders: null,
-    // Confirmations armed elsewhere and waiting for a click here (§3.5).
-    // `pendingShown` is the id list currently on screen, so the age tick can
-    // re-render without re-arming every card's safety delay.
+    // Confirmations armed elsewhere, awaiting a click here (§3.5).
+    // `pendingShown` (ids on screen) lets a re-render skip re-arming delays.
     pendingCards: [],
     pendingShown: null,
   };
@@ -263,12 +241,10 @@
    * Transcript + system log
    * ------------------------------------------------------------------ */
 
-  // Transcript rows awaiting a verdict, id -> line element. Bounded, because
-  // a verdict is not guaranteed to arrive: a controller killed mid-command
-  // never sends one, and a Map that only ever grows is a leak in a page that
-  // is meant to stay open for days. The log itself trims at MAX_LOG_LINES, so
-  // an entry can also outlive the row it points at — harmless, since marking
-  // a detached node changes nothing anyone can see.
+  // Transcript rows awaiting a verdict, id -> line element. Bounded because a
+  // verdict may never arrive (controller killed mid-command) and the page
+  // stays open for days. An entry may outlive its trimmed row; marking a
+  // detached node is harmless.
   const HEARD_PENDING_MAX = 64;
   const heardRows = new Map();
 
@@ -279,11 +255,9 @@
     }
   }
 
-  /* Mark a transcript with what the controller decided about it.
-     `answered` is the ordinary case and deliberately leaves no mark: a page
-     that decorates every line teaches the eye to ignore decorations. Only
-     silence gets a tag, because silence is the thing that used to be
-     indistinguishable from a hang. */
+  /* Mark a transcript with the controller's verdict. `answered` leaves no
+     mark (decorating every line teaches the eye to ignore it); only an
+     ignored utterance gets a tag, so it is not mistaken for a hang. */
   function markHeard(id, verdict, detail) {
     const line = heardRows.get(id);
     if (!line) return;
@@ -328,11 +302,9 @@
     return b;
   }
 
-  /* Confidence badge.
-   * The server's `conf` is whisper's avg_logprob: more negative is worse.
-   * The operator's calibration (from the migration brief): about -0.3 is a
-   * clean read, about -0.9 is noise. Map that band onto a hue so a mishear
-   * is diagnosable at a glance without having to read the number. */
+  /* Confidence badge. `conf` is whisper's avg_logprob: about -0.3 is a clean
+   * read, about -0.9 is noise. That band maps onto a hue so a mishear is
+   * visible at a glance. */
   function confBadge(conf) {
     const span = document.createElement('span');
     span.className = 'conf';
@@ -462,10 +434,9 @@
    * ------------------------------------------------------------------ */
 
   function wsURL() {
-    // The server injects the real token into the served HTML. If we are
-    // looking at the un-substituted placeholder we are almost certainly
-    // being served by something other than ignis-web.py; say so rather than
-    // silently failing the handshake.
+    // The server injects the token into the served HTML. An un-substituted
+    // placeholder means something other than ignis-web.py served the page;
+    // warn instead of silently failing the handshake.
     let token = window.IGNIS_TOKEN;
     if (!token || token === '__IGNIS_TOKEN__') {
       token = '';
@@ -507,9 +478,7 @@
       S.framesSincePong = 0;
       setConn('live', 'Connected');
       sendJSON({ t: 'hello', mode: S.mode });
-      // The capability list, once per connection: it is what the controls
-      // below are built from, and the server generates it from the registry
-      // rather than this page keeping a copy (protocol §3.3, §3.4).
+      // The op catalogue the controls are built from (protocol §3.3, §3.4).
       sendJSON({ t: 'ops' });
     };
 
@@ -649,10 +618,8 @@
           S.replyEl = appendLine('said', 'ignis', text, null);
           S.replyText = text;
         } else {
-          // The contract does not say whether streamed `text` is cumulative
-          // or a delta, so detect it: if the new text extends what we have,
-          // it is cumulative and replaces; otherwise it is a delta and
-          // appends. Both spellings render correctly.
+          // The contract leaves cumulative vs. delta unspecified: replace if
+          // the new text extends the old, else append.
           if (text.startsWith(S.replyText)) S.replyText = text;
           else S.replyText += text;
           S.replyEl.textContent = S.replyText;
@@ -687,9 +654,7 @@
         break;
 
       case 'ops':
-        // The generated capability list (§3.3). Every control on this page is
-        // built from it — which ones exist at all, the dispatch picker's
-        // choices, the reminder field's range. Nothing here restates a schema.
+        // The generated capability list (§3.3); see applyCatalog.
         S.catalog = m.catalog || {};
         sys('info', Object.keys(S.catalog).length
                     + ' ops available to this page.');
@@ -699,9 +664,7 @@
         break;
 
       case 'op-result': {
-        // EVERY refusal arrives this way, never as {"t":"error"} — a page
-        // that has to parse two shapes to learn what happened will end up
-        // parsing only one of them.
+        // Every op refusal arrives here, never as {"t":"error"}.
         const w = S.opWait[m.rid];
         delete S.opWait[m.rid];
         if (!w) {
@@ -739,10 +702,8 @@
   function handleAudio(buf) {
     if (!S.playNode) return;
     if (buf.byteLength < 2) return;
-    // s16le => Int16Array needs an even byte length and 2-byte alignment.
-    // ArrayBuffers from a WS frame always start at offset 0, so alignment is
-    // free; an odd length would mean a truncated frame, so drop the orphan
-    // byte rather than throwing.
+    // Int16Array needs an even length (WS buffers start at offset 0, so
+    // alignment is free). Drop a truncated frame's orphan byte, don't throw.
     const usable = buf.byteLength & ~1;
     const pcm = new Int16Array(buf, 0, usable / 2);
     S.playNode.port.postMessage({ type: 'pcm', pcm }, [pcm.buffer]);
@@ -756,17 +717,11 @@
   /* ------------------------------------------------------------------ *
    * Pending confirmations (protocol §3 "pending" and §3.5)
    *
-   * Confirmations armed SOMEWHERE ELSE — by voice, or from a terminal. A
-   * control on this page asks its own question where it stands (§3.4); these
-   * have no control to ask from, because the thing that armed them was a
-   * sentence spoken at the room.
-   *
-   * The server sends the whole SET, so a card appears and disappears with the
-   * record rather than needing a second message meaning "that one is gone".
-   * Redeeming is re-sending the armed op with its token, exactly as a row
-   * does; the id, the op and its arguments all ride in the card, because the
-   * token is derived from them and nothing but a byte-identical re-send can
-   * redeem it.
+   * Confirmations armed elsewhere (by voice or a terminal), so no control on
+   * this page owns them. The server sends the whole set; a card lives exactly
+   * as long as its record. Redeeming re-sends the armed op with its token, so
+   * the card carries id, op and args: the token is derived from them and only
+   * a byte-identical re-send redeems it.
    * ------------------------------------------------------------------ */
 
   const PENDING_HEAD = {
@@ -785,9 +740,7 @@
     if (ids === S.pendingShown) return;
     S.pendingShown = ids;
 
-    // If a button currently has focus, a keystroke already on its way would
-    // land on whatever button occupies that spot next. Drop focus so an
-    // arriving card cannot inherit it.
+    // Drop button focus so an in-flight keystroke cannot land on a new card.
     if (document.activeElement && document.activeElement.tagName === 'BUTTON') {
       document.activeElement.blur();
     }
@@ -843,11 +796,9 @@
     }, CONFIRM_ARM_MS);
 
     yes.addEventListener('click', () => {
-      // RE-SEND THE ARMED OP WITH ITS TOKEN. Not `confirm.redeem`, which
-      // exists for a caller holding only an id: that route never reaches an
-      // op body with the record's captured state, so an elevation redeemed
-      // through it would quietly run with `edits` and an undo would delete
-      // nothing (docs/command-protocol.md §5.4, §2.11).
+      // Re-send the armed op with its token, never `confirm.redeem`: that
+      // route loses the captured state, so an elevation would run with
+      // `edits` and an undo would delete nothing (command-protocol §5.4, §2.11).
       runOp('pending|' + c.id, c.op, c.args || {}, {
         confirm: c.id,
         done: (env) => {
@@ -877,30 +828,23 @@
   /* ------------------------------------------------------------------ *
    * The command layer (protocol §3.3, §3.4)
    *
-   * This is the point of the whole refactor. Clicking a job row used to
-   * compose the English sentence `tell Locke to ` and ship it back as
-   * {"t":"text"}, so the server could recover an integer the page already
-   * had — through two model calls and a fuzzy resolver that guesses when it
-   * is unsure. A click carries an exact identity; an op is how it stays one.
+   * Every control sends {"t":"op"} with exact arguments — never a sentence
+   * for the server to re-parse. Three rules:
    *
-   * Three rules below are load-bearing:
-   *
-   * 1. REDEEMING IS RE-SENDING THE OP WITH ITS TOKEN, never `confirm.redeem`.
-   *    Only the re-execute branch hands an op body the confirm record's
-   *    captured state, and that is the only thing that can grant
-   *    perm:"full" (docs/command-protocol.md §5.4). A "simplified" elevation
-   *    button on confirm.redeem silently downgrades every grant.
-   * 2. A CLICK HANDLER CLOSES OVER ITS OWN ROW'S DATA. The board redraws
-   *    every few seconds; an action that looked its target back up in the
-   *    current snapshot could be retargeted between the render and the click.
-   * 3. THE CONTROLS COME FROM THE CATALOGUE. `{"t":"ops"}` says which ops
-   *    exist, what their arguments are and which are gated; nothing here
-   *    restates a schema.
+   * 1. Redeeming is re-sending the op with its token, never `confirm.redeem`.
+   *    Only that path hands the op body the confirm record's captured state,
+   *    which is the only thing that can grant perm:"full"
+   *    (docs/command-protocol.md §5.4).
+   * 2. A click handler closes over its own row's data. The board redraws
+   *    every few seconds; looking the target up at click time could hit a
+   *    different row.
+   * 3. Controls come from the catalogue ({"t":"ops"}); nothing here restates
+   *    a schema.
    * ------------------------------------------------------------------ */
 
-  // A request with no answer is a control stuck saying "working…" for ever.
-  // Generous, because a mutating op queues behind `cmd_lock` and a command
-  // that is still with the model can hold it for seconds.
+  // Without a timeout an unanswered request leaves a control "working…"
+  // forever. Generous: a mutating op queues behind `cmd_lock`, which a
+  // command still with the model can hold for seconds.
   const OP_TIMEOUT_MS = 60000;
 
   // The four refusals that mean "the confirmation gate stopped this", as
@@ -911,9 +855,7 @@
     return (S.catalog && S.catalog[name]) || null;
   }
 
-  /* A control whose op is not in the catalogue is not drawn at all. That is
-   * the honest reading of a generated capability list: if the server will
-   * not let this page invoke it, there is nothing to press. */
+  /* A control whose op is not in the catalogue is not drawn at all. */
   function haveOp(name) {
     return !!opSpec(name);
   }
@@ -928,9 +870,8 @@
     return (s && s.confirm_when) || '';
   }
 
-  /* One argument, shaped by the catalogue's declaration of it. The clamp is
-   * the server's rule (reminder.create's `seconds` carries `clamp: true`),
-   * applied here too so the page never shows a number it did not send. */
+  /* Shape one argument per its catalogue spec. `clamp` mirrors the server's
+   * rule so the page never shows a number it did not send. */
   function coerceArg(spec, raw) {
     if (!spec) return raw;
     if (spec.type === 'integer') {
@@ -953,9 +894,8 @@
     const out = {};
     Object.keys(values).forEach((k) => {
       const v = values[k];
-      // An absent optional argument is absent, not empty: `project_dir: ""`
-      // is a path that does not exist, while omitting it is the distinct and
-      // recoverable `project_required` (docs/command-protocol.md §5.2).
+      // Omit empty values: `project_dir: ""` is a bad path, while omitting
+      // it yields the recoverable `project_required` (command-protocol §5.2).
       if (v === undefined || v === null || v === '') return;
       out[k] = coerceArg(args[k], v);
     });
@@ -964,11 +904,9 @@
 
   /* ---- the wire ----------------------------------------------------- */
 
-  /* An envelope this page made up because the request never reached the
-   * server. `local` is what tells the outcome renderer apart from a real
-   * refusal: the server's error codes are a closed vocabulary and neither of
-   * these is in it, and nothing broadcast a log line for something that was
-   * never sent. */
+  /* A synthetic envelope for a request that never reached the server.
+   * `local` distinguishes it from a real refusal; the server broadcast no log
+   * line for it. */
   function localFailure(name, code, message) {
     return { ok: false, local: true, op: name,
              error: { code: code, message: message } };
@@ -987,14 +925,10 @@
     return rid;
   }
 
-  /* What the page says about a result nobody else will.
-   *
-   * The server already broadcasts a {"t":"log"} line for every MUTATING op
-   * that actually ran or was refused by its own body, to every open tab. Two
-   * lines for one click is noise, so this stays quiet for exactly those and
-   * speaks for the rest: read-only ops, and the confirmation gate — which
-   * broadcasts nothing, because nothing happened. `mutates` comes from the
-   * catalogue, so this cannot drift from what the server does. */
+  /* Log a refusal the server will not. The server already broadcasts a
+   * {"t":"log"} line for every mutating op that ran or was refused by its own
+   * body, so stay quiet for those; report read-only ops and gate refusals
+   * (which broadcast nothing). `mutates` comes from the catalogue. */
   function reportOp(env) {
     if (env.ok) return;
     const err = env.error || {};
@@ -1008,11 +942,8 @@
     sys('warn', env.op + ' refused (' + code + ').');
   }
 
-  /* One control, one op.
-   *
-   * `slot` names where the question goes if the server gates this. `opts`
-   * carries `label` (display only — it never reaches an argument list),
-   * `done` (what to do with the envelope) and, on a redeem, `confirm`. */
+  /* Run one op. `slot` is where a gated question is shown. `opts`: `label`
+   * (display only, never an argument), `done(env)`, and `confirm` on a redeem. */
   function runOp(slot, name, args, opts) {
     opts = opts || {};
     sendOp(name, args, opts.confirm || null, (env) => {
@@ -1062,10 +993,8 @@
     delete S.confirm[slot];
   }
 
-  /* The question, composed here from the STRUCTURED summary the op layer
-   * armed with. The server sends facts (`{"job_id":3,"total":7,…}`) and this
-   * is the only place they become a sentence — which is why the same record
-   * can be phrased in English here and in Ignis's voice on the speech path. */
+  /* Phrase the question from the structured summary the server armed with
+   * (e.g. `{"job_id":3,"total":7}`). The server sends facts, not sentences. */
   function confirmQuestion(c) {
     const s = c.summary || {};
     const who = c.label || s.name
@@ -1108,10 +1037,8 @@
     yes.className = 'rowact is-confirm';
     yes.textContent = 'confirm';
     yes.addEventListener('click', () => {
-      // RE-SEND THE OP with its token — the same op, the same arguments, plus
-      // `confirm`. Not confirm.redeem: that route never reaches an op body
-      // with the record's captured state, so an elevation redeemed through it
-      // would quietly run with `edits` (docs/command-protocol.md §5.4).
+      // Re-send the same op and args plus `confirm` — not confirm.redeem
+      // (see the command-layer rules above, docs/command-protocol.md §5.4).
       const opts = {};
       Object.keys(c.opts).forEach((k) => { opts[k] = c.opts[k]; });
       opts.confirm = c.id;
@@ -1124,8 +1051,7 @@
     no.className = 'rowact';
     no.textContent = 'cancel';
     no.addEventListener('click', () => {
-      // Purely local: an unredeemed token expires on its own, and there is
-      // nothing to undo because nothing was done.
+      // Purely local: an unredeemed token expires on its own.
       clearConfirm(slot);
       renderConfirms();
     });
@@ -1162,10 +1088,9 @@
   /* ------------------------------------------------------------------ *
    * Agent overview (protocol §3 "agents")
    *
-   * The same registry and job records the controller reads aloud for a
-   * status report, rendered as a board you can glance at. The server pushes
-   * a snapshot only when it changes; ages are ours to keep current, which is
-   * why the payload carries epoch timestamps and not rendered strings.
+   * The registry and job records behind the spoken status report, as a
+   * board. The server pushes a snapshot only on change, with epoch
+   * timestamps; the page keeps ages current itself.
    * ------------------------------------------------------------------ */
 
   const AGE_TICK_MS = 15000;
@@ -1194,15 +1119,11 @@
     return j.name || 'task ' + j.id;
   }
 
-  /* Selecting a row points the send box at it — by its EXACT identity, which
-   * is the whole difference from what this used to do. Until Phase 3b a row
-   * click pre-filled the composer with `tell Locke to `, and the server then
-   * spent two model calls and a fuzzy resolver recovering the integer 42 that
-   * the page had held all along. */
+  /* Selecting a row points the send box at it by exact identity, not by a
+   * prefilled sentence the server would have to resolve. */
   function selectTarget(t) {
     S.target = t;
-    // A selection is about a different row now; a question armed for the old
-    // one has nothing to do with this box any more.
+    // A question armed for the previous target no longer applies.
     clearConfirm('send');
     renderTarget();
     renderAgents();
@@ -1226,16 +1147,14 @@
     el.agentsHint.hidden = !!t;
     if (t) {
       el.targetName.textContent = t.label + (t.job ? '' : ' · ' + t.kind);
-      // `session.send` has no `elevated` argument, and the catalogue is what
-      // says so — not a rule written down twice.
+      // Only job.send takes `elevated`; ask the catalogue, not a local rule.
       el.targetElevRow.hidden = !(t.job && catArg('job.send', 'elevated'));
     }
     renderSlot('send', el.targetConfirm);
   }
 
-  /* What a read puts in the transcript. `job.read` and `session.read` return
-   * the message as data; the page renders it and the voice path speaks it —
-   * neither is the op's business (docs/command-protocol.md §1.3). */
+  /* Render a read result into the transcript; the op returns data only
+   * (docs/command-protocol.md §1.3). */
   function showRead(label, env) {
     if (env.ok) {
       appendLine('said', label, env.data.message || '(nothing recorded)', null);
@@ -1327,26 +1246,22 @@
     age.textContent = ago(o.since);
     b.appendChild(age);
 
-    // A row with no `onSelect` is one nothing may be addressed to: a folded
-    // summary, which stands for several sessions and can name none of them,
-    // or a private one, which Ignis has been told to leave alone.
+    // No `onSelect` means nothing may be addressed to this row: a folded
+    // summary (stands for several sessions, can name none) or a private one.
     if (o.onSelect) {
       b.addEventListener('click', o.onSelect);
       if (o.selected) b.classList.add('agent-selected');
     } else {
       b.classList.add('agent-inert');
-      // Still a row, still readable, still carries its tooltip — but out of
-      // the tab order and announced as unavailable, because there is nothing
-      // behind it to activate. `disabled` would suppress the tooltip in some
-      // engines, which is the one thing the row still has to say.
+      // Out of the tab order and announced unavailable. Not `disabled`: some
+      // engines then suppress the tooltip, which the row still needs.
       b.setAttribute('aria-disabled', 'true');
       b.tabIndex = -1;
     }
 
     const acts = actionsEl(o.actions);
 
-    // No actions: the row is the whole thing, as it was before row actions
-    // existed. Returning the bare button keeps that case byte-identical.
+    // No actions: return the bare button.
     if (!acts) return b;
 
     const wrap = document.createElement('div');
@@ -1356,13 +1271,9 @@
     return wrap;
   }
 
-  /* The action strip for one thing — or, while one of its actions is holding
-   * an armed question, that question instead: as long as a row is asking,
-   * the answer is the only thing it should be possible to give it. Null when
-   * there is nothing to draw.
-   *
-   * Shared with the map's detail strip, so a control there is the same
-   * control, with the same arguments and the same gate. */
+  /* The action strip for one row, or — while one of its actions holds an
+   * armed question — only that question. Null when there is nothing to draw.
+   * Shared with the map's detail strip, so both use the same args and gate. */
   function actionsEl(actions) {
     const acts = (actions || []).filter(Boolean);
     if (!acts.length) return null;
@@ -1387,9 +1298,8 @@
     return strip;
   }
 
-  /* What one job row can do. Every argument is closed over here, at render
-   * time, from this row's own record — a redraw four seconds later builds a
-   * fresh closure over a fresh record and cannot retarget an old one. */
+  /* What one job row can do. Arguments are closed over at render time from
+   * this row's record, so a later redraw cannot retarget them. */
   function jobActions(j) {
     const jid = j.id;
     const label = jobTitle(j);
@@ -1417,8 +1327,7 @@
                   false, key + '|job.diff',
                   () => go('job.diff', { done: (e) => showDiff(label, e) })));
     if (!busy) {
-      // The op refuses a running task anyway (`job_running`); not drawing the
-      // button is an affordance, not the guard.
+      // Affordance only; the op itself refuses a running task (`job_running`).
       A.push(rowact('job.undo', 'undo',
                     'throw away this task’s working-tree changes',
                     true, key + '|job.undo', () => go('job.undo')));
@@ -1430,20 +1339,13 @@
     return A;
   }
 
-  /* What a single session row can do. Marking one private is the action
-   * this panel exists to make possible: until now it could only be done
-   * from inside the session itself (`ignis private`), which is exactly when
-   * it does not occur to you — you think of it while looking at the board.
+  /* What a single session row can do.
    *
-   * Note which direction is gated, and keep it. Turning privacy ON only ever
-   * removes Ignis's reach, so it happens on the first click. Turning it OFF
-   * removes a protection the user deliberately placed, so the op makes the
-   * row ask first.
+   * Privacy ON only removes Ignis's reach, so it takes one click; OFF removes
+   * a deliberate protection, so the op asks first. Keep that asymmetry.
    *
-   * A PRIVATE ROW OFFERS EXACTLY ONE CONTROL — its own privacy, off. Not
-   * read, not send: those are the two acts the mark exists to prevent,
-   * `session.read` and `session.send` refuse them, and a button whose only
-   * possible outcome is a refusal is a worse answer than no button. */
+   * A private row offers exactly one control: un-private. Not read or send —
+   * the mark exists to prevent those and the ops would refuse them anyway. */
   function sessionActions(s, label) {
     if (!s.id) return [];
     const key = s.kind + '|' + s.id;
@@ -1481,13 +1383,10 @@
   /* ------------------------------------------------------------------ *
    * The hierarchy (protocol §3.1, §3.6)
    *
-   * Two flat lists — every task, then every session — is the one shape that
-   * cannot answer the question you actually have in front of a board like
-   * this: which of those sessions IS the task above it. The snapshot has
-   * carried the answer since 2026-08-14 (`job.session_id` / `session.job`),
-   * and this is the model both views read it through, so the tree on the
-   * board and the graph on the map can never disagree about who spawned
-   * what. Neither view derives anything of its own from the payload.
+   * Projects -> tasks -> the session each task runs as, linked by
+   * `job.session_id` / `session.job`. Both the board and the map render this
+   * one model, so they cannot disagree; neither derives anything else from
+   * the payload.
    * ------------------------------------------------------------------ */
 
   // How much a status wants you. The server ranks rows with the same intent
@@ -1502,9 +1401,8 @@
     const jobs = (a && a.jobs) || [];
     const sessions = (a && a.sessions) || [];
 
-    // Sessions by exact identity, so a task can find the one it runs as. A
-    // folded row is excluded on purpose: it stands for several sessions and
-    // can name none of them — the same reason it offers no actions.
+    // Sessions by exact identity, so a task can find the one it runs as.
+    // Folded rows are excluded: they stand for several sessions and name none.
     const byId = {};
     sessions.forEach((s) => {
       if (s.id && (s.count || 1) === 1) byId[s.kind + '|' + s.id] = s;
@@ -1512,12 +1410,9 @@
 
     const projects = [];
     const index = {};
-    /* Projects are keyed by NAME, not by directory. The same project reaches
-     * this page under two paths — `/home/akhil/tts-amd` from a job record,
-     * `/var/home/akhil/tts-amd` from a session record, because /home is a
-     * symlink on this machine — and one project split into two columns is a
-     * worse lie than two same-named projects sharing one. Every distinct dir
-     * seen is kept, and the header shows them when they differ. */
+    /* Projects are keyed by name, not directory: /home is a symlink to
+     * /var/home here, so one project arrives under two paths. Every distinct
+     * dir is kept; the header shows them when they differ. */
     const project = (name, dir) => {
       const key = name || '?';
       let p = index[key];
@@ -1535,8 +1430,7 @@
       p.updated = Math.max(p.updated, updated || 0);
     };
 
-    // Tasks first, so a session a task runs as is already spoken for by the
-    // time the session loop reaches it.
+    // Tasks first, so their sessions are claimed before the session loop.
     const claimed = {};
     jobs.forEach((j) => {
       const p = project(j.project, j.dir);
@@ -1549,8 +1443,7 @@
 
     sessions.forEach((s) => {
       if (claimed[s.kind + '|' + s.id]) return;   // drawn under its task
-      // A session whose task is off the board (aged out, or past JOB_MAX)
-      // still says whose it is — `job` rides in the row for exactly that.
+      // A session whose task is off the board still names it via `job`.
       const p = project(s.project, s.dir);
       p.sessions.push(s);
       saw(p, s.status, s.updated);
@@ -1575,8 +1468,7 @@
       p.total = all.length;
     });
 
-    // Most wanting first, then most recent. Array.prototype.sort is stable,
-    // so a tie keeps the server's own ordering rather than inventing one.
+    // Most urgent first, then most recent; stable sort keeps server order on ties.
     projects.sort((x, y) => (x.rank - y.rank) || (y.updated - x.updated));
     return { projects: projects };
   }
@@ -1584,16 +1476,12 @@
   /* One task row, with every argument closed over from this record. */
   function jobRowEl(j) {
     const flags = [];
-    // A job whose runner is gone but whose record still says "running" died
-    // without ignis-job.sh writing the ending — say so, because otherwise it
-    // reads as a task that has been busy for hours.
+    // Runner gone but record still "running": it died without ignis-job.sh
+    // writing an ending. Flag it so it doesn't look busy for hours.
     if (j.live === false) flags.push({ text: '· process gone' });
     if (j.perm === 'full') flags.push({ text: '· full permissions' });
     if (j.focus) flags.push({ text: '· focus', accent: true });
-    // A task is Ignis's own dispatched job: it can be stopped (it has a
-    // process group) and it can be made the default for vague references. It
-    // is never "private" — that mark belongs to sessions the user owns, not
-    // to work Ignis started himself.
+    // Tasks are never "private"; that mark is for the user's own sessions.
     return agentRow({
       status: j.status,
       name: jobTitle(j),
@@ -1605,8 +1493,7 @@
       meta: (j.name ? 'task ' + j.id + ' · ' : '') + j.agent + ' · '
             + (STATUS_WORD[j.status] || j.status),
       sub: j.prompt || j.last_message,
-      // An active task is interesting for how long it has been at it; a
-      // finished one for how long ago it ended.
+      // Active: time since start. Finished: time since it ended.
       since: j.status === 'running' || j.status === 'starting'
         ? j.started || j.updated : j.updated,
       title: j.last_message || j.prompt || '',
@@ -1627,10 +1514,8 @@
     }
     return agentRow({
       status: s.status,
-      // Inside a project group the project name says nothing — every row
-      // under that header shares it. What distinguishes three claude
-      // sessions in one project is which session each one is, so the row
-      // wears its own id (and a group wears the kind it folds).
+      // Under a project header the project name is redundant; show the
+      // session id (or, for a group, the kind it folds).
       name: opts.name || (folded ? s.kind + ' ×' + n
                           : (s.id || s.kind).slice(0, 8)),
       flags: flags,
@@ -1676,8 +1561,7 @@
     const branch = document.createElement('div');
     branch.className = 'agent-branch';
     members.forEach((m) => {
-      // Expanded out of a group, each of these is now one exact session — so
-      // it gets the actions and the selection the summary could not carry.
+      // Each expanded member is one exact session, so it gets actions.
       const one = Object.assign({}, s, { id: m.id, count: 1,
                                          updated: m.updated });
       branch.appendChild(sessionRowEl(one, {
@@ -1717,9 +1601,8 @@
     return b;
   }
 
-  /* Both views of the snapshot, always together: they are the same facts,
-   * and a board that had moved on while the map still showed the old graph
-   * would be worse than having only one of them. */
+  /* Both views always render together so they never show different
+   * snapshots. */
   function renderAgents() {
     renderBoard();
     renderMap();
@@ -1742,15 +1625,13 @@
     const c = a.counts || {};
     const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
     const bits = [];
-    // Ordered by how much it wants you: a blocked session first, then work in
-    // progress, then things merely alive.
+    // Most urgent first: blocked, then working, then merely alive.
     if (c.needs_input) bits.push(c.needs_input + ' needs you');
     if (c.jobs_pending) bits.push(c.jobs_pending + ' to confirm');
     if (c.jobs_active) bits.push(plural(c.jobs_active, 'task') + ' working');
     if (c.sessions_running) bits.push(plural(c.sessions_running, 'session') + ' active');
     if (c.sessions_idle) bits.push(c.sessions_idle + ' idle');
-    // Say so when the board can no longer be trusted: "2 working" from a
-    // socket that died an hour ago is worse than no number at all.
+    // Mark the counts stale when the socket is not live.
     const stale = S.conn !== 'live' ? ' · stale' : '';
     el.agentsSummary.textContent = (bits.length ? bits.join(' · ') : 'all quiet') + stale;
 
@@ -1769,9 +1650,7 @@
       branch.className = 'agent-branch';
       p.tasks.forEach((t) => {
         branch.appendChild(jobRowEl(t.job));
-        // The edge that used to be invisible. A task and the session it runs
-        // as are ONE process; before 2026-08-14 they were a row near the top
-        // and an unrelated-looking row further down.
+        // A task and the session it runs as are one process; nest it.
         if (!t.session) return;
         const sub = document.createElement('div');
         sub.className = 'agent-branch is-runs-as';
@@ -1787,13 +1666,10 @@
       });
 
       p.sessions.forEach((s) => {
-        // `count` > 1 is an aggregate row: several sessions of the same kind
-        // in the same project and the same state, folded together exactly as
-        // the spoken status report folds them. The age and the last message
-        // belong to the most recently active one. A row action on a summary
-        // would be a lie — "make this private" would mark exactly one of the
-        // four — so a group offers expansion instead and the actions live on
-        // the rows underneath.
+        // `count` > 1 is a folded group (same kind, project and status, as
+        // the spoken report folds them), showing the newest member's age and
+        // message. It offers expansion, not actions: an action on a summary
+        // would hit only one of its members.
         branch.appendChild(sessionRowEl(s));
         foldedMembers(s, branch);
       });
@@ -1818,11 +1694,9 @@
       box.appendChild(p);
     }
 
-    // Records on disk that would not parse. Before this the panel simply
-    // showed fewer sessions than existed and said nothing — two all-NUL
-    // files sat in the registry for weeks that way. `agent-registry.sh
-    // prune` quarantines them into registry-bad/, so this line clears
-    // itself; `agent-registry.sh doctor` says which files they were.
+    // Unparseable records on disk, surfaced instead of silently omitted.
+    // `agent-registry.sh prune` quarantines them (clearing this line);
+    // `agent-registry.sh doctor` names them.
     if (a.invalid) {
       const p = document.createElement('div');
       p.className = 'agents-bad';
@@ -1833,12 +1707,10 @@
     }
   }
 
-  // Ages only, on a local clock: re-rendering the whole panel is cheap (a
-  // dozen rows) and keeps one code path for how a row looks.
+  // Refresh ages on a local clock by re-rendering the whole (small) panel.
   setInterval(() => {
     if (S.agents) renderAgents();
-    // A card whose window has closed goes with the same tick; the server
-    // drops it from the set too, but not before its own poll comes round.
+    // Also drop expired pending cards before the server's next poll does.
     renderPending();
   }, AGE_TICK_MS);
 
@@ -1849,21 +1721,14 @@
   /* ------------------------------------------------------------------ *
    * The agent map (protocol §3.6)
    *
-   * The board answers "what is running". The map answers "how does any of
-   * it relate to the rest", which a list cannot: Ignis, the projects he can
-   * reach, the tasks he dispatched into them, and — the edge that was
-   * invisible until the snapshot carried it — the session each of those
-   * tasks actually IS.
+   * Ignis -> projects -> tasks -> the session each task runs as, as a graph.
    *
-   * Drawn by hand into SVG because `web/` has no build step and no
-   * dependencies (§0), and a graph library would be both. The layout is the
-   * simple tidy-tree: leaves take the next free row, a parent sits at the
-   * midpoint of its children. That is exact for this shape (every node has
-   * one parent) and fits in a screenful of code.
+   * Hand-drawn SVG: `web/` has no build step and no dependencies (§0). Tidy
+   * tree layout: leaves take the next free row, a parent sits at the
+   * midpoint of its children (exact here, since every node has one parent).
    *
-   * It is a TAB, not an overlay: the talk bar, the composer and "Be quiet"
-   * stay reachable underneath, and Esc keeps meaning "shut him up" rather
-   * than "close the dialog".
+   * A tab, not an overlay, so the talk bar, composer and "Be quiet" stay
+   * reachable and Esc keeps meaning "stop speaking".
    * ------------------------------------------------------------------ */
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1878,9 +1743,8 @@
     return e;
   }
 
-  /* Text is clipped in code rather than by an SVG clip path: a name cut at a
-   * character boundary with an ellipsis reads; one sliced mid-glyph by a
-   * clip rectangle looks like a rendering bug. */
+  /* Truncate with an ellipsis in code rather than an SVG clip path, which
+   * slices mid-glyph and looks like a rendering bug. */
   function fit(text, chars) {
     const s = String(text || '');
     return s.length <= chars ? s : s.slice(0, Math.max(1, chars - 1)) + '…';
@@ -1888,8 +1752,7 @@
 
   const widthAt = (d) => MAP_W[d] || MAP_W[2];
 
-  /* The graph, from the same model the board draws. Nothing here reads the
-   * snapshot directly — see agentModel's note. */
+  /* The graph, built from agentModel (never from the snapshot directly). */
   function mapNodes(model) {
     const sessionNode = (s, opts) => {
       opts = opts || {};
@@ -1913,9 +1776,7 @@
         children: [],
         actions: (folded || s.private) ? [] : sessionActions(s, label),
       };
-      // A folded group is one node that says how many it stands for, and
-      // opens into them on a click — the same expansion the board offers,
-      // through the same state, so the two views agree about what is open.
+      // A folded group expands on click via the same state the board uses.
       if (folded) {
         node.title = n + ' sessions — expand to act on one';
         node.onPick = () => {
@@ -1930,8 +1791,7 @@
           });
         }
       } else if (s.private) {
-        // Inert here for the same reason as on the board: addressing it is
-        // the act the mark exists to prevent.
+        // Private: inert, as on the board.
         node.title += '\nprivate — Ignis leaves this session alone';
       } else if (s.id) {
         node.target = { kind: s.kind, id: s.id, label: label, job: false };
@@ -2050,9 +1910,7 @@
     g.appendChild(svgEl('rect', { class: boxCls, x: 0, y: 0,
                                   width: n.w, height: MAP_ROW, rx: 8 }));
 
-    // A task is work IGNIS started; a session is one that was already there.
-    // Same box, one mark — the graph would otherwise draw the distinction
-    // only in the meta line, which is the line you read last.
+    // Tag bar marks a task (work Ignis started) vs. a pre-existing session.
     if (n.kind === 'job') {
       g.appendChild(svgEl('rect', { class: 'n-tag', x: 0, y: 9,
                                     width: 3, height: MAP_ROW - 18, rx: 1.5 }));
@@ -2065,9 +1923,8 @@
       tx = 26;
     }
     const age = n.since ? ago(n.since) : '';
-    // Roughly 6.6 px per character at 12 px in the UI sans, 6 px at 10 px
-    // mono. Approximate on purpose: this decides where to put an ellipsis,
-    // and being a character out costs nothing.
+    // ~6.6 px/char at 12 px sans, ~6 px at 10 px mono. Only picks where the
+    // ellipsis goes, so approximate is fine.
     const room = n.w - tx - 12 - (age ? age.length * 6.5 + 8 : 0);
     const dim = n.status === 'idle' || n.status === 'done'
       || n.status === 'stopped';
@@ -2089,8 +1946,7 @@
       .filter(Boolean).join('\n');
     g.appendChild(title);
 
-    // Every node can be inspected — that is what the strip below the graph
-    // is for — but only one that carries an exact identity can be addressed.
+    // Any node can be inspected; only one with an exact identity is addressed.
     g.setAttribute('tabindex', '0');
     g.setAttribute('role', 'button');
     const pick = () => {
@@ -2106,8 +1962,8 @@
     return g;
   }
 
-  // `k-` prefixed so a swatch cannot inherit an unrelated rule from this
-  // page's single global stylesheet — `line` did exactly that.
+  // `k-` prefixed so a swatch cannot inherit an unrelated global rule
+  // (e.g. `.line`).
   const LEGEND = [
     ['k-ok', 'working'],
     ['k-warn', 'needs you'],
@@ -2158,18 +2014,15 @@
       p.textContent = body;
       box.appendChild(p);
     }
-    // The board's own action descriptors, rendered by the board's own
-    // builder: a click here IS the click over there, including which of them
-    // stops to ask first.
+    // Same action descriptors and builder as the board row.
     const acts = actionsEl(n.actions || []);
     if (acts) box.appendChild(acts);
   }
 
   function renderMap() {
     const canvas = el.mapCanvas;
-    // The graph is redrawn on every snapshot AND on every age tick, and
-    // replacing the children resets the scroll box. A map you had scrolled
-    // to the interesting corner would jump back to Ignis every 15 seconds.
+    // Redrawn on every snapshot and age tick; replacing children resets
+    // scroll, so preserve it.
     const sx = canvas.scrollLeft || 0;
     const sy = canvas.scrollTop || 0;
     canvas.textContent = '';
@@ -2200,8 +2053,7 @@
       viewBox: '0 0 ' + laid.width + ' ' + laid.height,
       role: 'img', 'aria-label': 'Agents on this machine, as a graph',
     });
-    // Edges under nodes, in one pass each: a line crossing a box would
-    // otherwise depend on which parent happened to be drawn last.
+    // All edges first, then all nodes, so no line draws over a box.
     const edges = svgEl('g', {});
     laid.nodes.forEach((n) => {
       n.children.forEach((c) => {
@@ -2241,10 +2093,9 @@
   /* ------------------------------------------------------------------ *
    * The send box (protocol §3.4)
    *
-   * `job.send` or `session.send`, decided by which kind of row is selected,
-   * with the row's exact id and the typed instruction. The instruction is
-   * prose because it is *for the agent*; the target is not, and that is the
-   * whole distinction the command layer draws.
+   * `job.send` or `session.send` by the selected row's kind, with its exact
+   * id. The instruction is prose because it is for the agent; the target is
+   * never prose.
    * ------------------------------------------------------------------ */
 
   el.targetClear.addEventListener('click', clearTarget);
@@ -2281,10 +2132,9 @@
   /* ------------------------------------------------------------------ *
    * Dispatch (protocol §3.4)
    *
-   * The form the composer made impossible. An elevated dispatch is gated by
-   * the op, so the first press arms and asks; the second re-sends the same
-   * arguments with the token, which is the only route that can reach
-   * perm:"full".
+   * An elevated dispatch is gated by the op: the first press arms and asks,
+   * the second re-sends the same arguments with the token — the only route
+   * to perm:"full".
    * ------------------------------------------------------------------ */
 
   function fillSelect(sel, options, placeholder) {
@@ -2321,8 +2171,7 @@
 
   function renderProjectSelect() {
     const list = S.projects || [];
-    // Never a free-text project. `job.dispatch` takes a directory, and this
-    // is the only place the page learns which ones exist.
+    // Never free text: `job.dispatch` takes a known project directory.
     fillSelect(el.dProject,
                list.map((p) => ({ value: p.dir, text: p.name, title: p.dir })),
                list.length ? 'project…' : 'no projects known');
@@ -2338,9 +2187,8 @@
       instruction: instruction,
       elevated: el.dElevated.checked,
     };
-    // No `label`: the confirmation's structured summary carries the codename
-    // the task was reserved under, and naming it is the whole point of
-    // arming before the click ("Start Rydia on tts-amd with FULL…").
+    // No `label`: the confirmation summary carries the reserved codename, so
+    // the question can name the task ("Start Rydia on tts-amd with FULL…").
     runOp('dispatch', 'job.dispatch', buildArgs('job.dispatch', values), {
       done: (env) => {
         if (env.ok) {
@@ -2354,9 +2202,8 @@
           return;
         }
         if (env.error && env.error.code === 'project_required') {
-          // Never silently defaulted: 2026-07-20, three dispatches about
-          // other repos landed in this one and one agent invented a feature
-          // rather than admit the mismatch.
+          // Never silently defaulted: a guessed project sends work to the
+          // wrong repo.
           sys('warn', 'Pick a project — a dispatch never guesses one.');
           return;
         }
@@ -2424,8 +2271,7 @@
         x.className = 'rowact is-danger';
         x.textContent = 'cancel';
         x.title = 'stop ' + unit;
-        // `units` is a list of EXACT unit names; "cancel the stretch one" is
-        // bind()'s job on the voice path and never crosses this boundary.
+        // `units` takes exact unit names; fuzzy matching is voice-path only.
         x.addEventListener('click', () => {
           runOp('reminder|' + unit, 'reminder.cancel',
                 buildArgs('reminder.cancel', { units: [unit] }), {
@@ -2472,12 +2318,9 @@
   /* ------------------------------------------------------------------ *
    * Machine: agent speech, and the project list (protocol §3.4)
    *
-   * NOTE which "cancel" this panel does NOT offer. `speech.cancel` is in the
-   * catalogue and it runs hush.sh — the LOCAL speech path. It does not touch
-   * this server's speech queue or its SNAC connection, which are cancelled
-   * in-process by {"t":"cancel"} (§7). "Be quiet" on this page is and stays
-   * that message; wiring a catalogue-driven button to the op would look
-   * identical and do nothing audible here.
+   * Deliberately no `speech.cancel` button: that op runs hush.sh (the local
+   * speech path) and does not touch this server's speech queue. "Be quiet"
+   * here must stay {"t":"cancel"} (§7).
    * ------------------------------------------------------------------ */
 
   function setVoicemode(on) {
@@ -2487,10 +2330,8 @@
           reportOp(env);
           return;
         }
-        // The flag this op writes is the SAME file the server uses as its
-        // presence flag, so turning speech off with a tab open silences every
-        // producer on the machine until something re-creates it. Say so:
-        // "the machine went quiet" has already cost an evening.
+        // This op writes the same file the server uses as its presence flag,
+        // so "off" silences every producer on the machine. Warn loudly.
         sys(on ? 'info' : 'warn',
             on ? 'Agent speech is on.'
                : 'Agent speech is OFF — nothing on this machine will speak '
@@ -2572,9 +2413,8 @@
    * ------------------------------------------------------------------ */
 
   async function buildAudio() {
-    // Both contexts are created inside the click handler, which is what
-    // satisfies the autoplay policy: an AudioContext constructed without a
-    // user gesture starts suspended and silently plays nothing.
+    // Created inside the click handler for the autoplay policy: a context
+    // built without a user gesture starts suspended and plays nothing.
     if (!S.capCtx) {
       S.capCtx = new (window.AudioContext || window.webkitAudioContext)({
         sampleRate: CAPTURE_RATE,
@@ -2625,9 +2465,8 @@
   }
 
   async function openMic(deviceId) {
-    // Constraints are fixed by protocol §1. autoGainControl stays false:
-    // the fixed-gain Blue mic pumps the AEC residual with AGC on, which is
-    // the same reason PipeWire's echo-cancel args disable the gain controls.
+    // Constraints fixed by protocol §1. autoGainControl stays false: with AGC
+    // on, the fixed-gain Blue mic pumps the AEC residual.
     const audio = {
       echoCancellation: true,
       noiseSuppression: true,
@@ -2742,9 +2581,8 @@
 
     micWatchdog(m.peak);
 
-    // Transmit only when we should. In ptt mode the server ignores frames
-    // outside a ptt window anyway (§3), but not sending them keeps the
-    // segmenter's input clean and saves the round trip.
+    // Send only while transmitting. The server ignores out-of-window frames
+    // in ptt mode (§3), but not sending keeps the segmenter input clean.
     if (
       S.transmitting &&
       S.ws &&
@@ -2772,9 +2610,7 @@
     }
 
     if (S.silentFrames === DEAD_SILENCE_FRAMES) {
-      // Exact zeros for seconds is not a quiet room — it is the USB mic
-      // wedge (see the blue-mic-hardware-mute note). Naming the fix here is
-      // the entire reason the meter exists.
+      // Seconds of exact zeros is the Blue mic USB wedge, not a quiet room.
       setMicNote('Mic is streaming digital silence — it is wedged. Replug it.', 'error');
     } else if (S.quietFrames === NEAR_SILENCE_FRAMES) {
       setMicNote('No input above -80 dBFS for 10 s — check the mic.', 'warn');
@@ -2808,10 +2644,8 @@
     }
   }
 
-  // Backstop for the case the audio clock itself stops (device removed, the
-  // context got suspended by the OS). A 5 s interval is coarse enough that
-  // background-tab throttling barely matters, and it only acts when the
-  // audio clock has actually stalled.
+  // Backstop for when the audio clock itself stops (device removed, context
+  // suspended by the OS). Coarse enough that background throttling is moot.
   setInterval(() => {
     if (!S.wantConnected || !S.capCtx) return;
     const stalled = Date.now() - S.lastFrameAt > 3000;
@@ -2837,9 +2671,8 @@
       el.glitches.textContent = m.underruns + ' / ' + m.overflows;
       el.glitches.classList.toggle('warn', m.underruns > 0 || m.overflows > 0);
     } else if (m.type === 'drained') {
-      // Audio really finished. The server's `state` message is authoritative
-      // for the pill, but this is what makes it flip the instant the last
-      // sample leaves rather than when the last byte arrived.
+      // Last sample played. The server's `state` stays authoritative; this
+      // just flips the pill without waiting for it.
       S.speaking = false;
       renderPills();
     }
@@ -2942,9 +2775,8 @@
   function doCancel() {
     if (!S.ws || S.ws.readyState !== WebSocket.OPEN) return;
     sendJSON({ t: 'cancel' });
-    // Flush locally too, without waiting for the server's {"t":"flush"}.
-    // The round trip is short but the point of a "be quiet" button is that
-    // it is instant; the server's flush then arrives and is a no-op.
+    // Flush locally now so "be quiet" is instant; the server's later
+    // {"t":"flush"} is then a no-op.
     flushPlayback();
     S.speaking = false;
     renderPills();
@@ -3007,9 +2839,8 @@
     sys('info', 'Disconnected — Ignis is now deaf and mute (presence flag cleared).');
   });
 
-  // A reload must not leave the server talking into a dead socket or the
-  // presence flag set. A clean close makes the server's last-session
-  // teardown immediate instead of waiting for a heartbeat to fail.
+  // Close cleanly on unload so the server clears the presence flag at once
+  // instead of waiting for the heartbeat to fail.
   window.addEventListener('pagehide', () => {
     S.wantConnected = false;
     closeSocket(1001, 'unload');

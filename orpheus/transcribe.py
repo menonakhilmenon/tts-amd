@@ -2,10 +2,9 @@
 """Local speech-to-text — one-shot CLI and daemon mode.
 
 Two engines: faster-whisper (default) and sherpa-onnx Parakeet TDT
-(STT_ENGINE=parakeet, opt-in — see ENGINE_DEFAULT). Both run on CPU
-(int8) so the GPU stays free for Orpheus TTS. Mirrors the SNAC
-daemon pattern in speak.py: `transcribe.py serve` listens on a Unix socket,
-one-shot mode auto-starts the daemon and sends the request to it.
+(STT_ENGINE=parakeet, opt-in). Both run on CPU (int8) so the GPU stays free
+for Orpheus TTS. `transcribe.py serve` listens on a Unix socket; one-shot
+mode auto-starts the daemon and sends the request to it.
 
 Protocol (length-prefixed JSON, see ipc.py):
   {"cmd": "ping"}                          -> {"type": "pong", "status": "ok"}
@@ -14,9 +13,8 @@ Protocol (length-prefixed JSON, see ipc.py):
                                                "hotwords": "claude, ..."}
 
 Every request is biased toward the live vocabulary (agent names, active
-task codenames, project names) via faster-whisper hotwords — rebuilt per
-request from the agent registry, so new dispatches are covered without a
-daemon restart. Callers may append their own via {"hotwords": "a, b"}.
+task codenames, project names) via hotwords rebuilt per request from the
+agent registry. Callers may append their own via {"hotwords": "a, b"}.
 """
 
 import argparse
@@ -34,13 +32,9 @@ SOCKET_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".stt.
 MODEL_DEFAULT = os.environ.get("STT_MODEL", "small")
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# Engine: "whisper" (faster-whisper, production default) or "parakeet"
-# (sherpa-onnx NeMo transducer — 2026-07-25 synthetic eval: 5.6% WER /
-# 87% vocab recall / 0.08s per clip vs whisper-small's 9.8% / 87% /
-# 0.62s). Parakeet is opt-in until the real-voice eval confirms and the
-# noise gates are recalibrated: it emits NO avg_logprob /
-# compression_ratio / no_speech_prob, so every conf-based media-noise
-# gate downstream fails open under it.
+# Engine: "whisper" (default) or "parakeet" (faster, lower synthetic WER).
+# Parakeet stays opt-in: it emits no avg_logprob / compression_ratio /
+# no_speech_prob, so every conf-based noise gate downstream fails open.
 ENGINE_DEFAULT = os.environ.get("STT_ENGINE", "whisper")
 PARAKEET_DIR = os.environ.get(
     "STT_PARAKEET_DIR",
@@ -50,11 +44,9 @@ AGENTS_DIR = os.environ.get(
     "IGNIS_AGENTS_DIR", os.path.join(REPO_ROOT, ".voice", "agents"))
 PROJECTS_FILE = os.path.expanduser("~/.config/voicemode/projects")
 
-# Vocabulary Whisper mangles without context — the words spoken at the
-# voice pipeline daily. Dynamic parts (active task codenames, project
-# names) are appended per request. Kept short: faster-whisper caps
-# hotwords at half the prompt window, and a bloated list dilutes the
-# bias toward the words that matter.
+# Vocabulary Whisper mangles without context; dynamic parts are appended
+# per request. Kept short: faster-whisper caps hotwords at half the prompt
+# window, and a long list dilutes the bias.
 STATIC_HOTWORDS = [
     "claude", "opencode", "Ignis", "tts-amd", "Orpheus", "Whisper",
     "ollama", "GLM", "Qwen", "voicemode", "distrobox", "worktree",
@@ -73,11 +65,9 @@ XDG_USER_DIRS = frozenset(
 
 
 def home_paths():
-    """Every spelling of $HOME this box uses. Fedora Atomic makes /home a
-    symlink to /var/home, and inside the distrobox container both are
-    real directories — so the registry's host-side "/var/home/akhil" must
-    still be recognised as $HOME when the daemon's $HOME reads
-    "/home/akhil". Comparing realpath() alone does not bridge that."""
+    """Every spelling of $HOME this box uses. Inside the distrobox both
+    /home and /var/home are real directories, so realpath() alone cannot
+    match the registry's host-side path to the daemon's $HOME."""
     homes = set()
     h = os.path.expanduser("~")
     if h and not h.startswith("~"):
@@ -116,14 +106,11 @@ def is_repo(path):
 
 
 def ordinary_name(name):
-    """True if a directory basename is just English ("hyperspace") and so
-    a bad thing to bias speech recognition toward, False if it carries
-    something the dictionary does not have ("amd-minimax", "tts-amd").
-    Separator-joined names are ordinary only when EVERY part is, so
-    "amd-minimax" survives on "amd" and "cryptographic-llm" on "llm".
+    """True if a directory basename is plain English ("hyperspace"), so a
+    poor hotword; False if it has a non-dictionary part ("amd-minimax").
+    Separator-joined names are ordinary only when EVERY part is.
 
-    Returns None when there is no system word list to judge with — see
-    build_hotwords for what that costs. Shares fix_vocab's lexicon()."""
+    Returns None when there is no system word list to judge with."""
     lex, have_dict = lexicon()
     if not have_dict:
         return None
@@ -140,27 +127,14 @@ def build_hotwords(extra: str = "") -> str:
     hotwords, never a failed transcription.
 
     Curated sources are unconditional: STATIC_HOTWORDS, job codenames and
-    projects, PROJECTS_FILE, and the caller's `extra`. Someone naming a
-    project gets it, dictionary word or not.
+    projects, PROJECTS_FILE, and the caller's `extra`.
 
-    The agent-registry harvest is not curated — a directory lands there
-    because someone once ran a coding agent in it, so it shipped `home`
-    (from /var/home), `akhil`, `Desktop` and `hyperspace` as hotwords.
-    `home` is what drove fix_vocab's "some"/"come" -> "home" rewrites.
-    Two signals filter it, because neither works alone: .git alone drops
-    real non-repo projects (amd-minimax, cryptographic-llm), the word
-    list alone drops repos with ordinary-word names (live-animation,
-    ignis-memory) and still admits "home". So: never filesystem
-    furniture, then a git repo passes, then a name the dictionary does
-    not know passes.
-
-    With no system word list installed, an unjudgeable directory is
-    SKIPPED rather than admitted: it is the low-trust source, the cap is
-    40 and a bloated list dilutes the bias — and the same missing
-    dictionary also weakens fix_vocab's ordinary() guard, which is the
-    only thing standing between a junk hotword and rewritten speech. The
-    cost is real (non-repo projects go missing), so a box in that state
-    wants a word list installed; PROJECTS_FILE is the manual override."""
+    Agent-registry directories are not curated (junk like "home" becomes a
+    hotword and fix_vocab then rewrites "some" -> "home"), so they are
+    filtered: never filesystem furniture, then a git repo passes, then a
+    name the dictionary does not know passes. Neither signal works alone.
+    With no word list installed an unjudgeable directory is skipped, not
+    admitted; PROJECTS_FILE is the manual override."""
     words = list(STATIC_HOTWORDS)
     seen = {w.lower() for w in words}
 
@@ -222,48 +196,33 @@ def build_hotwords(extra: str = "") -> str:
     return ", ".join(words[:40])
 
 
-# Mishears too phonetically distant for fix_vocab's character-level
-# fuzzy match ("Occam" vs "open" shares almost nothing). Keys are spoken
-# forms, values must be hotwords — an alias only fires when its target
-# is in the request's live vocabulary. Grown from observed mishears
-# (stt-mine surfaces candidates); per-box additions go in
-# .voice/stt-aliases.json with the same shape.
+# Mishears too distant for fix_vocab's fuzzy match. Keys are spoken forms;
+# values must be hotwords (an alias fires only when its target is in the
+# live vocabulary). Per-box additions go in .voice/stt-aliases.json.
 STATIC_ALIASES = {
     "occam code": "opencode",
 }
 ALIASES_FILE = os.path.join(REPO_ROOT, ".voice", "stt-aliases.json")
 
-# What separates a mangled hotword from a word the user meant: the
-# mangles fix_vocab exists to repair ("orpheu", "Oppencode", "wisper")
-# are not English, while the words it used to eat ("some", "come",
-# "hope", "cloud", "voice", "llama") are. stt-mine.py already leans on
-# the same signal to decide what counts as a mishear candidate.
-#
-# Case matters, so entries are NOT folded: the system lexicon lists
-# proper nouns capitalised ("Claud", "Occam", "Rome"), and that is
-# exactly where mishears of a jargon vocabulary land — folding case
-# would block "claud" -> "claude". Lowercase entries only.
+# A mangled hotword ("orpheu", "wisper") is not English; a word the user
+# meant ("some", "llama") is. The lexicon draws that line.
+# Lowercase entries only, not case-folded: proper nouns ("Claud", "Occam")
+# are exactly where jargon mishears land, and folding would block
+# "claud" -> "claude".
 LEXICON_PATHS = (
     "/usr/share/dict/words",
     "/usr/share/dict/american-english",
     "/usr/share/dict/british-english",
     "/usr/dict/words",
-    # The distrobox container (where the daemon actually runs) ships an
-    # EMPTY /usr/share/dict, so every path above misses there and both
-    # consumers silently degrade in production while looking fine on the
-    # host: fix_vocab falls back to ~440 words and a stricter 0.85 floor,
-    # and build_hotwords can no longer judge a non-repo directory name so
-    # it drops real projects (amd-minimax, cryptographic-llm). distrobox
-    # mounts the host filesystem at /run/host, where the full list lives —
-    # 479,823 words, verified readable from inside the container.
+    # The distrobox container (where the daemon runs) has an empty
+    # /usr/share/dict; the host's full list is mounted at /run/host.
     "/run/host/usr/share/dict/words",
     "/run/host/usr/share/dict/american-english",
 )
 
-# Degraded mode only — used when no system word list is installed. Too
-# small to catch everything, so the fuzzy bar is also raised to
-# LEXICON_ABSENT_THR there (observed mangles score 0.90+, while the
-# ordinary words this function used to destroy sit at 0.71-0.80).
+# Degraded mode: used only when no system word list is found. Too small to
+# catch everything, so the fuzzy bar rises to LEXICON_ABSENT_THR (mangles
+# score 0.90+, ordinary words 0.71-0.80).
 FALLBACK_WORDS = frozenset("""
 about after again all also always an and another any are around as ask at away
 back bad be because been before being best better between big both but buy by
@@ -305,10 +264,8 @@ _lexicon_cache = None
 
 
 def lexicon():
-    """The system word list, read once and cached — fix_vocab runs on
-    every transcription and the file is ~350k lines. Returns
-    (words, from_system_dict); a missing word list is not an error, it
-    just drops us to FALLBACK_WORDS and a stricter fuzzy bar."""
+    """The system word list, read once and cached. Returns
+    (words, from_system_dict); with no word list, FALLBACK_WORDS."""
     global _lexicon_cache
     if _lexicon_cache is None:
         words, from_dict = set(FALLBACK_WORDS), False
@@ -330,31 +287,16 @@ def lexicon():
 def fix_vocab(text: str, hotwords: str):
     """Post-ASR vocabulary correction: map mangled forms of the hotword
     vocabulary back to their canonical spelling ("Occam code" ->
-    "opencode", "work tree" -> "worktree"). Whisper gets these right via
-    decode-time hotword biasing; Parakeet/NeMo decoding has no working
-    equivalent (modified_beam_search hotwords tested 2026-07-25: zero
-    recall gain), so the bias runs on the transcript instead.
+    "opencode"). Catches what Whisper's hotword biasing misses, and is the
+    only biasing Parakeet gets. Returns (corrected_text, n_fixes).
 
-    Conservative by design: a window of 1-3 words is replaced only when
-    its squashed form is a close fuzzy match for a hotword (or an exact
-    match for a known alias of one), so plain speech passes through
-    untouched. Returns (corrected_text, n_fixes).
+    A window of 1-3 words is rewritten only by, in order of trust:
 
-    Three ways a window may be rewritten, in descending order of trust:
-
-      1. an explicit alias ("Occam code") — curated, always honoured;
-      2. an exact squashed match ("voice mode" -> voicemode, "work
-         tree" -> worktree) — a spacing difference, not a guess;
-      3. a fuzzy match — and only if the window is NOT ordinary English.
-
-    (3) is the guard this function lacked. Character similarity alone
-    cannot separate a mangled hotword from a real word: "orpheu" scores
-    0.92 against "Orpheus" but "llama" scores 0.91 against "ollama" and
-    "clade" 0.91 against "claude", so no threshold splits them. What
-    does split them is that "llama" and "clade" are English and "orpheu"
-    is not. Before this guard the 0.70/0.74 bar rewrote "some"/"come"/
-    "hope"/"hole" -> "home" (0.75 each) and "the voice pipeline" ->
-    "the voicemode pipeline" (0.71) on real transcripts.
+      1. an explicit alias ("Occam code") — always honoured;
+      2. an exact squashed match ("work tree" -> worktree);
+      3. a fuzzy match — only if the window is NOT ordinary English.
+         Similarity alone cannot tell "orpheu" (0.92 vs Orpheus) from
+         "llama" (0.91 vs ollama); being English can.
     """
     from difflib import SequenceMatcher
 
@@ -390,10 +332,8 @@ def fix_vocab(text: str, hotwords: str):
     floor = 0.0 if have_dict else LEXICON_ABSENT_THR
 
     def ordinary(chunk):
-        """True if every word in the window is something the user could
-        plausibly have meant. Tokens with no letters ("3.2", "-") are
-        neutral: they are not English, but they are not evidence of a
-        mangled hotword either, so they must not unlock a rewrite."""
+        """True if every word in the window is in the lexicon. Tokens with
+        no letters ("3.2") are neutral and must not unlock a rewrite."""
         seen_word = False
         for w in chunk:
             w = squash(w)
@@ -428,19 +368,16 @@ def fix_vocab(text: str, hotwords: str):
                     r = ratio(sq, tsq)
                     if r < thr:
                         continue
-                    # A window that is just a shorter piece of the
-                    # hotword is the user saying the shorter thing:
-                    # "voice" (in voicemode), "work" (in worktree),
-                    # "code" (in opencode). One character short is still
-                    # a mishear, though — "orpheu" -> Orpheus.
+                    # A substring of the hotword ("voice" in voicemode)
+                    # is the user saying the shorter thing; one char short
+                    # is still a mishear ("orpheu" -> Orpheus).
                     if sq in tsq and len(tsq) - len(sq) >= 2:
                         continue
                     if ordinary(chunk):
                         continue
                 if span > 1:
-                    # Both edge words must earn their place — otherwise
-                    # a window that merely CONTAINS the term swallows
-                    # its neighbours ("the opencode" -> "opencode").
+                    # Both edge words must earn their place, or the window
+                    # swallows neighbours ("the opencode" -> "opencode").
                     r_wo_first = ratio(
                         squash("".join(words[i + 1:i + span])), tsq)
                     r_wo_last = ratio(
@@ -481,8 +418,8 @@ class SttDaemon:
     def _claim_socket(self):
         """Bind the socket BEFORE the slow model load, so the path is
         claimed atomically and concurrent starters exit instead of
-        stacking. Never unlink a path another daemon may be serving or
-        loading behind — only a truly dead one (connection refused)."""
+        stacking. Unlink an existing path only when connect() is refused
+        (a dead socket), never one another daemon may be serving."""
         for attempt in (1, 2):
             try:
                 self.server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -575,8 +512,7 @@ class SttDaemon:
         print("Daemon stopped.", file=sys.stderr)
 
     def _handle_client(self, conn):
-        # A dead/half-open client must not wedge the single-threaded
-        # accept loop — cap how long we wait for it to speak.
+        # A half-open client must not wedge the single-threaded accept loop.
         conn.settimeout(30.0)
         try:
             while self.running:
@@ -608,19 +544,15 @@ class SttDaemon:
             hotwords = build_hotwords(msg.get("hotwords", ""))
         except Exception:
             hotwords = ""
-        # Callers whose audio is ALREADY speech-bounded (the hands-free
-        # listener VAD-gates segments with a 512ms preroll) send
-        # {"vad": false}: whisper's internal VAD re-trimming those edges
-        # was eating soft first syllables ("misses the start of what I
-        # say", 2026-07-18). Raw files (CLI, listen) keep the filter.
+        # Callers with already speech-bounded audio send {"vad": false}:
+        # whisper's VAD re-trimming those edges eats soft first syllables.
+        # Raw files (CLI, listen) keep the filter.
         use_vad = bool(msg.get("vad", True))
         try:
             t0 = time.time()
             tok_conf = None
             if self.engine == "parakeet":
-                # No VAD pass here: the transducer decodes silence to
-                # nothing on its own, and handsfree segments arrive
-                # pre-VAD'd anyway.
+                # No VAD pass: the transducer decodes silence to nothing.
                 text, duration, tok_conf = self._decode_parakeet(path)
                 conf = comp = no_speech = None
             else:
@@ -635,25 +567,19 @@ class SttDaemon:
                 segs = list(segments)
                 text = " ".join(s.text.strip() for s in segs).strip()
                 duration = info.duration
-                # Duration-weighted confidence — downstream (ignis-ctl) skips
-                # the clarifier when this is high and the text has no vague
-                # references to resolve.
+                # Duration-weighted confidence; ignis-ctl skips the
+                # clarifier when it is high.
                 wsum = sum(s.end - s.start for s in segs)
                 conf = (sum(s.avg_logprob * (s.end - s.start) for s in segs)
                         / wsum) if wsum else None
-                # Whisper's own hallucination signals, previously discarded:
-                # degenerate repetition ("ehehehe..." at avg_logprob -0.05)
-                # shows up as a huge compression_ratio, and text decoded from
-                # non-speech carries a high no_speech_prob — both catch what
-                # every avg_logprob threshold misses. Worst segment wins.
-                # Captured for history/callers now; gate thresholds get
-                # calibrated once real data accumulates.
+                # Whisper's hallucination signals, worst segment wins:
+                # repetition shows as a high compression_ratio, non-speech
+                # as a high no_speech_prob. Both catch what avg_logprob
+                # misses.
                 comp = max((s.compression_ratio for s in segs), default=None)
                 no_speech = max((s.no_speech_prob for s in segs), default=None)
-            # Canonical-vocab correction on the final transcript — for
-            # whisper this catches what hotword biasing still misses
-            # (synthetic eval: recall 87%->93%), for parakeet it IS the
-            # biasing mechanism. IGNIS_STT_FIX=0 disables.
+            # Canonical-vocab correction (see fix_vocab). IGNIS_STT_FIX=0
+            # disables.
             fixes = 0
             if os.environ.get("IGNIS_STT_FIX", "1") != "0":
                 text, fixes = fix_vocab(text, hotwords)
@@ -674,9 +600,8 @@ class SttDaemon:
             if no_speech is not None:
                 resp["no_speech_prob"] = round(no_speech, 3)
             if tok_conf is not None:
-                # Parakeet's per-token log-probs, a DIFFERENT scale than
-                # whisper's avg_logprob — captured for gate calibration,
-                # never fed to the existing conf thresholds.
+                # Different scale from whisper's avg_logprob: recorded,
+                # never fed to the conf thresholds.
                 resp["avg_token_logprob"] = round(tok_conf, 3)
             self._save_last(text, conf, comp, no_speech)
             self._append_history({
@@ -717,15 +642,11 @@ class SttDaemon:
 
     @classmethod
     def _probe_voice_writable(cls):
-        """2026-07-20: concurrent unlink/glob in .voice from two racing
-        daemon starts wedged the DIRECTORY itself in ntfs3 D-state —
-        after that, ANY file create in .voice hangs unkillably. A hung
-        _save_last would take the whole serve loop with it, so probe
-        once from a throwaway thread: if the create doesn't finish in
-        5s, sacrifice the thread (it's already unkillable) and serve
-        without stt-last updates. Heals itself on the post-reboot start.
-        Do NOT add glob/unlink sweeps of .voice here — that's what
-        caused the wedge."""
+        """Probe once, from a throwaway thread, that a file can be created
+        in .voice. A wedged filesystem can hang creates unkillably, which
+        would take the serve loop with it; if the probe takes over 5 s,
+        abandon the thread and serve without stt-last updates. Do not add
+        glob/unlink sweeps of .voice here: concurrent ones cause the wedge."""
         import threading
 
         def probe():
@@ -753,10 +674,8 @@ class SttDaemon:
         if not text or conf is None or not cls.VOICE_WRITABLE:
             return
         try:
-            # tmp+replace, never open("w"): concurrent O_TRUNC on this
-            # ntfs3 disk wedges the inode in unkillable D-state (struck
-            # twice, 2026-07-17 and -18 — the second time five racing
-            # daemons all truncating shared files froze the STT stack).
+            # tmp + replace, never open("w"): concurrent O_TRUNC on ntfs3
+            # can wedge the inode in unkillable D-state.
             path = os.path.join(REPO_ROOT, ".voice", "stt-last.json")
             tmp = "%s.%d.tmp" % (path, os.getpid())
             try:
@@ -770,12 +689,8 @@ class SttDaemon:
                     json.dump(d, f)
                 os.replace(tmp, path)
             except OSError:
-                # One transient os.replace failure used to strand the tmp,
-                # and every later open("x") then hit FileExistsError — the
-                # daemon silently stopped updating stt-last.json for the
-                # rest of its life (struck 2026-07-20, orphans from three
-                # separate days on disk; ignis-ctl gated on stale conf).
-                # Unlink so the next transcription starts clean.
+                # Remove a stranded tmp, or every later open("x") fails and
+                # stt-last.json silently stops updating.
                 try:
                     os.unlink(tmp)
                 except OSError:
@@ -797,9 +712,7 @@ class SttDaemon:
 
     @classmethod
     def _append_history(cls, entry):
-        """Every transcription, append-only. This is the corpus the
-        mishear/false-wake mining runs on — stt-last.json only ever
-        holds the final utterance."""
+        """Every transcription, append-only: the corpus stt-mine.py mines."""
         try:
             with open(cls.HISTORY, "a") as f:
                 f.write(json.dumps(entry) + "\n")

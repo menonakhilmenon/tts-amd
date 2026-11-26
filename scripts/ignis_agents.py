@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
 """One home for reading the agent registry and the job manager's state.
 
-`ignis-ctl.py` turns these records into *spoken* prose (`gather_status_facts`);
-the browser front-end wants the same facts as *data*, refreshed every few
-seconds. Both read the same two directories, so the readers live here and
-neither side owns them — the same rule `ignis_noise.py` documents for the
-noise heuristic: import it, never copy it.
+`ignis-ctl.py` speaks these records; the browser front-end shows them as
+data. Both import the readers from here — import, never copy.
 
-    load_registry() / load_jobs()   raw records, exactly what the callers
-                                    used to do inline (no filtering)
-    snapshot()                      the display view: what is alive right
-                                    now, ranked, capped, JSON-ready
+    load_registry() / load_jobs()   raw records, unfiltered
+    snapshot()                      the display view: what is alive now,
+                                    ranked, capped, JSON-ready
 
-`snapshot()` deliberately returns epoch timestamps rather than rendered ages.
-Ages tick every second; timestamps do not, so the server can hash a snapshot
-and skip the broadcast when nothing has actually changed, and the page can
-re-render "12m ago" on its own clock without asking for anything.
+`snapshot()` returns epoch timestamps, not rendered ages, so a snapshot only
+changes when the facts do: the server can hash it to skip no-op broadcasts,
+and the page renders "12m ago" on its own clock.
 
 Standalone check (prints the snapshot the page would get):
 
@@ -31,53 +26,43 @@ import time
 
 REPO = "/home/akhil/tts-amd"
 VOICE = os.path.join(REPO, ".voice")
-# Same two definitions as ignis-ctl.py:50-52, deliberately: IGNIS_AGENTS_DIR
-# redirects the mutable job state for sandboxed validation runs, while the
-# registry is machine-wide and written by hooks that know only the real path.
+# Same definitions as ignis-ctl.py. IGNIS_AGENTS_DIR redirects job state for
+# sandboxed validation runs; the registry stays machine-wide (hooks know only
+# the real path).
 AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
-# IGNIS_REGISTRY_ROOT moves the machine-wide half too — the registry, the
-# privacy marks, the locks. It is the same variable agent-registry.sh reads,
-# and it exists so the validation suite can exercise locking and pruning
-# against a scratch directory rather than the live registry. A hook must
-# never set it; the default is the only value that is ever right in anger.
+# IGNIS_REGISTRY_ROOT (also read by agent-registry.sh) moves the registry,
+# privacy marks and locks to a scratch dir for the validation suite. Hooks
+# must never set it.
 REG_ROOT = os.environ.get("IGNIS_REGISTRY_ROOT", os.path.join(VOICE, "agents"))
 REG_DIR = os.path.join(REG_ROOT, "registry")
-# Privacy marks are machine-wide for the same reason the registry is: they are
-# written by hooks that know only the real path.
+# Machine-wide, like the registry: written by hooks.
 PRIVATE_DIR = os.path.join(REG_ROOT, "private")
 LOCK_DIR = os.path.join(REG_ROOT, "locks")
 JOBS_DIR = os.path.join(AGENTS_DIR, "jobs")
 FOCUS_FILE = os.path.join(AGENTS_DIR, "focus.json")
-# Where agent-registry.sh explains itself. Read by nothing here; named so the
-# panel's "unreadable" count has somewhere to point.
+# agent-registry.sh's log. Unused here; named for the panel's "unreadable" count.
 ERR_LOG = os.path.join(REG_ROOT, "registry.log")
 
 JOB_RE = re.compile(r"job-\d+\.json")
 
-# Display windows. The spoken report (gather_status_facts) uses tighter ones
-# because a status report is three sentences and everything in it is read
-# aloud; a panel you glance at can afford a longer tail, and hiding a session
-# that answered 40 minutes ago is worse than showing it greyed out.
+# Display windows. Longer than the spoken report's: a glanceable panel can
+# afford a tail that would be too much read aloud.
 JOB_DONE_WINDOW = 3600          # ended jobs stay listed for an hour
 SESSION_WINDOWS = {             # by status: how old a record may be
     "needs_input": 4 * 3600,
     "running": 8 * 3600,
     "idle": 2 * 3600,
 }
-# Ranking: what a human scans for first. needs_input is a *person* blocked on
-# them, so it outranks anything merely working.
+# Ranking: needs_input (a person blocked) outranks anything merely working.
 JOB_ORDER = {"pending": 0, "running": 1, "starting": 1,
              "failed": 3, "stopped": 4, "done": 4}
 SESSION_ORDER = {"needs_input": 0, "running": 1, "idle": 2}
 
 JOB_MAX = 12
 SESSION_MAX = 12
-# How many of a folded group's sessions the panel can expand to. Past this
-# the group is a number again, which is the honest thing for it to be.
+# How many of a folded group's sessions the panel can expand to.
 MEMBERS_MAX = 8
-# Enough to tell two tasks apart at a glance; the full text is one voice
-# command away ("what did Locke say"), and every extra kilobyte here is
-# broadcast to every open tab on every change.
+# Enough to tell tasks apart; every byte is broadcast to every tab on change.
 PROMPT_CHARS = 160
 MESSAGE_CHARS = 240
 
@@ -87,23 +72,18 @@ MESSAGE_CHARS = 240
 def _valid_record(rec):
     """A record we can act on: an object that names its own session.
 
-    A record missing `kind` or `session_id` cannot be matched against a
-    privacy mark, addressed, or grouped — it is debris wearing a JSON hat.
-    Checked BEFORE is_private, which now fails closed and would otherwise
-    flag every nameless record as private and give each one its own row on
-    the panel: noisiest exactly when things are already broken."""
+    Without `kind` and `session_id` it cannot be matched, addressed or
+    grouped. Check this BEFORE is_private, which fails closed and would give
+    every nameless record its own private row."""
     return isinstance(rec, dict) and rec.get("kind") and rec.get("session_id")
 
 
 def load_registry(reg_dir=None, bad=None):
     """Every session record the hooks and the OpenCode plugin have written.
 
-    `bad` is an optional list that collects the paths of records that would
-    not parse. Unreadable records are still skipped rather than raised — one
-    corrupt file must never blank the panel — but since 2026-08-07 they are
-    COUNTED rather than silently dropped: two all-NUL .tmp files sat in the
-    registry for weeks, their sessions simply absent, with no signal
-    anywhere that anything had been lost."""
+    Unreadable or invalid records are skipped (one corrupt file must never
+    blank the panel) and their paths appended to `bad`, if given, so the loss
+    is counted rather than silent."""
     out = []
     reg_dir = reg_dir or REG_DIR
     if os.path.isdir(reg_dir):
@@ -140,10 +120,8 @@ def load_jobs(jobs_dir=None):
 def load_private(priv_dir=None):
     """The set of sessions the user has told Ignis to keep his hands off.
 
-    One empty file per session, named <kind>-<session id> — the same
-    convention the registry and the inbox use. Read as a whole set because
-    every caller wants to ask about a dozen sessions at once, and a missing
-    directory simply means nothing is private."""
+    One empty file per session, named <kind>-<session id> (the registry and
+    inbox convention). A missing directory means nothing is private."""
     try:
         return set(os.listdir(priv_dir or PRIVATE_DIR))
     except OSError:
@@ -154,15 +132,9 @@ def is_private(kind, session_id, marks=None):
     """Whether one session carries the hands-off mark. `marks` is the result
     of load_private(), passed in when checking many sessions in a row.
 
-    Fails CLOSED. A session we cannot NAME cannot be matched against a mark,
-    so we cannot show that the user did not mark it — and everything gated on
-    this answer is an act ON the session: quote its text, read it aloud, put
-    its project name in a prompt to a cloud model, relay an instruction into
-    it. Every one of those is the wrong thing to do to a session that cannot
-    be identified. Before 2026-08-07 this returned False for a missing
-    session_id, and built the key as "-<sid>" for a missing kind so that a
-    kind-less record matched no mark and was silently public: two ways to
-    answer "not private" to a question we had no business answering at all.
+    Fails CLOSED: a session missing its kind or id cannot be matched against
+    a mark, and every caller is about to act ON the session (quote it, speak
+    it, send it to a cloud prompt, relay into it), so it counts as private.
     """
     if not kind or not session_id:
         return True
@@ -173,8 +145,7 @@ def is_private(kind, session_id, marks=None):
 
 def load_focus(path=None):
     """The task vague references resolve to ('tell him to…'). Same 45 min
-    horizon as ignis-ctl's get_focus, so the page marks the same task the
-    controller would act on."""
+    horizon as ignis-ctl's get_focus."""
     try:
         with open(path or FOCUS_FILE) as fh:
             f = json.load(fh)
@@ -200,10 +171,8 @@ def _clip(s, n):
 def pid_alive(pid):
     """Best-effort liveness for a job's runner.
 
-    A job whose record says "running" but whose process is gone died without
-    ignis-job.sh getting to write the ending — the panel should say so rather
-    than show a task that has been "working" since Tuesday. PIDs are recycled,
-    so this can only ever be a hint; it is never used to change the record."""
+    Flags a "running" job whose runner died without recording its end. PIDs
+    are recycled, so this is a display hint only, never written back."""
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -224,10 +193,8 @@ def pid_alive(pid):
 def _fresh_files(dirpath, cutoff, suffix=".json"):
     """Paths whose mtime is at least `cutoff`.
 
-    A pre-filter, not the filter: the record's own `updated` field decides
-    what is shown. mtime can only ever be NEWER than `updated` (a sweep
-    rewrites the file but preserves the timestamp), so nothing displayable is
-    dropped here — it just saves parsing a hundred dead sessions every tick."""
+    A cheap pre-filter; the record's `updated` field decides what is shown.
+    mtime is never older than `updated`, so nothing displayable is dropped."""
     out = []
     try:
         with os.scandir(dirpath) as it:
@@ -247,9 +214,8 @@ def _fresh_files(dirpath, cutoff, suffix=".json"):
 def _read_json(path, bad=None):
     """Parse one record, or None. `bad` collects what would not parse.
 
-    Readers take NO lock, deliberately: every write in agent-registry.sh is
-    tmp+rename and rename is atomic, so a reader sees the old file whole or
-    the new one whole. There is nothing to synchronise with."""
+    Readers take no lock: every agent-registry.sh write is tmp + rename,
+    which is atomic, so a reader sees the old file or the new one whole."""
     try:
         with open(path) as fh:
             return json.load(fh)
@@ -267,18 +233,13 @@ def _read_json(path, bad=None):
 def record_lock(kind, session_id, timeout=2.0):
     """The registry write lock for one record, as agent-registry.sh takes it.
 
-    NOTHING IN THIS MODULE USES IT, and that is not an oversight — readers
-    need no lock (see _read_json). It is here so the protocol is written down
-    in both languages, and so the validation suite can hold the lock from
-    Python and prove the bash side blocks against it.
+    Unused by this module (readers need no lock); it documents the protocol
+    in Python and lets the validation suite prove the bash side blocks on it.
 
-    If you ever write a Python writer, the contract is: this exact sidecar
-    path, opened in APPEND mode — never "w", which is an O_TRUNC, and on this
-    ntfs3 disk a truncate racing another truncate is what wedged five daemons
-    in D-state on 2026-07-18 — one record at a time, never two locks held at
-    once, and always a timeout. On timeout, decide deliberately whether to
-    proceed unlocked (what `upsert` does, because a stalled hook stalls a
-    Claude Code session) or to give up (what maintenance does)."""
+    Writer contract: this exact sidecar path, opened in APPEND mode (never
+    "w": concurrent O_TRUNC opens can wedge in D-state), one lock at a time,
+    always a timeout. On timeout either proceed unlocked (`upsert`, since a
+    stalled hook stalls a session) or give up (maintenance)."""
     os.makedirs(LOCK_DIR, exist_ok=True)
     path = os.path.join(LOCK_DIR, "%s-%s.lock"
                         % (kind, str(session_id).replace("/", "_")))
@@ -313,8 +274,7 @@ def snapshot(now=None):
     """
     now = now or time.time()
     focus = load_focus()
-    # Per-call, not module-global: this runs every few seconds for the life
-    # of the server, and a global accumulator would only ever grow.
+    # Per-call: a module-global accumulator would grow for the server's life.
     bad = []
 
     jobs = []
@@ -325,18 +285,10 @@ def snapshot(now=None):
         if j is not None:
             jobs.append(j)
 
-    # THE ONE EDGE THIS BOARD ALWAYS HAD AND NEVER SAID. A dispatched task IS
-    # a session: `ignis-job.sh` records the id its agent came up with, and
-    # that same agent registers itself through the Claude hooks / the OpenCode
-    # plugin, so it lands in the registry too. Until 2026-08-14 the snapshot
-    # carried both halves and named neither, and one agent showed up as two
-    # unrelated rows — a task working in tts-amd, and, further down, a claude
-    # session idling in tts-amd. Same process. The link is (agent kind,
-    # session id) because that is exactly how the registry names a record.
-    #
-    # Built from every job parsed above, not from the capped `shown_jobs`
-    # below: a session whose task has aged off the board is still that task's
-    # session, and saying so is strictly better than the row it used to get.
+    # A dispatched task IS a registry session too. Link them by (agent kind,
+    # session id), the registry's own key, so one agent is not two unrelated
+    # rows. Built from every parsed job, not the capped `shown_jobs`: a
+    # session whose task aged off the board is still that task's session.
     job_sessions = {}
     for j in jobs:
         sid = j.get("session_id")
@@ -365,9 +317,8 @@ def snapshot(now=None):
             "status": status,
             "live": live,
             "perm": j.get("perm") or None,
-            # The other end of the edge above, so the page can draw it from
-            # either side without indexing the whole board twice. Empty until
-            # the agent has reported an id (a task in `starting` has none yet).
+            # The other end of the job<->session edge. Empty until the agent
+            # reports an id (a `starting` task has none yet).
             "session_id": str(j.get("session_id") or ""),
             "prompt": _clip(j.get("prompt"), PROMPT_CHARS),
             "last_message": _clip(j.get("last_message"), MESSAGE_CHARS),
@@ -412,42 +363,26 @@ def snapshot(now=None):
             "count": 1,
             "private": private,
             # {"id", "name", "status"} of the task this session runs as, or
-            # null for a session the user started himself. The distinction is
-            # the spine of the hierarchy the page draws: Ignis dispatched the
-            # first kind and did not dispatch the second.
+            # null for a session the user started himself.
             "job": owner,
-            # The Stop hook stores the reply under `last_reply`; SessionStart
-            # and the OpenCode plugin write `last_message`. Either is the
-            # last thing this session said. A private session should have no
-            # stored text at all — the hooks stop recording it the moment the
-            # mark appears — but a record written BEFORE it was marked still
-            # carries what it said then, and that must not surface now.
+            # Stop hook writes `last_reply`; SessionStart and the OpenCode
+            # plugin write `last_message`. Blanked for a private session: a
+            # record written before the mark may still carry old text.
             "last_message": "" if private else _clip(
                 s.get("last_reply") or s.get("last_message"), MESSAGE_CHARS),
         }
-        # Same rule the spoken report uses: four identical "a claude session
-        # in tts-amd is idle" rows are a number, not four facts. A session
-        # WAITING on the user is never merged — each one is a separate person
-        # blocked, and each needs its own line. A private one is never merged
-        # either: folding it into a public group would put a session Ignis
-        # must not touch behind a row that invites you to address it.
-        # A session that IS a task is never merged either: it has a name, a
-        # prompt and a row of its own one level up, and folding it into "3
-        # claude sessions in tts-amd" would hide the one edge on this board
-        # that explains why any of them are there.
+        # Fold identical (kind, project, status) sessions into one counted
+        # row, as the spoken report does. Never folded: needs_input (each is
+        # a separate blocked person), private (must not hide behind an
+        # addressable row), and a task's own session (it has its own row).
         key = (row["kind"], row["project"], status)
         if status == "needs_input" or private or owner:
             sessions.append(row)
         elif key in groups:
             g = groups[key]
             g["count"] += 1
-            # Who is actually in the group. A folded row used to be a dead
-            # end: it said "×4" and there was no way, from the panel or
-            # anywhere else, to reach the other three — so a row action on
-            # one of them was impossible to express. Ids and timestamps only
-            # (no text), capped, so an eight-session project costs a few
-            # hundred bytes on a broadcast that only fires when something
-            # actually changed.
+            # Members make each folded session addressable. Ids and
+            # timestamps only, capped, to keep broadcasts small.
             if len(g["members"]) < MEMBERS_MAX:
                 g["members"].append({"id": row["id"], "updated": updated})
             if updated > g["updated"]:        # the group wears its newest face
@@ -479,14 +414,9 @@ def snapshot(now=None):
     return {"ts": int(now), "jobs": shown_jobs, "sessions": sessions,
             "counts": counts,
             "hidden": {"jobs": hidden_jobs, "sessions": hidden_sessions},
-            # Files that would not parse this tick. A NUMBER, never the
-            # contents and never a row each: the panel is glanceable, and a
-            # permanently broken record must not permanently shout. It is
-            # inside the watcher's digest (ignis-web.py hashes everything but
-            # `ts`), so corruption appearing or clearing broadcasts for free,
-            # and `agent-registry.sh prune` quarantines the file — so the
-            # count returns to zero on its own. Loud enough to notice,
-            # transient by construction.
+            # Count of files that would not parse this tick (a number, not
+            # rows). Part of the broadcast digest, so changes are pushed;
+            # `agent-registry.sh prune` quarantines them, so it self-clears.
             "invalid": len(bad)}
 
 

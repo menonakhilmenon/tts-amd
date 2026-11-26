@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Ignis web front-end server — the browser owns the mic and the speakers.
+"""Ignis web front-end server: the browser owns the mic and the speakers.
 
-This is the replacement for the always-on desktop listener
-(`ignis-handsfree.py`): nothing listens and nothing speaks unless a page is
-open. It is a *front-end swap*, not a rewrite — both model daemons already
-speak the length-prefixed JSON protocol in `orpheus/ipc.py` and neither one
-touches an audio device, so this server is simply a second client for those
-sockets that talks WebSocket instead of PulseAudio.
+Nothing listens and nothing speaks unless a page is open. Both model daemons
+speak the length-prefixed JSON protocol in `orpheus/ipc.py` and touch no
+audio device, so this server is a second client for their sockets that
+talks WebSocket instead of PulseAudio.
 
     browser ──ws──► segmenter (scripts/ignis_segment.py) ──► STT daemon
                                                               │
@@ -14,36 +12,31 @@ sockets that talks WebSocket instead of PulseAudio.
                                                               │
     browser ◄─ws─── SNAC daemon (orpheus/.snac.sock) ◄─ POST /speak
 
-Contract: docs/web-protocol.md. Rationale: docs/web-migration.md. Change the
+Contract: docs/web-protocol.md. Rationale: docs/architecture.md §3. Change the
 contract there first, never in one component only.
 
-Run it on the HOST under the project venv (it needs numpy + faster-whisper's
-bundled silero for the VAD, and it must reach both Unix sockets):
+Run on the HOST under the project venv (numpy + faster-whisper's bundled
+silero for the VAD; it must reach both Unix sockets):
 
     .venv/bin/python scripts/ignis-web.py            # 127.0.0.1:8787
 
-Four things in here are load-bearing and encode failures this project has
-already paid for:
+Load-bearing rules:
 
-1. **The controller must never be awaited on the event loop.**
-   `ignis-ctl.py handle` speaks its reply by shelling out to `agentspeak` →
-   `_speak_raw` → `POST /speak` on THIS server. Awaiting the child on the
-   loop thread deadlocks the server against its own grandchild. Every
-   subprocess and every blocking socket call therefore runs in a thread
-   pool, and `POST /speak` returns 202 before a single sample is generated.
+1. **Never await the controller on the event loop.** `ignis-ctl.py handle`
+   speaks via `agentspeak` -> `_speak_raw` -> `POST /speak` on THIS server,
+   so awaiting it on the loop deadlocks. Every subprocess and blocking socket
+   call runs in a thread pool, and `POST /speak` returns before synthesis.
+   The loop also paces 40 ms TTS slices, so any blocking call is audible.
 
-2. **Scratch WAVs live in /dev/shm, never under the repo.** The repo disk is
-   ntfs3; concurrent writes/truncates there wedged the whole pipeline in
-   unkillable D-state on 2026-07-17. The per-segment WAV is the
-   highest-churn file in the pipeline, and /dev/shm is visible from inside
-   the distrobox container, which is all the STT daemon needs.
+2. **Scratch WAVs live in /dev/shm, never under the repo.** Concurrent
+   writes/truncates on ntfs3 wedge processes in D-state; /dev/shm is RAM and
+   visible inside the distrobox container, which the STT daemon needs.
 
-3. **The SNAC daemon serves one `speak` per connection and is
-   single-threaded** (`orpheus/speak.py:589-591` breaks the loop after
-   handling it). One speech worker task owns that socket; two concurrent
-   speak connections would deadlock the daemon's accept loop.
+3. **The SNAC daemon is single-threaded and serves one `speak` per
+   connection** (`orpheus/speak.py`, serve). One speech worker owns it; two
+   concurrent speak connections would deadlock its accept loop.
 
-4. **Logs rotate by rename, never by truncate** — same ntfs3 lesson.
+4. **Logs rotate by rename, never by truncate** (ntfs3).
 
 Env overrides:
   IGNIS_WEB_PORT / IGNIS_WEB_HOST   bind (default 127.0.0.1:8787)
@@ -88,18 +81,15 @@ REPO = "/home/akhil/tts-amd"
 sys.path.insert(0, os.path.join(REPO, "orpheus"))
 sys.path.insert(0, os.path.join(REPO, "scripts"))
 from ipc import sock_recv_json, sock_send_json  # noqa: E402
-# The segmenter is the hands-free listener's `capture_segment` state machine
-# verbatim (hysteresis, 512 ms preroll, min-segment retry). Never
-# re-implement it — that tuning cost real evenings.
+# The hands-free listener's tuned VAD state machine (hysteresis, 512 ms
+# preroll, min-segment retry). Import it; never re-implement it.
 from ignis_segment import CHUNK, SR, Segmenter  # noqa: E402
-# The registry/job readers ignis-ctl.py uses for its spoken status report.
-# The page shows the same facts as data; both go through that one module so
-# the panel can never disagree with what he says out loud.
+# The same registry/job readers as the spoken status report, so the panel
+# can never disagree with what he says out loud.
 import ignis_agents  # noqa: E402
-# ...and the one shared home for MUTATION. Stdlib-only by design, so the same
-# file serves this venv python and the controller's system python; a row
-# action that changes state runs through execute() here rather than growing a
-# second implementation of the same guard.
+# The command layer: every state-changing action runs through
+# ignis_ops.execute(). Stdlib-only, so this venv python and the controller's
+# system python share it.
 import ignis_ops  # noqa: E402
 
 VOICE = os.path.join(REPO, ".voice")
@@ -112,34 +102,26 @@ EPOCH_FILE = os.path.join(VOICE, "speak-epoch")
 CONFIG_DIR = os.path.expanduser("~/.config/voicemode")
 TOKEN_FILE = os.path.join(CONFIG_DIR, "web-token")
 ENABLED_FLAG = os.path.join(CONFIG_DIR, "enabled")
-# tmpfs, shared host <-> container. See headline note 2.
+# tmpfs, shared host <-> container. See module docstring rule 2.
 SHM_DIR = "/dev/shm/ignis-web"
 CTL = os.path.join(REPO, "scripts", "ignis-ctl.py")
-# Duplicated from ignis-ctl.py's VERDICT_PREFIX, and duplicated on purpose:
-# the controller is a SUBPROCESS on a different python, so this is a wire
-# constant like the segmenter's, not a shared symbol. `verdict-prefix-agrees`
-# in validate-web.sh is what stops the two drifting — the same treatment
-# `segmenter-constants` gives the other pair. docs/web-protocol.md §5.1.
+# Mirrors ignis-ctl.py's VERDICT_PREFIX: a wire constant (the controller is a
+# subprocess on another python), kept in step by `verdict-prefix-agrees` in
+# validate-web.sh. docs/web-protocol.md §5.1.
 VERDICT_PREFIX = "IGNIS-VERDICT:"
 AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR", os.path.join(VOICE, "agents"))
 
 HOST = os.environ.get("IGNIS_WEB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("IGNIS_WEB_PORT", "8787"))
 
-SNAC_RATE = 24000                # SNAC's native rate (orpheus/speak.py:33)
+SNAC_RATE = 24000                # SNAC's native rate (orpheus/speak.py)
 FRAMES_PER_CHUNK = 10
-# Pace TTS sends to roughly realtime. SNAC generates faster than realtime, so
-# dumping the whole utterance would leave the client holding seconds of audio
-# that a barge-in then throws away — the user hears speech they already
-# "heard" get cut. Keep the client's ring buffer near the 150 ms target with
-# a small lead for jitter.
+# Pace TTS sends to about realtime. SNAC runs faster than realtime, and audio
+# already buffered in the client is lost on barge-in. Keep the client's ring
+# buffer near its 150 ms target plus a small jitter lead.
 SPEAK_LEAD_S = float(os.environ.get("IGNIS_WEB_LEAD", "0.25"))
-# The unit we FORWARD in, which is deliberately not the unit the SNAC daemon
-# hands us: at frames_per_chunk=10 one chunk is up to ~850 ms of audio, and a
-# pacing loop that can only act between chunks overshoots the buffer target by
-# most of a second however small SPEAK_LEAD_S is. 40 ms slices put the lead
-# back under the server's control (25 WS frames a second, which is a tenth of
-# what the mic path already sends the other way).
+# Forwarding unit. A SNAC chunk can hold ~850 ms of audio, too coarse to pace
+# against SPEAK_LEAD_S; 40 ms slices (25 WS frames/s) keep the lead in check.
 SPEAK_SLICE_S = float(os.environ.get("IGNIS_WEB_SLICE", "0.04"))
 SPEAK_SLICE_BYTES = max(2, int(SPEAK_SLICE_S * SNAC_RATE)) * 2
 SPEAK_TEXT_MAX = 4000
@@ -148,51 +130,33 @@ SPEECH_Q_MAX = 32
 # audio is stale anyway — drop the oldest rather than grow without bound.
 AUDIO_Q_MAX = 200
 OUT_Q_MAX = 512
-# Client silence (no ping, no audio, no anything) before the session is
-# reaped. The contract has the page send {"t":"ping"}; uvicorn's protocol
-# level ping/pong is the first line of defence against half-open sockets and
-# this is the second, for a client whose TCP stack is lying to us.
+# Client silence (no ping, no audio) before the session is reaped: the second
+# defence against half-open sockets, after uvicorn's ws ping/pong.
 IDLE_DEAD_S = float(os.environ.get("IGNIS_WEB_IDLE_DEAD", "75"))
 REAP_TICK_S = 5.0
-# Control markers that travel on the mic queue with the audio frames (str,
-# where a frame is bytes). See Session.queue_mic and mic_pump: every event
-# that advances the segmenter's state machine is ordered against the audio
-# by riding the same FIFO, so it can never be applied to a segmenter that has
-# not yet seen the frames the user produced before it.
+# Control markers on the mic queue (str; frames are bytes). Riding the same
+# FIFO orders each segmenter event after the audio that preceded it. See
+# Session.queue_mic and mic_pump.
 MIC_PTT_RELEASE = "ptt-release"
 MIC_RESET = "reset"
 DUCK = os.environ.get("IGNIS_WEB_DUCK", "1") != "0"
-# Closing the last tab hands the GPU back (akhil, 2026-08-07: immediate
-# release, no idle grace — a cold start on reconnect is the accepted cost).
-# Kill-switch for when you want the models to stay warm across a reload.
+# Release the GPU as soon as the last tab closes (no idle grace; a cold start
+# on reconnect is the accepted cost). 0 keeps the models warm.
 RELEASE_GPU = os.environ.get("IGNIS_WEB_RELEASE_GPU", "1") != "0"
-# How long the SNAC daemon gets to honour SIGTERM before SIGKILL. Its accept
-# loop polls with a 1 s timeout and then unlinks its socket, so a clean stop
-# takes about a second; anything past this is wedged.
+# SIGTERM grace for the SNAC daemon before SIGKILL. A clean stop takes ~1 s
+# (1 s accept-loop poll, then it unlinks its socket); longer means wedged.
 SNAC_TERM_WAIT_S = 8.0
-# Agent-overview poll. The registry is a directory of small JSON files with
-# no change notification, so this is a poll — but only ever while a tab is
-# open, and only the files whose mtime is inside the display window are read.
-# Broadcasts are change-gated (see agents_watcher), so a quiet machine costs
-# one stat sweep every few seconds and no traffic at all.
+# Agent-overview poll (the registry has no change notification). Runs only
+# while a tab is open and broadcasts only on change (see agents_watcher).
 AGENTS_POLL_S = float(os.environ.get("IGNIS_WEB_AGENTS_POLL", "4"))
-# How long the presence flag survives the last tab closing. A refresh, a
-# dropped wifi frame or a laptop lid takes a few seconds to come back, and
-# for every one of those seconds the OLD behaviour told the entire machine
-# that nobody was listening: hooks fell silent, agentspeak dropped its
-# utterances on the floor (ignis-web.py:1052 is the only record they ever
-# existed), and the reminder timer skipped its turn. Clearing on a real
-# departure is right; clearing on a blink is not, and the two are
-# indistinguishable at the moment the socket closes — so wait a little and
-# find out. Deliberately NOT applied to release_gpu_soon(), which akhil
-# chose to keep immediate: handing the card back early costs a re-warm,
-# while going quiet early loses words outright.
+# How long the presence flag survives the last tab closing. A refresh or a
+# network blink looks exactly like a departure when the socket closes, and
+# clearing the flag early silences every producer and loses words for good.
+# Not applied to release_gpu_soon(): releasing early only costs a re-warm.
 PRESENCE_LINGER_S = float(os.environ.get("IGNIS_WEB_PRESENCE_LINGER", "20"))
 
-# Static assets: same directory only, harmless extensions only. The contract
-# names `/app.js` and `/worklet-*.js`; this is a small superset so the
-# front-end can add a stylesheet without a server change, but it can never
-# escape web/ (checked by realpath below).
+# Static assets: web/ only (realpath-checked), harmless extensions only. A
+# small superset of the contract's `/app.js` and `/worklet-*.js`.
 ASSET_RE = re.compile(r"^[A-Za-z0-9._-]+\.(js|css|map|svg|png|ico|woff2)$")
 
 
@@ -218,10 +182,7 @@ def load_token():
     """The session token, created on first start (mode 0600, 32 hex chars).
 
     127.0.0.1 is not a trust boundary in a browser: any page the user visits
-    can POST to this port, and this server can dispatch coding agents with
-    elevated permissions. The token is also exactly what the later
-    LAN/Tailscale phase needs, so it exists from day one rather than being
-    retrofitted."""
+    can POST to this port, and this server dispatches coding agents."""
     os.makedirs(CONFIG_DIR, exist_ok=True)
     try:
         tok = open(TOKEN_FILE).read().strip()
@@ -278,15 +239,12 @@ def token_ok(given):
 # ------------------------------------------------------------------- presence
 
 def presence_set():
-    """Create ~/.config/voicemode/enabled — the ONE flag every existing
-    speech producer already honours (agentspeak:68). Touching it here is what
-    makes Claude hooks, the OpenCode plugin, ignis-job.sh and the reminder
-    timer page-aware without a line changed in any of them.
+    """Create ~/.config/voicemode/enabled, the flag every speech producer
+    already honours (agentspeak:68). This makes the Claude hooks, the
+    OpenCode plugin, ignis-job.sh and reminders page-aware unchanged.
 
-    The file's EXISTENCE is the value and that contract is not changing —
-    every consumer tests `[ -f ]`. We write our pid into it anyway, which no
-    existing reader looks at and which lets presence_reclaim() tell a flag
-    this server is standing behind from one a dead server left lying."""
+    Consumers test existence only (`[ -f ]`). The pid inside lets
+    presence_reclaim() tell a live server's flag from a dead one's."""
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
         tmp = "%s.%d.tmp" % (ENABLED_FLAG, os.getpid())
@@ -311,13 +269,10 @@ def presence_clear():
 def presence_reclaim():
     """Drop a flag left behind by a server that died without cleaning up.
 
-    lifespan() clears the flag on entry and exit, but neither runs when the
-    process is SIGKILLed (OOM, `systemctl kill -s KILL`, a hard reset) — and
-    the flag that survives that tells every hook on the machine to keep
-    talking to a room with nobody in it, forever, with nothing to indicate
-    why. Called before presence_clear() at startup so the log distinguishes
-    "we crashed last time" from an ordinary restart. The unit also carries an
-    ExecStopPost for the cases systemd does observe."""
+    lifespan() clears the flag on entry and exit, but neither runs on
+    SIGKILL, and a stale flag keeps every hook talking to an empty room.
+    Called before presence_clear() at startup so the log tells a crash from
+    a restart. The unit's ExecStopPost covers exits systemd observes."""
     try:
         with open(ENABLED_FLAG) as fh:
             pid = int((fh.read().strip() or "0").split()[0])
@@ -337,10 +292,7 @@ def presence_reclaim():
 def _cancel_presence_clear():
     """Call off a pending teardown. True if there actually was one.
 
-    The caller says WHY, because this is reached from two places that mean
-    opposite things — a page arriving (the hold was wrong) and the server
-    shutting down (the hold is moot) — and a log line that guessed would be
-    wrong half the time."""
+    Reached when a page arrives and at shutdown, so the caller logs why."""
     t = hub.presence_task
     hub.presence_task = None
     if t is not None and not t.done():
@@ -354,9 +306,8 @@ async def _presence_clear_later():
         await asyncio.sleep(PRESENCE_LINGER_S)
     except asyncio.CancelledError:
         raise
-    # Re-check rather than trust the schedule: the cancel and a reconnect can
-    # interleave, and the session set is the authority on whether anyone is
-    # actually here.
+    # Re-check: a cancel and a reconnect can interleave, and the session set
+    # is the authority on whether anyone is here.
     if hub.sessions:
         return
     presence_clear()
@@ -365,34 +316,22 @@ async def _presence_clear_later():
 
 # ------------------------------------------------------- GPU release on close
 
-# One worker, so two overlapping teardowns serialise instead of racing; the
-# lock below then makes the second one a no-op. Its own pool because AUX_POOL
-# can be sitting in a 90 s SNAC cold start, and a release that queues behind
-# the very daemon it is trying to stop is not a release.
+# One worker, so overlapping teardowns serialise (GPU_LOCK makes the second a
+# no-op). Not AUX_POOL: it can be stuck in a 90 s SNAC cold start, and the
+# release must not queue behind the daemon it is stopping.
 GPU_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu")
 GPU_LOCK = threading.Lock()
 
 
 def _snac_daemon_pids():
-    """PIDs of the SNAC daemon — matched on ARGV SHAPE, never with pkill -f.
+    """PIDs of the SNAC daemon, matched on argv shape, never with pkill -f.
 
-    `pkill -f` has bitten this repo three times: the pattern matches the
-    killing command's own cmdline, or an innocent shell that merely mentions
-    the string. It is especially wrong here, because `speak.py serve` has
-    four host-visible ancestors that all carry the same text —
-
-        bash scripts/dbox.sh run .venv/bin/python orpheus/speak.py serve
-        sh   /usr/bin/distrobox enter tts-amd -- sh -c cd … speak.py serve
-        podman exec … sh -c cd … speak.py serve
-        sh -c cd … && .venv/bin/python orpheus/speak.py serve
-        .venv/bin/python /home/akhil/tts-amd/orpheus/speak.py serve   <-- this
-
-    — and only the last one holds any VRAM. Killing the wrappers would leave
-    the torch process (and the GPU memory) exactly where it was.
-
-    So: require the argv to be precisely [<python>, <REPO>/orpheus/speak.py,
-    "serve"]. A wrapper's argv[0] is bash/sh/podman and never matches; our
-    own process cannot match either, because we are not named speak.py."""
+    `pkill -f` matches its own cmdline and any shell mentioning the string,
+    and `speak.py serve` has several host-visible wrappers (dbox.sh,
+    distrobox enter, podman exec, sh -c) carrying the same text. Only the
+    final python process holds VRAM, so require argv to be exactly
+    [<python>, <REPO>/orpheus/speak.py, "serve"]. Wrappers start with
+    bash/sh/podman, and this server is not named speak.py."""
     want = os.path.realpath(os.path.join(REPO, "orpheus", "speak.py"))
     pids = []
     for entry in os.listdir("/proc"):
@@ -417,9 +356,8 @@ def _snac_daemon_pids():
 def _stop_snac_blocking():
     """SIGTERM the SNAC daemon, SIGKILL only if it will not go.
 
-    SIGTERM is the clean path: `orpheus/speak.py`'s accept loop polls with a
-    1 s timeout, drops out on the flag, and unlinks its socket on the way,
-    so the next `_ensure_snac_blocking` starts from a clean slate."""
+    On SIGTERM `orpheus/speak.py` leaves its accept loop and unlinks its
+    socket, so the next `_ensure_snac_blocking` starts clean."""
     pids = _snac_daemon_pids()
     if not pids:
         return 0
@@ -444,26 +382,19 @@ def _release_gpu_blocking():
     """Runs in GPU_POOL. Hand the card back: unload the ollama models AND
     stop the SNAC daemon.
 
-    Both halves are required. `ollama stop` does not touch `speak.py serve`,
-    which is a torch process inside the distrobox container holding the SNAC
-    vocoder on the GPU — `scripts/ignis-gamemode.sh do_on` is the reference
-    implementation and does exactly these two things for exactly this reason.
+    Both halves are needed: `ollama stop` leaves `speak.py serve` (torch, in
+    the container) holding the vocoder on the GPU. `scripts/ignis-gamemode.sh
+    do_on` does the same two steps. Both restart on demand.
 
-    Everything restarts on demand, which is what makes an immediate release
-    affordable: `_ensure_snac_blocking` re-spawns the daemon before the next
-    utterance, and ollama reloads a model on its first request.
-
-    Safe to run twice (the lock makes the second call a no-op) and safe to
-    lose the race (the session count is re-read at each step, not captured
-    at schedule time — a reconnect that lands mid-teardown aborts it)."""
+    Idempotent (GPU_LOCK) and race-safe: the session count is re-read before
+    each step, never captured at schedule time, so a reconnect mid-teardown
+    aborts it."""
     if not GPU_LOCK.acquire(blocking=False):
         log("gpu release: already in flight, skipping this one")
         return
     try:
-        # Re-check at the point of action, not at schedule time: a tab can
-        # reconnect between the disconnect and this thread being picked up,
-        # and tearing the models down under a live page is worse than
-        # leaving them resident.
+        # Re-check at the point of action: a tab may have reconnected, and
+        # tearing models down under a live page is worse than keeping them.
         if hub.sessions:
             log("gpu release: aborted — a page reconnected before teardown")
             return
@@ -478,9 +409,8 @@ def _release_gpu_blocking():
                 % (out.replace("\n", "; ")[:300] or "no output"))
         except Exception as e:
             log("gpu release: ollama unload failed: %s" % e)
-        # Second re-check: `ollama stop` takes a moment, and the SNAC kill is
-        # the destructive half. If a page arrived while we were unloading,
-        # stop here — ollama will simply reload on the next request.
+        # Re-check before the SNAC kill, the destructive half; ollama simply
+        # reloads on the next request.
         if hub.sessions:
             log("gpu release: aborted before SNAC stop — a page reconnected")
             return
@@ -504,10 +434,9 @@ OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 
 
 def _warm_brain_blocking():
-    """Runs in GPU_POOL. Load the controller's model while the user is still
-    deciding what to say. There is no fallback model any more, so a cold
-    Qwen (released when the last tab closed) would otherwise time the first
-    command's route() out and turn it into chat. num_ctx/num_gpu must match
+    """Runs in GPU_POOL. Preload the controller's model while the user is
+    still deciding what to say: with no fallback model, a cold Qwen would
+    time out the first command's route(). num_ctx/num_gpu must match
     ignis-ctl.py's _llm_body or ollama reloads on the first real call."""
     if not hub.sessions:
         return
@@ -546,9 +475,8 @@ def release_gpu_soon():
 
 
 def bump_epoch():
-    """Barge-in signal for the CLI producers that still read the file
-    (agentspeak:35, ignis-ctl's may_speak). The server cancels natively; this
-    keeps anything not yet routed through /speak in step."""
+    """Barge-in signal for CLI producers that read the epoch file
+    (agentspeak:35, ignis-ctl's may_speak). The server cancels natively."""
     try:
         os.makedirs(VOICE, exist_ok=True)
         tmp = EPOCH_FILE + ".tmp"
@@ -568,19 +496,13 @@ STT_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
 SNAC_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snac")
 VAD_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vad")
 AUX_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aux")
-# duck.sh on/off get ONE worker of their own. On AUX_POOL (two workers, also
-# busy with SNAC cold starts) a short utterance's `off` could run before its
-# `on`: the refcount saw off-at-zero (a no-op), then on, and the duck stayed
-# down until the 5-minute self-heal — stream-restore then persisted it.
+# duck.sh on/off get one ordered worker: on a shared pool a short utterance's
+# `off` could run before its `on` and leave other audio ducked.
 DUCK_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="duck")
-# The command layer's own pool, and it is deliberately not AUX_POOL — which is
-# where row actions ran until Phase 3, and which can be sitting in a 90 s SNAC
-# cold start (`_ensure_snac_blocking`). A board refresh that queued behind the
-# speech daemon starting up is a board that looks broken. Not CTL_POOL either:
-# that one is the controller's, and a mutating op already serialises against
-# the controller through `cmd_lock` (see run_op) rather than through a shared
-# worker count. Every op runs here, reads included: ignis_agents' readers walk
-# a directory of small files on an ntfs3 disk, which is not event-loop work.
+# The command layer's pool. Not AUX_POOL (it can sit in a 90 s SNAC cold
+# start, stalling the board) and not CTL_POOL (the controller's; mutating ops
+# serialise via `cmd_lock`, see run_op). Reads run here too: walking the
+# registry's directory of small files is not event-loop work.
 OPS_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="op")
 
 
@@ -606,15 +528,11 @@ class Session:
         self._overflow_logged = 0.0
 
     # -- inbound mic stream ------------------------------------------------
-    # `on_audio` (receive loop) only ever ENQUEUES here; `mic_pump` is the
-    # only thing that touches the segmenter's state machine. Anything that
-    # ends, resets or otherwise punctuates the audio must therefore travel
-    # in this same queue rather than reaching across into the segmenter:
-    # otherwise it is applied to whatever state the pump happens to have
-    # reached, which under any pump lag at all is not the state the user's
-    # audio implies. A push-to-talk release taking that short cut read
-    # `in_speech` before the speech had been fed and dropped the entire
-    # utterance with no error, no log and no transcript.
+    # `on_audio` (receive loop) only ENQUEUES; `mic_pump` alone drives the
+    # segmenter. Anything that ends or resets a segment must travel in this
+    # same queue, or it is applied to whatever state a lagging pump has
+    # reached (a PTT release would read `in_speech` before the speech was
+    # fed and silently drop the utterance).
 
     def queue_mic(self, item):
         """Append an audio frame (bytes) or a control marker (str)."""
@@ -632,11 +550,9 @@ class Session:
     def _drop_oldest_frame(self):
         """Free one slot by discarding the oldest *audio* frame.
 
-        Markers are stepped over rather than discarded: a dropped release
-        marker leaves the segment it was meant to close open forever, which
-        is precisely the silent-loss failure this ordering exists to remove.
-        Popping the whole queue and re-pushing all but the sacrificed frame
-        is a full rotation, so the surviving order is unchanged."""
+        Markers are kept: a dropped release marker would leave its segment
+        open forever. Popping and re-pushing the whole queue is a full
+        rotation, so the surviving order is unchanged."""
         dropped = False
         for _ in range(self.audio_in.qsize()):
             try:
@@ -651,10 +567,8 @@ class Session:
         return dropped
 
     # -- outbound ---------------------------------------------------------
-    # Everything the server sends goes through a queue drained by one writer
-    # task per session: a WebSocket has a single send channel, and having
-    # the TTS pump, the reaper and the command tasks all call send()
-    # concurrently is how you get interleaved frames.
+    # One writer task per session drains this queue: a WebSocket has a
+    # single send channel, and concurrent send() calls interleave frames.
 
     def send(self, obj):
         self._put(json.dumps(obj))
@@ -712,11 +626,9 @@ class Session:
 class SnacCall:
     """One in-flight utterance against the SNAC daemon.
 
-    `abort()` is called from the event loop while a worker thread sits in a
-    blocking recv: shutting the socket down is what actually stops the
-    daemon's stream. Merely dropping the frames on the floor would leave the
-    daemon generating (and holding the GPU) for the rest of the sentence,
-    and the next utterance would queue behind it."""
+    `abort()` runs on the event loop while a worker thread blocks in recv.
+    Shutting the socket down is what stops the daemon; merely dropping
+    frames would leave it generating, with the next utterance behind it."""
 
     def __init__(self):
         self.sock = None
@@ -748,12 +660,7 @@ class Hub:
         self.agents_digest = None    # its content hash, minus the timestamp
         self.agents_wake = None      # asyncio.Event, created in lifespan
         self.presence_task = None    # pending presence_clear during the linger
-        # No confirm store here any more. Row confirmations used to live in
-        # `self.agent_confirms`, in memory, which lost every armed one on a
-        # restart and forced `Ctx.confirmed` to exist so the op layer would
-        # not gate a second time. Phase 3 moved them to ignis_ops' on-disk
-        # store: one derivation, one expiry check, one place a token is
-        # consumed, and the CLI and the server now agree about what is armed.
+        # Armed confirmations live in ignis_ops' on-disk store, not here.
         self.loop = None
 
     # -- membership -------------------------------------------------------
@@ -769,10 +676,9 @@ class Hub:
         first = not self.sessions
         self.sessions[sess.id] = sess
         self.order.append(sess.id)
-        # Before presence_set, and unconditionally: a tab arriving during the
-        # linger window finds the flag already up, so `first` is True but
-        # there is nothing to set — the thing that actually needs doing is
-        # calling off the teardown that is still scheduled.
+        # Unconditionally, before presence_set: a tab arriving during the
+        # linger finds the flag still up, and the scheduled teardown must be
+        # called off.
         if _cancel_presence_clear():
             log("presence: hold cancelled — a page came back")
         if first:
@@ -787,12 +693,8 @@ class Hub:
             self.order.remove(sess.id)
         log("session %s gone (%d open)" % (sess.id, len(self.sessions)))
         if not self.sessions:
-            # Presence goes down after PRESENCE_LINGER_S, not now: a refresh
-            # or a wifi blink is indistinguishable from leaving at this exact
-            # moment, and being wrong costs spoken words that are never
-            # recovered. The GPU below is the opposite trade and stays
-            # immediate. If the loop is gone (shutdown), clear synchronously
-            # — there will be no later.
+            # Clear presence after PRESENCE_LINGER_S, not now (a refresh
+            # looks like leaving). Synchronously if the loop is gone.
             if self.loop is not None and PRESENCE_LINGER_S > 0:
                 _cancel_presence_clear()
                 self.presence_task = self.loop.create_task(
@@ -801,12 +703,9 @@ class Hub:
                     % PRESENCE_LINGER_S)
             else:
                 presence_clear()
-            # Nothing can hear us and nothing will ask us anything, so the
-            # ~14 GB of resident models are pure occupancy. Hand the card
-            # back at once (akhil chose this over an idle grace period);
-            # everything re-warms on demand. Fire-and-forget — the teardown
-            # runs in GPU_POOL and re-checks the session count before it
-            # acts, so a tab that reconnects meanwhile cancels it.
+            # Free the ~14 GB of resident models now; they re-warm on
+            # demand. The teardown re-checks the session count before acting,
+            # so a reconnect meanwhile cancels it.
             release_gpu_soon()
 
     # -- fan-out ----------------------------------------------------------
@@ -834,9 +733,8 @@ def _stt_request(path, source="web"):
     s.settimeout(120)
     s.connect(STT_SOCK)
     try:
-        # vad:false — our segments are already VAD-bounded with a 512 ms
-        # preroll; whisper's internal VAD re-trim ate soft speech onsets
-        # ("misses the start of what I say", 2026-07-18).
+        # vad:false: segments are already VAD-bounded with a 512 ms preroll,
+        # and whisper's own VAD re-trim clips soft speech onsets.
         sock_send_json(s, {"cmd": "transcribe", "path": path,
                            "source": source, "vad": False})
         return sock_recv_json(s)
@@ -857,8 +755,7 @@ def _transcribe_blocking(samples):
         try:
             resp = _stt_request(path)
         except OSError:
-            # Daemon not up — the wrapper knows how to start it (and, being
-            # a transcribe call itself, warms the model on the way).
+            # Daemon not up: the wrapper starts it and warms the model.
             log("STT daemon down, starting it via the transcribe wrapper")
             subprocess.run([os.path.join(REPO, "transcribe"), path],
                            capture_output=True, timeout=300)
@@ -933,7 +830,7 @@ def _ensure_snac_blocking(timeout=90):
 
 def _snac_stream(call, text, queue, loop):
     """Runs in SNAC_POOL. Pushes raw PCM16@24k chunks onto `queue`, then a
-    None sentinel. Same exchange as `orpheus/speak.py:772` — only the sink
+    None sentinel. Same exchange as `orpheus/speak.py`'s client — only the sink
     differs."""
     def emit(item):
         loop.call_soon_threadsafe(queue.put_nowait, item)
@@ -971,8 +868,8 @@ def _snac_stream(call, text, queue, loop):
 
 
 def _ctl_handle(text, conf=None, sig=None):
-    """Runs in CTL_POOL. NEVER call this on the event loop — see headline
-    note 1: this child speaks by POSTing back to /speak on this server."""
+    """Runs in CTL_POOL. NEVER call this on the event loop (module docstring
+    rule 1): this child speaks by POSTing back to /speak on this server."""
     env = os.environ.copy()
     env["IGNIS_WEB"] = "1"
     if conf is not None:
@@ -990,9 +887,8 @@ def _ctl_handle(text, conf=None, sig=None):
         err = (p.stderr or b"").decode(errors="replace").strip()
         verdict = None
         if err:
-            # Pull the verdict line out before logging the rest: it is a
-            # protocol message, not a diagnostic, and mixing the two would
-            # put it in front of the user twice.
+            # Strip the verdict line before logging: it is protocol, not a
+            # diagnostic.
             keep = []
             for ln in err.splitlines():
                 if ln.startswith(VERDICT_PREFIX):
@@ -1028,8 +924,8 @@ class Utterance:
         self.queued_at = time.time()
 
     def expired(self):
-        # The --ttl semantics agentspeak had on the flock: acks are only
-        # worth hearing NOW. One landing 90s late is worse than silence. Real replies never set a TTL.
+        # agentspeak's --ttl: an ack is only worth hearing now; a late one is
+        # worse than silence. Real replies never set a TTL.
         return bool(self.ttl) and (time.time() - self.queued_at) > self.ttl
 
 
@@ -1063,20 +959,11 @@ async def speak_one(utt):
             pcm = await queue.get()
             if pcm is None or call.cancelled:
                 break
-            # Forward in SPEAK_SLICE_S slices rather than passing the SNAC
-            # chunk straight through, and pace BEFORE each send rather than
-            # after. Both halves are needed to hold the client's ring buffer
-            # at the lead: the daemon's chunk is up to ~850 ms of audio, so
-            # a loop that can only pace between chunks hands the page most
-            # of a second in one go, and sleeping afterwards means the slice
-            # has already landed. What is in that buffer when the user
-            # interrupts is speech they must now un-hear (docs §3, §7).
-            #
-            # Time-to-first-audio is untouched: nothing is ever held back
-            # while the lead is under target, so the deliberately small
-            # first chunk from orpheus/speak.py's ChunkDecoder
-            # (ORPHEUS_FIRST_FRAMES=3) still starts leaving as soon as it
-            # arrives.
+            # Forward in SPEAK_SLICE_S slices and pace BEFORE each send, so
+            # the client's buffer holds at SPEAK_LEAD_S: whatever is buffered
+            # when the user interrupts must be un-heard (docs §3, §7).
+            # Nothing is held back under the lead, so time-to-first-audio is
+            # unchanged.
             done = False
             for i in range(0, len(pcm), SPEAK_SLICE_BYTES):
                 if call.cancelled:
@@ -1101,14 +988,11 @@ async def speak_one(utt):
         call.abort()
         raise
     finally:
-        # NOTHING in here may await. This block runs while a CancelledError
-        # is propagating (barge-in cancels this task), and any await would
-        # re-raise it immediately and skip the rest — leaving `speaking`
-        # stuck true and a duck leaked at 30% forever, which is precisely
-        # the failure class the duck refcount was already burned by.
+        # NOTHING in here may await: this runs while a barge-in
+        # CancelledError propagates, and an await would re-raise it and skip
+        # the rest, leaving `speaking` stuck true and the duck leaked.
         completed = not call.cancelled
-        # Idempotent, and the thing that actually stops the daemon
-        # generating if we bailed out early (no session left, error).
+        # Idempotent; stops the daemon if we bailed out early.
         call.abort()
         hub.snac = None
         hub.speaking = False
@@ -1116,19 +1000,14 @@ async def speak_one(utt):
         if completed:
             hub.broadcast({"t": "audio_end"})
         hub.state()
-        # No join on the reader thread: SNAC_POOL has exactly one worker, so
-        # the next utterance's thread cannot start until this one returns —
-        # and it returns at once because abort() shut the socket down. That
-        # single worker IS the serialisation the single-threaded SNAC daemon
-        # requires (it serves one `speak` per connection and breaks its loop
-        # afterwards, orpheus/speak.py:589-591).
+        # No join on the reader thread: SNAC_POOL's single worker is the
+        # serialisation the SNAC daemon requires (module docstring rule 3),
+        # and the thread returns at once because abort() shut the socket.
 
 
 async def speech_worker():
-    """The queue that replaces `agentspeak`'s flock. One utterance at a time,
-    in order, with the same TTL drop — but without the fd-inheritance leak,
-    the 28 unexplained lock timeouts or the stall detector, none of which can
-    exist when one process owns playback."""
+    """Replaces `agentspeak`'s flock: one utterance at a time, in order, with
+    the same TTL drop, owned by one process."""
     while True:
         utt = await hub.speech_q.get()
         try:
@@ -1190,12 +1069,9 @@ def enqueue_speech(text, ttl=None, source="web"):
         log("speak: dropped (empty text, %s)" % source)
         return False, "empty"
     if not hub.sessions:
-        # docs/web-protocol.md §6 and §8: with no tab open an announcement is
-        # DROPPED, deliberately — reminders and job completions included.
-        # akhil re-confirmed that policy on 2026-08-07 over queue-and-replay.
-        # It must never be a SILENT drop, though: a lost reminder with no
-        # trace is indistinguishable from a broken pipeline, and this log
-        # line is the only place it is recoverable from.
+        # No tab open: announcements are DROPPED by design, reminders and
+        # job completions included (docs/web-protocol.md §6, §8). Never
+        # silently: this log line is the only trace.
         log("speak: dropped (no page open, %s): %r" % (source, text[:80]))
         return False, "no-session"
     if len(text) > SPEAK_TEXT_MAX:
@@ -1212,32 +1088,20 @@ def enqueue_speech(text, ttl=None, source="web"):
 # --------------------------------------------------------------- command path
 
 def pending_cards():
-    """The armed confirmations a PAGE must click, newest first.
+    """The armed confirmations a PAGE must click, newest first. Runs off the
+    event loop (it lists a directory of JSON files).
 
-    Runs OFF the event loop: it lists a directory of small JSON files on an
-    ntfs3 disk.
-
-    Records armed by the ui are deliberately absent. A control that armed its
-    own confirmation asks in place and redeems from there
-    (docs/web-protocol.md §3.4); putting a card up for it as well would give
-    one single-use token two buttons, and the second one would always lose.
-    What is left is exactly what this surface is for: a confirmation armed by
-    VOICE or by the CLI, in another process, that only a click can execute.
-
-    Until Phase 3b this read a `pending.json` singleton and re-derived its
-    token by hand, in a derivation that had to be kept in step with
-    `ignis-ctl.py:pending_token()` by a test written for the purpose
-    (docs/command-protocol.md §6, drift #24). There is one store now and the
-    record carries its own id."""
+    Records armed by the ui are skipped: that control asks in place and
+    redeems from there (docs/web-protocol.md §3.4), and a card too would give
+    one single-use token two buttons. What remains is confirmations armed by
+    voice or the CLI, which only a click can execute."""
     cards = []
     for rec in ignis_ops.pending_records():
         if rec.get("armed_by") == "ui":
             continue
         cards.append({"id": rec.get("id"), "op": rec.get("op"),
-                      # Echoed back verbatim by the redeem, because the token
-                      # is derived from them: the page re-sends the op with
-                      # these args and this id, which is the only route that
-                      # reaches a body with `captured` (§3.3).
+                      # Echoed back verbatim on redeem: the token is
+                      # derived from them (§3.3).
                       "args": rec.get("args") or {},
                       "kind": "undo" if rec.get("op") == "job.undo"
                               else "elevation",
@@ -1250,11 +1114,8 @@ def pending_cards():
 def announce_pending(cards):
     """Broadcast the pending SET when it changes. Event-loop thread only.
 
-    A set rather than one card at a time, and change-gated exactly like the
-    agent overview. The page renders what it is given, so a redeemed or lapsed
-    confirmation disappears without the protocol needing a second message type
-    meaning "that one is gone" — which is what the old singleton lacked, and
-    why a stale Confirm button could sit on screen looking live."""
+    Sending the whole set (change-gated, like the agent overview) means a
+    redeemed or lapsed confirmation simply disappears from the page."""
     digest = json.dumps(cards, sort_keys=True)
     if digest == hub.pending_digest:
         return
@@ -1270,17 +1131,14 @@ async def refresh_pending():
 
 
 def send_pending(sess):
-    """Give one page the current set — on connect. Whatever the watcher last
-    saw, so a tab opening onto an armed elevation sees it at once rather than
-    up to a poll tick later."""
+    """Give one page the current set on connect, so an armed elevation shows
+    at once rather than a poll tick later."""
     sess.send({"t": "pending", "cards": hub.pending_last})
 
 
 # --------------------------------------------------------- agent overview
 #
-# What is running on this machine, as data. The controller answers "what is
-# everyone doing" in three spoken sentences; this is the same question asked
-# with the eyes, and it needs no wake word, no round trip and no LLM.
+# The spoken status report's facts, as data for the page.
 
 
 def wake_agents():
@@ -1299,12 +1157,9 @@ def send_agents(sess):
 async def agents_watcher():
     """Poll the registry/job dirs and broadcast the overview when it CHANGES.
 
-    Two things keep this cheap enough to run on a 4 s tick forever:
-    the snapshot is only built while at least one tab is open, and a
-    broadcast only happens when the payload differs from the last one. The
-    snapshot carries epoch timestamps rather than rendered ages precisely so
-    that "nothing changed" is a byte-for-byte fact — the page ages its own
-    rows on a local timer."""
+    Cheap on a 4 s tick: snapshots are built only while a tab is open and
+    broadcast only on change. They carry epoch timestamps (the page ages its
+    own rows), so "unchanged" is a byte-for-byte comparison."""
     while True:
         try:
             await asyncio.wait_for(hub.agents_wake.wait(), AGENTS_POLL_S)
@@ -1313,10 +1168,8 @@ async def agents_watcher():
         hub.agents_wake.clear()
         if not hub.sessions:
             continue
-        # The pending set rides the same tick. A confirmation lapses on a
-        # clock nobody sends a message about, and one armed from a terminal
-        # has nothing to wake the server; both would otherwise leave a card on
-        # screen — or off it — until the next command.
+        # The pending set rides the same tick: a lapse or a CLI-armed
+        # confirmation sends no message that would wake the server.
         try:
             cards = await hub.loop.run_in_executor(OPS_POOL, pending_cards)
         except Exception as e:
@@ -1343,52 +1196,28 @@ async def agents_watcher():
 # ------------------------------------------------- the command layer, on WS
 #
 # `{"t":"op"}` -> `{"t":"op-result"}`, docs/command-protocol.md §4.2 and
-# docs/web-protocol.md §3.3. This is the point of the whole refactor: until
-# now, clicking a row composed the English sentence "tell Locke to " and
-# shipped it back through the clarifier and the router so the server could
-# recover an integer the page already had (web/app.js:727). A click carries an
-# exact identity; this is the transport that lets it stay one.
+# docs/web-protocol.md §3.3. A click carries an exact identity straight to an
+# op; no sentence is composed for the router to re-parse.
 #
-# Three properties are load-bearing and none of them is obvious.
-#
-# 1. THE OPS RUN IN THIS PROCESS. `ignis_ops` is stdlib-only precisely so that
-#    both the controller's system python and this venv python can import it,
-#    and that is what finally makes `ctx.caller == "ui"` TRUE. Every phase
-#    until now noted that the field lied: `do_stop_id` and `do_focus_id` pass
-#    "cli" even when the board pressed them, because the board reached them by
-#    spawning the controller (docs/command-protocol.md §2.4). It is also two
-#    process spawns and ~120 ms saved per click.
-#
-# 2. NOTHING BLOCKS THE EVENT LOOP. Ops shell out (agent-registry.sh, git,
-#    systemd-run, hush.sh, the `voicemode` script) and ops write files; see
-#    headline note 1 for what awaiting a child on the loop thread costs here.
-#    Every op goes to OPS_POOL, reads included.
-#
-# 3. A MUTATING OP TAKES `cmd_lock`, A READ-ONLY ONE DOES NOT. Row actions
-#    took no lock at all until Phase 3 (drift #21), so a stop could execute
-#    while a dispatch was still being routed by the model. A read that took
-#    the lock would be worse in the other direction: the board's refresh would
-#    queue behind a four-second LLM call.
+# 1. OPS RUN IN THIS PROCESS (ignis_ops is stdlib-only), so `ctx.caller` is
+#    truly "ui" (docs/command-protocol.md §2.4) and no process is spawned.
+# 2. NOTHING BLOCKS THE EVENT LOOP. Ops shell out and write files, so every
+#    op, reads included, goes to OPS_POOL (module docstring rule 1).
+# 3. A MUTATING OP TAKES `cmd_lock`, A READ-ONLY ONE DOES NOT: a stop must
+#    not run while a dispatch is still being routed, and a board refresh must
+#    not queue behind an LLM call.
 
-# Ops the BOARD gates that the op layer does not, with the TTL the row uses.
+# Ops the BOARD gates that the op layer does not, with the row's TTL.
 #
-# `job.stop` is `confirm="none"` in the registry and that is not a regression
-# against docs/web-protocol.md §3.2 — the gate is a UI property ("the row
-# leaves the board either way"), and making it an op-level token would mean a
-# spoken "stop task three" also needed a click. So the op holds the weaker
-# class and the transport arms explicitly (docs/command-protocol.md §2.9).
-#
-# It arms a REAL record in ignis_ops' store — same derivation, same file, same
-# single-use and mismatch rules — never a private one. `hub.agent_confirms`
-# was that private one and it is gone: it lost every armed confirmation on a
-# server restart, and it was the reason `Ctx.confirmed` had to exist.
+# `job.stop` is `confirm="none"` in the registry so a spoken "stop task three"
+# needs no click; the board's gate is a UI property (docs/web-protocol.md
+# §3.2, docs/command-protocol.md §2.9). It still arms a real record in
+# ignis_ops' store, with the same derivation and single-use rules.
 UI_CONFIRM_OPS = {"job.stop": 20}
 
-# `rid` correlates a result with its request and is REQUIRED on `{"t":"op"}`:
-# with twenty ops and a page that can fire several, a result has to say which
-# request it answers (docs/command-protocol.md §4.2). The alias below has no
-# rid at all, so it needs a value meaning "answer nobody" that is not a legal
-# rid — and JSON null IS a legal rid, hence a sentinel object.
+# `rid` correlates a result with its request and is REQUIRED on `{"t":"op"}`
+# (docs/command-protocol.md §4.2). _NO_RID means "answer nobody"; a sentinel
+# object because JSON null is a legal rid.
 _NO_RID = object()
 RID_MAX = 64
 
@@ -1401,37 +1230,26 @@ def _op_blocking(name, args, confirm, caller="ui"):
     ctx = ignis_ops.Ctx(caller=caller, logger=log)
     spec = ignis_ops.REGISTRY.get(name)
     if spec is None or not (confirm or name in UI_CONFIRM_OPS):
-        # The ordinary route, and the one that matters: redeeming is
-        # RE-EXECUTING the op with its token. `execute(op, args, confirm=id)`
-        # is the only branch that hands a body the record's `captured` blob,
-        # and `captured` is the only thing that lets job.dispatch/job.send
-        # write perm:"full" (docs/command-protocol.md §5.4). A redeem route
-        # that called `confirm.redeem` here instead would silently downgrade
-        # every elevation the board ever granted — that exact bug has shipped
-        # once already.
+        # The ordinary route. Redeeming means RE-EXECUTING the op with its
+        # token: only `execute(op, args, confirm=id)` hands the body the
+        # record's `captured` blob, which job.dispatch/job.send need to write
+        # perm:"full" (docs/command-protocol.md §5.4). Calling
+        # `confirm.redeem` here instead would silently downgrade elevations.
         return ignis_ops.execute(name, args, ctx, confirm=confirm)
-    # Bind BEFORE arming or checking, so the dict a token is derived from on
-    # the first click is the same dict it is checked against on the second — a
-    # page that sent {"job_id": "42"} once and {"job_id": 42} the next time
-    # would otherwise arm a token it could never redeem.
+    # Bind BEFORE arming or checking, so a token is derived from and checked
+    # against the same coerced args ("42" and 42 must not differ).
     bound = ignis_ops.coerce_args(name, args)
     if isinstance(bound, ignis_ops.Err):
         return ignis_ops.envelope(name, bound)
     if spec.confirm_class(bound) != "none":
-        # The op layer gates THIS invocation itself, so arming and redeeming
-        # are execute()'s and nothing here may add a second gate.
-        # Double-gating is precisely the problem `Ctx.confirmed` was invented
-        # to paper over, and it is not coming back.
+        # The op gates this invocation itself: arming and redeeming belong
+        # to execute(). Never add a second gate here.
         return ignis_ops.execute(name, bound, ctx, confirm=confirm)
     if name not in UI_CONFIRM_OPS:
-        # A token was supplied for an op that is gated by nobody. Executing it
-        # and ignoring the token is what `execute()` does — right for the CLI,
-        # where `--confirm` on an ungated op is a typo — but wrong on a wire
-        # where the sender believes it is redeeming something. It grants
-        # nothing either way (the op was already reachable without a token),
-        # so this is about the answer being true rather than about privilege:
-        # the token named a different op, and that is a mismatch. Refused
-        # without consuming, so the record it really named stays armed.
+        # A token for an op nobody gates. execute() would ignore it (right
+        # for a CLI typo), but on the wire the sender thinks it is redeeming
+        # something, so answer truthfully: mismatch. Not consumed, so the
+        # record it really named stays armed.
         return ignis_ops.envelope(name, ignis_ops.Err(
             "mismatch", "that confirmation was for something else",
             id=confirm, armed_for=None))
@@ -1449,9 +1267,8 @@ def _op_blocking(name, args, confirm, caller="ui"):
         {"confirm": block})
 
 
-# The four refusals that mean "the confirmation gate stopped this", as
-# opposed to "the op ran and said no". Nothing happened on any of them: no
-# state changed, so no other tab needs telling and the board has not moved.
+# Refusals meaning "the confirmation gate stopped this", not "the op ran and
+# said no". No state changed, so no other tab needs telling.
 GATE_CODES = ("needs_confirm", "mismatch", "expired", "nothing_pending")
 
 
@@ -1460,11 +1277,10 @@ def op_gated(env):
 
 
 def _op_log_line(env):
-    """The line other tabs see in their log when the board moved under them.
+    """The terse line other tabs log when the board moved under them.
 
-    Deliberately terse and deliberately not a phrase layer: an op returns
-    facts and Phase 4 is what turns them into sentences. Composed from
-    `error.code`, never from `error.message` (docs/command-protocol.md §1.2)."""
+    Built from `error.code`, never `error.message`
+    (docs/command-protocol.md §1.2)."""
     if env["ok"]:
         return "%s done." % env["op"]
     return "%s refused (%s)." % (env["op"], env["error"]["code"])
@@ -1474,14 +1290,11 @@ async def run_op(sess, rid, name, args, confirm, announce=_op_log_line):
     """One op, end to end: execute off the loop, answer the requester, tell
     the other tabs, wake the board.
 
-    `announce` renders the broadcast line, or returns None for "say nothing".
-    The row-action alias passes its own so the sentences the page has always
-    shown do not change; everything else gets the terse default."""
+    `announce` renders the broadcast line, or returns None for silence."""
     spec = ignis_ops.REGISTRY.get(name)
     mutates = bool(spec is not None and spec.mutates)
     if mutates:
-        # Shared with run_command: a stop must not execute while a dispatch
-        # is still being routed. Read-only ops stay outside it.
+        # Shared with run_command (rule 3 above).
         async with hub.cmd_lock:
             env = await hub.loop.run_in_executor(OPS_POOL, _op_blocking,
                                                  name, args, confirm)
@@ -1496,14 +1309,11 @@ async def run_op(sess, rid, name, args, confirm, announce=_op_log_line):
         line = announce(env) if announce else None
         if line:
             hub.broadcast({"t": "log", "level": "info", "msg": line})
-        # The board is stale by definition now — this is the one moment we
-        # KNOW it changed, so do not make the user wait out the poll tick.
+        # The board is known to have changed; don't wait for the poll tick.
         wake_agents()
     if confirm or env.get("confirm"):
-        # A token was redeemed, or refused, or a fresh one was armed: the
-        # pending set has moved and the OTHER tabs need telling, because the
-        # one that clicked already knows from its own op-result. Cheap, and
-        # only on the confirmation path.
+        # A token was redeemed, refused or newly armed: tell the OTHER tabs
+        # (the requester already has its op-result).
         await refresh_pending()
     return env
 
@@ -1511,59 +1321,28 @@ async def run_op(sess, rid, name, args, confirm, announce=_op_log_line):
 
 # ------------------------------------------------------- row actions
 #
-# The board became a control surface on 2026-08-07: until then the only thing
-# a row could do was pre-fill the composer with "tell the claude session in
-# X to ", and marking a session private was possible ONLY from inside that
-# session — which is exactly when you are least likely to think of it.
+# Row actions are plain `{"t":"op"}` messages with exact arguments; there is
+# no separate transport. Two rules hold, enforced in ignis_ops:
 #
-# THERE IS NO CODE LEFT HERE, and that is the finished shape. Until Phase 5 a
-# `{"t":"agent-op"}` message named one of five actions by nickname, a table
-# translated `(kind, id)` into an op's typed arguments, and two hand-copied
-# phrasers rendered the outcome — a second, narrower transport bolted onto the
-# side of `{"t":"op"}`. The page has sent ops with exact arguments since
-# Phase 3b, so the alias, its table (`AGENT_OPS`), its translator
-# (`_agent_op_args`), its phrasers (`_phrase_job_op`/`_phrase_session_op`, the
-# hand copy of the controller's `phrase_stop`/`do_focus_id`) and the
-# `{"t":"agent-confirm"}` message went together. Nothing was moved: every rule
-# they carried already had a stronger home, which is the only reason deleting
-# them was safe.
+# 1. A CLICK CARRIES AN EXACT IDENTITY: `job_id` is an integer and `session`
+#    a `{kind, id}` pair, coerced for every transport. Fuzzy resolvers are
+#    for speech; a button must never guess.
+# 2. THE DESTRUCTIVE DIRECTION IS CONFIRMED, bound to the op AND its
+#    arguments (`UI_CONFIRM_OPS` above, or the registry's `confirm=`), so a
+#    token for "stop task 7" cannot execute anything else.
 #
-# Two rules shaped them and both survive, one layer down:
-#
-# 1. A CLICK CARRIES AN EXACT IDENTITY. Not enforced by a translation table
-#    any more but by the argument types themselves — `job_id` is an integer
-#    and `session` is a `{kind, id}` pair, coerced in `ignis_ops` for every
-#    transport, and a job is refused as a session there (drift #23, and it is
-#    what `_agent_op_args` used to check by hand). The fuzzy resolvers exist
-#    to interpret speech and deliberately guess; a button has nothing to guess
-#    about, and a guess here means stopping the wrong task.
-# 2. THE DESTRUCTIVE DIRECTION IS CONFIRMED, and the confirmation is bound to
-#    the op AND its arguments — `UI_CONFIRM_OPS` above for the gates the board
-#    adds, the registry's `confirm=` for the ops that gate themselves. A token
-#    issued for "stop task 7" cannot execute "private off on session X"; that
-#    binding, not the timing, is what makes a second click safe on a board
-#    that redraws itself every four seconds.
-#
-# There is deliberately no per-row staleness token. The obvious design — hash
-# each row's identity and `updated` into the snapshot, refuse on mismatch —
-# refuses far more often than it protects: a running session's `updated`
-# changes every turn, so "make this private" would fail precisely on the
-# sessions most worth marking. The click handler closes over the row's own
-# data, so a redraw cannot retarget it, and every op is either idempotent
-# (private, focus) or self-healing (dismiss: the session's next hook writes
-# the record straight back).
+# No per-row staleness token, on purpose: a running session's `updated`
+# changes every turn, so it would refuse on exactly the sessions most worth
+# acting on. The click handler closes over its row's data, and every op is
+# idempotent (private, focus) or self-healing (dismiss).
 
 
 async def run_command(text, conf=None, sig=None, source="stt"):
     """Transcript -> controller -> reply. The controller speaks its own reply
     through agentspeak -> _speak_raw -> POST /speak on this server, so this
     function only surfaces the text for the page's log."""
-    # Outside the lock: what was heard should appear in the page the instant
-    # it is known, even if a previous command is still with the controller.
-    # The id is what lets the verdict below land on THIS line rather than on
-    # whichever line happens to be last — the same correlation the op
-    # transport does with `rid`, and for the same reason: two utterances can
-    # be in flight, and marking the wrong one is worse than marking none.
+    # Outside the lock, so what was heard shows at once. The id lets the
+    # verdict land on THIS line: two utterances can be in flight.
     hub.transcript_seq += 1
     tid = "h%d" % hub.transcript_seq
     hub.broadcast({"t": "transcript", "id": tid, "text": text, "conf": conf,
@@ -1581,15 +1360,9 @@ async def run_command(text, conf=None, sig=None, source="stt"):
             hub.broadcast({"t": "reply", "text": reply, "final": True})
             hub.broadcast({"t": "verdict", "id": tid, "verdict": "answered"})
         else:
-            # Empty stdout is DELIBERATE silence, not an error — three gates
-            # in handle() return "" on purpose. Which one, though, is
-            # something only the controller knows, so it says so on stderr
-            # and we pass it through unaltered. Guessing here (by re-running
-            # the noise heuristic against the same text) would be a second
-            # copy of the gate, which is the drift ignis_noise.py exists to
-            # prevent; and an unattributed "no reply" is what let two
-            # discarded hallucinations sit in the page looking like speech
-            # Ignis had heard (akhil, 2026-08-08).
+            # Empty stdout is DELIBERATE silence from a gate in handle().
+            # Pass the controller's stderr verdict through so a discarded
+            # transcript is never shown as heard; never re-run ignis_noise.
             kind, _, detail = (verdict or "silent").partition(" ")
             hub.broadcast({"t": "verdict", "id": tid, "verdict": kind,
                            "detail": detail.strip()})
@@ -1597,13 +1370,9 @@ async def run_command(text, conf=None, sig=None, source="stt"):
                            "msg": "no reply — %s%s" % (
                                kind, (": " + detail.strip()) if detail.strip()
                                else "")})
-        # A spoken or typed command is the one thing that arms a
-        # confirmation only a CLICK can execute, so this is the moment the
-        # pending set most often changes.
+        # Commands arm the confirmations only a click can execute.
         await refresh_pending()
-        # A command is the most likely reason the board changed (dispatch,
-        # stop, relay), and waiting out the poll tick to show it would make
-        # the panel look slower than the reply that just arrived.
+        # ...and are the likeliest reason the board changed.
         wake_agents()
         return reply
 
@@ -1626,10 +1395,8 @@ async def on_segment(samples, duration):
                               % duration})
         return
     log("heard (%.1fs, conf %s): %r" % (duration, conf, text[:100]))
-    # No wake-word handling and no noise gate here on purpose: ignis-ctl's
-    # handle() already runs the shared ignis_noise heuristic on everything
-    # (it covers the hotkey/CLI entry points too), and a second copy of
-    # WAKE_RE is exactly the drift ignis_noise.py's docstring warns about.
+    # No wake-word or noise gate here: ignis-ctl's handle() runs the shared
+    # ignis_noise heuristic for every entry point. Don't copy it.
     await run_command(text, conf, sig, source="stt")
 
 
@@ -1642,17 +1409,13 @@ def _feed(seg, chunk):
 async def mic_pump(sess):
     """Drain this session's mic frames into the segmenter and act on events.
 
-    The VAD runs in its own single thread: silero on 8x512 samples is fast,
-    but 31 inferences a second on the event loop would add jitter to
-    everything else (and the pacing of outgoing TTS is measured in tens of
-    milliseconds).
+    The VAD runs in its own thread: ~31 silero inferences a second on the
+    event loop would jitter the TTS pacing.
 
-    This task is the SOLE driver of the segmenter's state machine — feed,
-    reset and the push-to-talk flush all happen here, in queue order. The
-    receive loop hands work over as markers on `audio_in` (see
-    Session.queue_mic) instead of calling into the segmenter itself, which
-    is what makes a release land after exactly the frames that preceded it
-    no matter how far behind this task has fallen."""
+    This task is the SOLE driver of the segmenter (feed, reset, PTT flush),
+    in queue order. The receive loop hands over control as markers on
+    `audio_in` (see Session.queue_mic), so a release lands after exactly the
+    frames that preceded it however far behind this task is."""
     while True:
         frame = await sess.audio_in.get()
         if isinstance(frame, str):
@@ -1685,18 +1448,13 @@ async def mic_pump(sess):
 async def flush_ptt(sess):
     """Push-to-talk release: close whatever segment is open.
 
-    The segmenter has no explicit "end of turn" — it closes on silence. So
-    feed it silence, exactly as the mic would have, and let the unchanged
-    state machine (including the min-segment retry) decide. This keeps the
-    tuned constants honest instead of adding a second code path.
+    The segmenter closes on silence, so feed it silence and let the
+    unchanged state machine (min-segment retry included) decide; no second
+    code path.
 
-    Called ONLY from `mic_pump`, when the release marker `on_text` queued
-    comes round. Both halves of that matter: the `in_speech` test below is
-    only meaningful once every frame the user sent before releasing has been
-    fed, and this silence is only end-of-turn silence if it cannot overtake
-    speech still sitting in `audio_in`. Reaching in from the receive loop
-    broke both — it dropped whole utterances when the pump was behind, and
-    reordered their tails when it was not."""
+    Called ONLY from `mic_pump` when the release marker comes round: the
+    `in_speech` test is only meaningful once every earlier frame is fed, and
+    this silence must not overtake speech still queued in `audio_in`."""
     if sess.seg is None or not sess.seg.in_speech:
         return
     silence = np.zeros(CHUNK, dtype=np.int16)
@@ -1725,16 +1483,15 @@ async def ensure_vad():
 
 async def make_segmenter(sess):
     vad = await ensure_vad()
-    # CMD_SIL_MS=1400: 900 ms cut users off mid-thought (akhil, 2026-07-18).
+    # 1400 ms of silence ends a segment; 900 ms cut users off mid-thought.
     sess.seg = Segmenter(sil_ms=1400, max_s=25.0, vad=vad)
 
 
 # ------------------------------------------------------------------ the app
 
 async def reaper():
-    """Half-open sockets are the reason the presence flag needs a watchdog:
-    a reloaded tab that never sent a close frame would otherwise keep
-    voicemode enabled forever, and every hook in the system would keep
+    """Reap sessions silent past IDLE_DEAD_S. A half-open socket would
+    otherwise hold the presence flag up forever, and every hook would keep
     talking to an empty room."""
     while True:
         await asyncio.sleep(REAP_TICK_S)
@@ -1756,8 +1513,8 @@ async def lifespan(app):
     hub.agents_wake = asyncio.Event()
     os.makedirs(SHM_DIR, mode=0o700, exist_ok=True)
     os.makedirs(VOICE, exist_ok=True)
-    # No page is open yet, by definition. Reclaim first so the log says
-    # whether the flag we are about to remove was our predecessor's corpse.
+    # No page is open yet. Reclaim first so the log shows whether the flag
+    # was left by a crashed predecessor.
     presence_reclaim()
     presence_clear()
     tasks = [asyncio.create_task(speech_worker()),
@@ -1772,8 +1529,7 @@ async def lifespan(app):
             t.cancel()
         with contextlib.suppress(Exception):
             await asyncio.gather(*tasks, return_exceptions=True)
-        # A linger in flight must not outlive the server: shutting down IS
-        # the departure the hold was waiting to rule out.
+        # Shutting down is the departure a pending linger was waiting for.
         _cancel_presence_clear()
         presence_clear()
         log("ignis-web stopped")
@@ -1840,9 +1596,13 @@ async def static_asset(asset: str):
 
 @app.post("/speak")
 async def speak(request: Request):
-    """"Make the computer talk" — token-gated, because otherwise any local
-    process (or any web page the user visits) could put words in Ignis's
-    mouth. Returns immediately: synthesis happens on the speech queue."""
+    """"Make the computer talk". Token-gated, or any local process or web
+    page could put words in Ignis's mouth. Returns before synthesis.
+
+    202 {"queued":true}, or 200 {"queued":false,"reason":...} for a
+    deliberate drop (no tab open, empty, queue full). `_speak_raw` treats
+    queued:false as a drop and falls back to local playback only when this
+    server is unreachable; never collapse the two."""
     if not token_ok(request.headers.get("x-ignis-token")):
         return JSONResponse({"error": "bad token"}, status_code=403)
     try:
@@ -1890,18 +1650,13 @@ async def ws_endpoint(ws: WebSocket):
                         "msg": "another tab took the microphone; this tab is "
                                "now an observer"})
     try:
-        # Hello BEFORE the segmenter: loading silero takes ~1.6s the first
-        # time, and the page should not sit there looking dead for it.
-        # The contract has the page send `hello` first and this is the
-        # "accepted" reply to it — but sending one on accept too costs
-        # nothing and removes the chance of a client that waits for the
-        # server's hello deadlocking against a server that waits for the
-        # client's. The second one carries the mode the client asked for.
+        # Hello BEFORE the segmenter (silero's first load takes ~1.6 s).
+        # Sent on accept as well as in reply to the client's hello, so
+        # neither side can deadlock waiting for the other's.
         send_hello(sess)
         hub.state()
-        # Whatever the watcher last saw, immediately — a tab that opens onto
-        # an unchanged board would otherwise render an empty panel until the
-        # next actual change, which could be hours.
+        # The last snapshot at once; an unchanged board would otherwise stay
+        # empty until its next change.
         send_agents(sess)
         # ...and anything armed elsewhere that is still waiting for a click.
         send_pending(sess)
@@ -1919,9 +1674,8 @@ async def ws_endpoint(ws: WebSocket):
         if "disconnect" not in repr(e).lower():
             log("session %s ended: %r" % (sess.id, e))
     finally:
-        # Synchronous first: an await here can re-raise a pending
-        # CancelledError (server shutdown) and skip everything after it,
-        # which would strand the presence flag with no page open.
+        # Synchronous first: an await can re-raise a pending CancelledError
+        # (shutdown) and skip the rest, stranding the presence flag.
         sess.closing = True
         pump.cancel()
         writer.cancel()
@@ -1962,8 +1716,7 @@ async def on_audio(sess, data: bytes):
 
 def send_hello(sess):
     sess.send({"t": "hello", "session": sess.id, "mode": sess.mode,
-               # Which STT engine the daemon is running (whisper|parakeet);
-               # the page shows it, and the two score confidence on
+               # STT engine (whisper|parakeet): the two score confidence on
                # different scales.
                "engine": os.environ.get("STT_ENGINE", "whisper")})
 
@@ -2013,16 +1766,13 @@ async def on_text(sess, raw: str):
             # `listen` bumps the epoch on every recording start.
             sess.queue_mic(MIC_RESET)
             if hub.speaking or (hub.speech_q and not hub.speech_q.empty()):
-                # Barge-in is the one thing that must NOT wait its turn in
-                # the mic queue: it is about the speakers, not the
-                # segmenter, and the user wants silence now.
+                # Barge-in skips the mic queue: it concerns the speakers,
+                # not the segmenter, and must be immediate.
                 await cancel_speech("push-to-talk pressed")
         else:
-            # End of turn. Queued, not applied here: this marker has to
-            # arrive at the segmenter behind every frame the client sent
-            # before releasing, and `mic_pump` may still be several
-            # seconds' worth of audio behind (AUDIO_Q_MAX is 6.4 s and
-            # exists because that is expected).
+            # End of turn, queued rather than applied: it must reach the
+            # segmenter behind every frame sent before the release, and
+            # `mic_pump` may be seconds behind (see AUDIO_Q_MAX).
             sess.queue_mic(MIC_PTT_RELEASE)
         hub.state()
         return
@@ -2039,33 +1789,26 @@ async def on_text(sess, raw: str):
         return
 
     if kind == "agents":
-        # The refresh button. Answers from the last snapshot at once and
-        # nudges the watcher; if that finds anything different, the fresh
-        # one follows a moment later.
+        # The refresh button: answer from the last snapshot now and nudge
+        # the watcher, which sends a fresh one if anything changed.
         send_agents(sess)
         return
 
     if kind == "ops":
-        # The capability list, generated from the registry rather than
-        # maintained in the page (docs/command-protocol.md §1.4). Filtered to
-        # what a UI caller may invoke, which is the same filter that keeps
-        # `confirm.redeem` out of the router's view — one function, not a
-        # habit spread over two components. Pure dict-building over an
-        # in-memory registry, so it is the one command-layer message that does
-        # not need a thread.
+        # The capability list, generated from the registry
+        # (docs/command-protocol.md §1.4) and filtered to what a UI caller
+        # may invoke, the same filter that hides `confirm.redeem` from the
+        # router. In-memory, so no thread needed.
         sess.send({"t": "ops", "catalog": ignis_ops.catalog("ui")})
         return
 
     if kind == "op":
-        # The command layer's WS transport. Every refusal below is an
-        # `op-result` carrying the §1.1 envelope, NOT a `{"t":"error"}`: a
-        # page that has to parse two shapes to find out what happened will
-        # eventually parse only one of them.
+        # The command layer's WS transport. Every refusal is an `op-result`
+        # with the §1.1 envelope, never `{"t":"error"}`: one shape to parse.
         rid = msg.get("rid")
         if not isinstance(rid, str) or not rid or len(rid) > RID_MAX:
-            # Answered on rid:null rather than dropped, so a page with a bug
-            # in its correlation ids finds out from the server instead of
-            # waiting for a reply that is never coming.
+            # Answered on rid:null rather than dropped, so a buggy page
+            # learns why instead of waiting forever.
             sess.send({"t": "op-result", "rid": None, "ok": False, "op": "",
                        "error": {"code": "bad_args",
                                  "message": "op needs a string rid"}})
@@ -2087,9 +1830,8 @@ async def on_text(sess, raw: str):
                                  "message": "args must be an object and "
                                             "confirm a string"}})
             return
-        # Not awaited: an op can sit on `cmd_lock` behind a command that is
-        # still with the model, and the receive loop must keep draining mic
-        # frames and heartbeats while it does.
+        # Not awaited: an op can wait on `cmd_lock` behind the model, and the
+        # receive loop must keep draining mic frames and heartbeats.
         asyncio.create_task(run_op(sess, rid, name, args, confirm))
         return
 
@@ -2119,16 +1861,15 @@ def main():
         return 0
     init_origins()
     if HOST not in ("127.0.0.1", "localhost", "::1"):
-        # Not fatal (the Tailscale phase will want it), but it must be a
-        # deliberate act: this server dispatches coding agents.
+        # Not fatal (remote access may want it), but must be deliberate:
+        # this server dispatches coding agents.
         log("WARNING: binding %s — not loopback. Token auth is the only "
             "thing between the LAN and your agents." % HOST)
 
     config = uvicorn.Config(
         app, host=HOST, port=PORT, log_level="warning",
-        # websockets (not wsproto — wsproto isn't installed) and protocol
-        # level ping/pong, the first line of defence against half-open
-        # sockets; the app-level reaper is the second.
+        # websockets (wsproto isn't installed). Protocol ping/pong is the
+        # first defence against half-open sockets; reaper() is the second.
         ws="websockets", ws_ping_interval=20.0, ws_ping_timeout=20.0,
         timeout_graceful_shutdown=5, access_log=False)
     uvicorn.Server(config).run()
