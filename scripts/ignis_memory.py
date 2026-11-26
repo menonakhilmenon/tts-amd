@@ -333,7 +333,11 @@ def _embed(texts):
     import urllib.request
     req = urllib.request.Request(
         OLLAMA_URL + "/api/embed",
-        data=json.dumps({"model": EMB_MODEL, "input": texts}).encode(),
+        # num_ctx: facts are a few hundred characters; the model's default
+        # 32k window reserves ~0.6 GB of VRAM beside the voice model for
+        # nothing (1.2 GB -> 0.6 GB resident).
+        data=json.dumps({"model": EMB_MODEL, "input": texts,
+                         "options": {"num_ctx": 1024}}).encode(),
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read())["embeddings"]
