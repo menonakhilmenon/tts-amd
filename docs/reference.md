@@ -269,8 +269,9 @@ services validate` (`--stage X`, `--from X`, `--skip X`, `--list-stages`). The p
 | `validate-ignis.sh [--quick]` | The controller end to end in a sandbox (`IGNIS_AGENTS_DIR` + `IGNIS_REGISTRY_ROOT`): routing, registry, hooks, jobs, confirmations, undo, reminders, clarify, noise gates, memory, dream, barge-in, docs naming every verb and op |
 | `validate-web.sh [--quick]` | The browser server: WebSocket transport, presence, segmentation, speech queue, barge-in, TTL (drives `web-eval.py` and `web-page-eval.js`) |
 | `bench-voice.sh` | Per-stage latency, silent and sandboxed (STT, clarify, route, ack, status, chat, recall, TTS) → `.voice/bench-history.log`. `IGNIS_REPO_DIR` benches another checkout's scripts |
-| `ignis-listen-eval.py` | Generated speech (piper) → STT → real `handle()` via `ignis_eval_driver.py`, asserting the bound op of each turn in `ignis_eval_scenarios.py`; executes nothing. `-s NAME`, `--oracle`, `--text-only`, `--repeat N`, `--voices`, `--snr`, `--gain`, `--json`, `--list`, `-v`. Add a scenario for every live misroute |
-| `ignis-speak-eval.py` | Renders through the live SNAC daemon; Whisper `small.en` judge (WER, missed vocab), loudness drift, clipping, latency. `--text` (A/B spellings for `orpheus/pronounce.py`), `--raw`, `--only short\|long`, `--repeat`, `--save`, `--curve`, `--max-wer`, `--max-drift`. Cache: `IGNIS_SPEAK_EVAL_CACHE` |
+| `ignis-listen-eval.py` | Generated speech (piper) → STT → real `handle()` via `ignis_eval_driver.py`, asserting the bound op of each turn in `ignis_eval_scenarios.py`; executes nothing. `-s NAME`, `--oracle`, `--text-only`, `--repeat N`, `--voices`, `--snr`, `--gain`, `--stt-engine whisper\|parakeet`, `--json`, `--list`, `-v`. Add a scenario for every live misroute |
+| `ignis-speak-eval.py` | Renders through the live SNAC daemon; Whisper `small.en` judge (WER, missed vocab), loudness drift, clipping, latency. `--text` (A/B spellings for `orpheus/pronounce.py`), `--raw`, `--only short\|long`, `--repeat`, `--save`, `--curve`, `--max-wer`, `--max-drift`. Cache: `IGNIS_SPEAK_EVAL_CACHE`. `IGNIS_SNAC_SOCK` judges a daemon on another socket (a candidate voice) |
+| `stt-daemon-pids.py` | PIDs of the STT daemon by exact argv; the validate suites stop a daemon only if they started it |
 | `stt-eval.py [--render] [--dir D]` | Whisper sizes on `stt-eval-sentences.txt`: WER, hotword recall, s/clip |
 | `stt-eval-engines.py [--dir D]` | Whisper vs Parakeet (± vocab fix). `IGNIS_REPO` = repo root |
 | `record-eval-set.sh` | Guided real-voice recording of the corpus into `.voice/stt-eval-real/` |
@@ -364,6 +365,9 @@ Ollama reload Qwen per call and evict the TTS model.
 | `IGNIS_WEB_PRESENCE_LINGER` | `20` | Seconds the presence flag survives the last tab closing |
 | `IGNIS_WEB_RELEASE_GPU` | `1` | Unload Ollama models and stop SNAC when the last tab closes; `0` keeps them resident |
 | `IGNIS_WEB_WARM` | `1` | Warm Qwen when the first tab connects; `0` disables |
+| `IGNIS_TTS_ENGINE` | `orpheus` | Voice daemon behind `orpheus/.snac.sock`: `orpheus` (Ollama `ignis-orpheus` + SNAC) or `qwen3tts` (`orpheus/qtts.py`, opt-in; `./install.sh --stage qtts`). Read by ignis-web (replaces a daemon of the other engine on next use) and `_speak_raw`; set it in the ignis-web unit (`systemctl --user edit ignis-web`) and restart it |
+| `QTTS_MODEL` | `orpheus/ignis-qtts` | qtts.py: fine-tuned custom-voice checkpoint; if absent, Base model cloning `QTTS_REF` (`orpheus/qtts-ref.wav` + `.txt`) |
+| `QTTS_SCHED` | `3,4,6,8` | qtts.py: streaming chunk sizes in 80 ms frames, last repeats |
 | `IGNIS_WEB_AGENTS_POLL` | `4` | Board poll interval while a tab is open |
 | `IGNIS_WEB_SINK` | `1` | Read by `_speak_raw`: `0` always uses local `paplay` |
 | `IGNIS_WEB_BASE` | `http://127.0.0.1:8787` | Read by `_speak_raw`: sink target (tests) |

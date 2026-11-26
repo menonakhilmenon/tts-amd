@@ -113,7 +113,10 @@ if [ "${IGNIS_WEB_SINK:-1}" != "0" ]; then
 fi
 # --- end web sink; fall through to the local-speaker path unchanged ---
 
-if ! curl -sf "http://localhost:8000/api/tags" >/dev/null 2>&1; then
+# IGNIS_TTS_ENGINE=qwen3tts: the voice is orpheus/qtts.py on the same socket
+# and protocol, run on the host (.venv's ROCm torch); it needs no Ollama.
+ENGINE="${IGNIS_TTS_ENGINE:-orpheus}"
+if [ "$ENGINE" != qwen3tts ] && ! curl -sf "http://localhost:8000/api/tags" >/dev/null 2>&1; then
     echo "Ollama not running, starting it..."
     "${REPO_DIR}/scripts/ollama.sh" start-ollama
 fi
@@ -123,10 +126,16 @@ ensure_daemon() {
         return 0
     fi
 
-    echo "Starting SNAC daemon..."
-    nohup "${REPO_DIR}/scripts/dbox.sh" run "${PYTHON} ${SPEAK_PY} serve" \
-        > "${REPO_DIR}/orpheus/.snac-daemon.log" 2>&1 &
-    for i in $(seq 1 60); do
+    if [ "$ENGINE" = qwen3tts ]; then
+        echo "Starting Qwen3-TTS voice daemon..."
+        env -u HSA_OVERRIDE_GFX_VERSION setsid -f "$PYTHON" "${REPO_DIR}/orpheus/qtts.py" serve \
+            >> "${REPO_DIR}/orpheus/.snac-daemon.log" 2>&1 < /dev/null
+    else
+        echo "Starting SNAC daemon..."
+        nohup "${REPO_DIR}/scripts/dbox.sh" run "${PYTHON} ${SPEAK_PY} serve" \
+            > "${REPO_DIR}/orpheus/.snac-daemon.log" 2>&1 &
+    fi
+    for i in $(seq 1 120); do
         if [ -S "$SOCKET" ]; then
             sleep 0.5
             return 0

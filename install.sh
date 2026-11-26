@@ -40,7 +40,7 @@ SMART_MODEL="hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q3_K_XL"
 EMBED_MODEL="qwen3-embedding:0.6b"
 VOICE_MODEL_NAME="ignis-orpheus"
 
-STAGES=(preflight relocate container rocm venv ollama opencode services validate)
+STAGES=(preflight relocate container rocm venv ollama opencode services validate qtts)
 
 DRY_RUN=0
 ASSUME_YES=0
@@ -459,6 +459,41 @@ stage_venv() {
                 warn "PyTorch cannot see the GPU. SNAC decoding will fall back to CPU and speech will be slow. Check 'dbox.sh run rocminfo'."
             fi
         fi
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Stage: qtts (opt-in: runs only as `--stage qtts`)
+# ---------------------------------------------------------------------------
+
+# The Qwen3-TTS voice (orpheus/qtts.py, IGNIS_TTS_ENGINE=qwen3tts) needs a
+# newer transformers than .venv's, so its packages go into a --target overlay
+# that qtts.py puts first on sys.path. --no-deps throughout: torch, numpy,
+# soundfile etc. come from .venv, and torch must never be re-resolved (it
+# would come back as the CUDA build). The fine-tuned model and the reference
+# clip are local artefacts (orpheus/qtts_finetune/README.md), not downloads.
+QTTS_PKGS=(qwen-tts==0.1.1 transformers==4.57.3 accelerate==1.12.0 einops==0.8.2
+           librosa==1.0.1 audioread==3.1.0 decorator==5.3.2 lazy_loader==0.6
+           msgpack==1.2.4 platformdirs==4.14.8 pooch==1.9.0 sox==1.5.0
+           soxr==1.1.0 threadpoolctl==3.8.0)
+
+stage_qtts() {
+    step "Qwen3-TTS voice (opt-in)"
+    if [ "$ONLY_STAGE" != qtts ]; then
+        info "skipped: opt-in, run ./install.sh --stage qtts"
+        return 0
+    fi
+    run "$VENV_PY" -m pip install -q --no-deps --upgrade \
+        --target "${REPO_DIR}/orpheus/qtts-pydeps" "${QTTS_PKGS[@]}"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        if env -u HSA_OVERRIDE_GFX_VERSION "$VENV_PY" -c "import sys; sys.path.insert(0, '${REPO_DIR}/orpheus/qtts-pydeps'); import qwen_tts, torch; assert 'rocm' in torch.__version__ or torch.version.hip" 2>/dev/null; then
+            ok "qwen_tts imports over .venv's ROCm torch"
+        else
+            warn "qwen_tts does not import; run: .venv/bin/python orpheus/qtts.py say test -o /dev/shm/t.wav"
+        fi
+        [ -f "${REPO_DIR}/orpheus/ignis-qtts/config.json" ] \
+            && ok "fine-tuned voice at orpheus/ignis-qtts" \
+            || warn "no orpheus/ignis-qtts: qtts.py falls back to cloning orpheus/qtts-ref.wav with the Base model"
     fi
 }
 

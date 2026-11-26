@@ -330,9 +330,11 @@ def _snac_daemon_pids():
     and `speak.py serve` has several host-visible wrappers (dbox.sh,
     distrobox enter, podman exec, sh -c) carrying the same text. Only the
     final python process holds VRAM, so require argv to be exactly
-    [<python>, <REPO>/orpheus/speak.py, "serve"]. Wrappers start with
-    bash/sh/podman, and this server is not named speak.py."""
-    want = os.path.realpath(os.path.join(REPO, "orpheus", "speak.py"))
+    [<python>, <REPO>/orpheus/speak.py, "serve"] — or orpheus/qtts.py, the
+    Qwen3-TTS daemon on the same socket. Wrappers start with bash/sh/podman,
+    and this server is named neither."""
+    want = {os.path.realpath(os.path.join(REPO, "orpheus", f))
+            for f in ("speak.py", "qtts.py")}
     pids = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -347,7 +349,7 @@ def _snac_daemon_pids():
             continue
         if not os.path.basename(argv[0]).startswith("python"):
             continue
-        if os.path.realpath(argv[1]) != want:
+        if os.path.realpath(argv[1]) not in want:
             continue
         pids.append(int(entry))
     return pids
@@ -430,6 +432,9 @@ SMART_MODEL = os.environ.get(
     "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q3_K_XL")
 SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "99"))
 WARM_BRAIN = os.environ.get("IGNIS_WEB_WARM", "1") != "0"
+# Which voice daemon serves orpheus/.snac.sock: "orpheus" (Ollama
+# ignis-orpheus + SNAC in the container) or "qwen3tts" (orpheus/qtts.py).
+TTS_ENGINE = os.environ.get("IGNIS_TTS_ENGINE", "orpheus")
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 
 
@@ -454,6 +459,11 @@ def _warm_brain_blocking():
         log("brain warm in %.1fs" % (time.time() - t0))
     except Exception as e:
         log("brain warm-up failed (the first command will load it): %s" % e)
+        return
+    if TTS_ENGINE == "qwen3tts":
+        # The voice is its own daemon, not an ollama model: start it now so
+        # the first reply does not wait ~15 s for the model to load.
+        _ensure_snac_blocking()
         return
     # Then the voice. Ollama predicts Qwen at its full size (it does not see
     # LLAMA_ARG_N_CPU_MOE), so loading Qwen evicts a resident Orpheus; loaded
@@ -790,9 +800,11 @@ def _transcribe_blocking(samples):
     return "", None, {}
 
 
-def _snac_alive():
+def _snac_ping():
+    """The voice daemon's pong, or None. qtts.py adds "engine": "qwen3tts";
+    the SNAC daemon's pong has no engine field."""
     if not os.path.exists(SNAC_SOCK):
-        return False
+        return None
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(3)
@@ -800,17 +812,32 @@ def _snac_alive():
         sock_send_json(s, {"cmd": "ping"})
         resp = sock_recv_json(s)
         s.close()
-        return bool(resp) and resp.get("status") == "ok"
+        return resp if resp and resp.get("status") == "ok" else None
     except (ConnectionError, OSError):
-        return False
+        return None
+
+
+def _snac_alive():
+    return _snac_ping() is not None
 
 
 def _ensure_snac_blocking(timeout=90):
-    """Start the SNAC daemon if its socket is missing — the same sequence
-    `_speak_raw:20-42` uses (ollama first, then speak.py serve inside the
-    distrobox), because the model lives on the GPU inside the container."""
-    if _snac_alive():
-        return True
+    """Start the voice daemon if none answers on the socket, or replace one
+    of the other engine (IGNIS_TTS_ENGINE). Orpheus is the same sequence
+    `_speak_raw` uses (ollama first, then speak.py serve inside the
+    distrobox); qwen3tts is orpheus/qtts.py on the host and needs no ollama."""
+    pong = _snac_ping()
+    if pong is not None:
+        if pong.get("engine", "orpheus") == TTS_ENGINE:
+            return True
+        # IGNIS_TTS_ENGINE changed since that daemon started: replace it.
+        log("voice daemon is %s, IGNIS_TTS_ENGINE wants %s: replacing it"
+            % (pong.get("engine", "orpheus"), TTS_ENGINE))
+        _stop_snac_blocking()
+    if TTS_ENGINE == "qwen3tts":
+        return _start_voice_daemon(
+            [os.path.join(REPO, ".venv", "bin", "python"),
+             os.path.join(REPO, "orpheus", "qtts.py"), "serve"], timeout)
     try:
         subprocess.run(["curl", "-sf", "http://localhost:8000/api/tags"],
                        capture_output=True, timeout=10, check=True)
@@ -820,27 +847,36 @@ def _ensure_snac_blocking(timeout=90):
             subprocess.run([os.path.join(REPO, "scripts", "ollama.sh"),
                             "start-ollama"], capture_output=True, timeout=180)
 
-    log("starting SNAC daemon (see orpheus/.snac-daemon.log)")
     python = os.path.join(REPO, ".venv", "bin", "python")
     speak_py = os.path.join(REPO, "orpheus", "speak.py")
+    return _start_voice_daemon(
+        [os.path.join(REPO, "scripts", "dbox.sh"), "run",
+         "%s %s serve" % (python, speak_py)], timeout)
+
+
+def _start_voice_daemon(argv, timeout):
+    """Spawn a voice daemon (SNAC in the container, or Qwen3-TTS on the host:
+    its torch is .venv's ROCm build either way) and wait for its socket."""
+    log("starting the %s voice daemon (see orpheus/.snac-daemon.log)"
+        % TTS_ENGINE)
+    env = os.environ.copy()
+    env.pop("HSA_OVERRIDE_GFX_VERSION", None)    # native gfx1201; see AGENTS.md
     # Append, never truncate (ntfs3). start_new_session so the daemon
     # outlives this server exactly as nohup/setsid does for the CLI paths.
     logf = open(SNAC_LOG, "a")
     try:
-        subprocess.Popen(
-            [os.path.join(REPO, "scripts", "dbox.sh"), "run",
-             "%s %s serve" % (python, speak_py)],
-            stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
-            start_new_session=True)
+        subprocess.Popen(argv, stdout=logf, stderr=logf,
+                         stdin=subprocess.DEVNULL, env=env,
+                         start_new_session=True)
     finally:
         logf.close()
     t0 = time.time()
     while time.time() - t0 < timeout:
         time.sleep(0.5)
         if _snac_alive():
-            log("SNAC daemon ready in %.1fs" % (time.time() - t0))
+            log("voice daemon ready in %.1fs" % (time.time() - t0))
             return True
-    log("SNAC daemon failed to start within %ds" % timeout)
+    log("voice daemon failed to start within %ds" % timeout)
     return False
 
 

@@ -221,3 +221,4 @@ judges the live voice (WER, missed vocab, loudness drift, latency); A/B every
 | `scripts/validate-*.sh`, `scripts/web-eval.py`, `scripts/ignis-listen-eval.py`, `scripts/ignis_eval_driver.py`, `scripts/ignis_eval_scenarios.py`, `scripts/ignis-speak-eval.py` | Test suites and generated-audio evals |
 | `scripts/stt-mine.py`, `scripts/stt-eval.py`, `scripts/ignis-handsfree.py` | STT flywheel (mine `.voice/stt-history.jsonl`, compare models); retired wake-word listener |
 | `orpheus/speak.py`, `transcribe.py`, `ipc.py`, `pronounce.py`, `Modelfile.ignis` | SNAC/TTS daemon, STT daemon, socket protocol, TTS text normalisation, `ignis-orpheus` model (v11 GGUF, gitignored) |
+| `orpheus/qtts.py`, `orpheus/qtts_finetune/` | Opt-in Qwen3-TTS voice daemon on the same socket (`IGNIS_TTS_ENGINE=qwen3tts`, `./install.sh --stage qtts`) and its fine-tune recipe |

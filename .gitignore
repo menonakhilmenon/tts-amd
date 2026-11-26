@@ -36,6 +36,10 @@ llama.cpp/
 orpheus/outputs*/
 orpheus/ignis_lora_adapters*/
 orpheus/ignis_model_merged*/
+# Qwen3-TTS voice: deps overlay, fine-tuned model, reference clip (game audio)
+orpheus/qtts-pydeps/
+orpheus/ignis-qtts*/
+orpheus/qtts-ref.*
 orpheus/train_venv/
 orpheus/training_data*/
 orpheus/ignis_voice_lines/synthetic_clean/

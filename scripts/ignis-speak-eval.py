@@ -70,7 +70,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "orpheus"))
 from ipc import sock_recv_json, sock_send_json  # noqa: E402
 
-SNAC_SOCK = os.path.join(REPO, "orpheus", ".snac.sock")
+# IGNIS_SNAC_SOCK: judge a daemon on another socket, e.g. a candidate voice
+# (`orpheus/qtts.py serve --socket /dev/shm/qtts.sock`) beside the live one.
+SNAC_SOCK = os.environ.get("IGNIS_SNAC_SOCK",
+                           os.path.join(REPO, "orpheus", ".snac.sock"))
 SNAC_LOG = os.path.join(REPO, "orpheus", ".snac-daemon.log")
 RATE = 24000
 CACHE = os.environ.get("IGNIS_SPEAK_EVAL_CACHE",
