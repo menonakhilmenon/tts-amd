@@ -54,7 +54,4 @@ OUT="$("${RUNTIME_DIR}/.venv/bin/python" "${RUNTIME_DIR}/orpheus/speak.py" \
     || OUT="(TTS failed)"
 printf '  %-28s %s\n' "TTS (speak.py)" "$OUT"
 
-# Cloud fallback reference (one short round-trip)
-t "cloud LLM (fallback ref)" bash -c "source '${REPO_DIR}/scripts/llm.sh'; llm_run 'Reply with exactly: OK'"
-
 echo "== done"

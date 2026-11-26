@@ -73,6 +73,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -492,6 +493,44 @@ def _release_gpu_blocking():
         log("gpu release: done")
     finally:
         GPU_LOCK.release()
+
+
+SMART_MODEL = os.environ.get(
+    "IGNIS_SMART_MODEL",
+    "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M")
+SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "24"))
+WARM_BRAIN = os.environ.get("IGNIS_WEB_WARM", "1") != "0"
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:8000")
+
+
+def _warm_brain_blocking():
+    """Runs in GPU_POOL. Load the controller's model while the user is still
+    deciding what to say. There is no fallback model any more, so a cold
+    Qwen (released when the last tab closed) would otherwise time the first
+    command's route() out and turn it into chat. num_ctx/num_gpu must match
+    ignis-ctl.py's _llm_body or ollama reloads on the first real call."""
+    if not hub.sessions:
+        return
+    t0 = time.time()
+    body = json.dumps({"model": SMART_MODEL, "messages": [],
+                       "keep_alive": "24h",
+                       "options": {"num_ctx": 8192,
+                                   "num_gpu": SMART_NUM_GPU}}).encode()
+    try:
+        req = urllib.request.Request(
+            OLLAMA_URL + "/api/chat", data=body,
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=180) as r:
+            r.read()
+        log("brain warm in %.1fs" % (time.time() - t0))
+    except Exception as e:
+        log("brain warm-up failed (the first command will load it): %s" % e)
+
+
+def warm_brain_soon():
+    if WARM_BRAIN:
+        with contextlib.suppress(RuntimeError):
+            GPU_POOL.submit(_warm_brain_blocking)
 
 
 def release_gpu_soon():
@@ -1838,7 +1877,8 @@ async def ws_endpoint(ws: WebSocket):
     await ws.accept()
 
     sess = Session(ws, ws.client.host if ws.client else "?")
-    hub.add(sess)
+    if hub.add(sess):
+        warm_brain_soon()
     writer = asyncio.create_task(sess.writer())
     pump = asyncio.create_task(mic_pump(sess))
     # The newest session owns the audio; anything older keeps its transcript

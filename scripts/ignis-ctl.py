@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ignis — master controller for coding agents on this machine.
 
-Routes a spoken/typed command to an OP (local LLM first, cloud fallback),
+Routes a spoken/typed command to an OP (the local Qwen model),
 binds its arguments, executes it against the command layer, and speaks the
 reply in Ignis's voice:
 
@@ -92,10 +92,8 @@ JOBS_DIR = os.path.join(AGENTS_DIR, "jobs")
 LOG = os.path.join(VOICE, "ignis.log")
 
 OLLAMA = os.environ.get("OLLAMA_URL", "http://localhost:8000")
-MODEL = os.environ.get("LOCAL_LLM_MODEL", "llama3.2:3b")
-# The "smart" local model: clarify, routing, and all user-facing prose run
-# here first, cloud only as fallback — kills both the cloud round-trip and
-# the stall exposure (glm-5-turbo spent an evening at 90s/call, 2026-07-17).
+# The one model behind clarify, routing and all user-facing prose. There is
+# no fallback model: when it is down, each caller degrades to a template.
 # Qwen3-30B-A3B is MoE (3B active): num_gpu=24 leaves room for the resident
 # Orpheus TTS model on the 16GB card at ~53 tok/s. 26 stopped fitting on
 # 2026-07-17 (desktop+SNAC overhead grew): the two models evicted each
@@ -108,7 +106,6 @@ SMART_MODEL = os.environ.get(
     "IGNIS_SMART_MODEL",
     "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M")
 SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "24"))
-CLARIFY_MODEL = os.environ.get("IGNIS_CLARIFY_MODEL", "zai-coding-plan/glm-5.1")
 CONTEXT_FILE = os.path.join(AGENTS_DIR, "context.jsonl")
 CLARIFY_PENDING = os.path.join(AGENTS_DIR, "clarify-pending.json")
 
@@ -476,7 +473,7 @@ def _llm_body(system, user, schema, temperature, num_predict, model, num_gpu):
     if system:
         messages.insert(0, {"role": "system", "content": system})
     body = {
-        "model": model or MODEL,
+        "model": model,
         "stream": False,
         "options": options,
         "messages": messages,
@@ -492,24 +489,16 @@ def _llm_body(system, user, schema, temperature, num_predict, model, num_gpu):
     return body
 
 
-def llm_local(system, user, schema=None, temperature=0.0, timeout=45,
-              num_predict=None, model=None, num_gpu=None):
+def llm_smart(system, user, schema=None, temperature=0.0, timeout=60,
+              num_predict=None):
+    """One answer from SMART_MODEL. Raises on failure."""
     body = _llm_body(system, user, schema, temperature, num_predict,
-                     model, num_gpu)
+                     SMART_MODEL, SMART_NUM_GPU)
     req = urllib.request.Request(
         OLLAMA + "/api/chat", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())["message"]["content"]
-
-
-def llm_smart(system, user, schema=None, temperature=0.0, timeout=60,
-              num_predict=None):
-    """The strong local model (SMART_MODEL). Raises on failure — callers
-    decide whether to fall back to the cloud."""
-    return llm_local(system, user, schema=schema, temperature=temperature,
-                     timeout=timeout, num_predict=num_predict,
-                     model=SMART_MODEL, num_gpu=SMART_NUM_GPU)
 
 
 def llm_smart_stream(system, user, temperature=0.6, timeout=90):
@@ -581,36 +570,6 @@ def speak_stream(token_iter):
     finally:
         flush(buf)
     return " ".join(parts).strip()
-
-
-def llm_cloud(prompt, model=None, timeout=120, retries=1):
-    # A retry beats dropping to the robotic fallback voice — but on timeout
-    # the WHOLE process group must die: killing just the bash wrapper
-    # orphans the opencode client, which keeps burning a provider slot and
-    # holds the stdout pipe past our timeout. A day of such orphans was the
-    # root of the recurring "server stalls" (2026-07-16).
-    script = 'source "%s/scripts/llm.sh"; llm_run "$1"' % REPO
-    env = dict(os.environ)
-    if model:
-        env["LLM_MODEL"] = model
-    for attempt in range(retries + 1):
-        p = subprocess.Popen(["bash", "-c", script, "_", prompt],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, env=env, start_new_session=True)
-        try:
-            out, _ = p.communicate(timeout=timeout)
-            if out.strip():
-                return out.strip()
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(p.pid, 9)
-            except ProcessLookupError:
-                pass
-            p.communicate()
-            if attempt >= retries:
-                raise
-            log("llm_cloud stalled (%ss), tree killed, retrying" % timeout)
-    return ""
 
 
 def extract_json(text):
@@ -696,11 +655,9 @@ def ack_base(text):
 
 
 def gen_ack(text):
-    """Context-anchored acknowledgment: GLM turbo rephrases a truthful
-    template, guarded by validation (llama3.2:3b was tried first and kept
-    inverting meaning — 'stop that one' -> 'we shall proceed'; the smart
-    local model replaced cloud GLM here 2026-07-17, ~2s). Falls back to
-    the template on any doubt, so a wrong ack cannot ship."""
+    """Context-anchored acknowledgment: the model rephrases a truthful
+    template, guarded by validation. Falls back to the template on any
+    doubt, so a wrong ack cannot ship."""
     base, tlabel = ack_base(text)
     allowed_digits = set(re.findall(r"\d+", base))
     try:
@@ -823,20 +780,17 @@ def clarify_parts(text, pending=None):
     """Everything clarify() sends to the model, as a list of blocks.
 
     Split out from clarify() so the contents of that prompt can be ASSERTED
-    ON without an LLM round trip. This prompt is the widest thing Ignis says
-    to a cloud model on an ordinary voice command — every project name, every
-    task, every session — which is exactly why a privacy filter missing from
-    it (as one was, until 2026-08-07) is worth a test rather than a reading."""
+    ON without an LLM round trip. This prompt is the widest thing Ignis tells
+    a model on an ordinary voice command — every project name, every task,
+    every session — which is why its privacy filter is tested, not read."""
     parts = ["You clean up voice commands for Ignis, a controller of coding "
              "agents. The text comes from speech-to-text and may contain "
              "mis-recognized words. Use the context to correct it.",
              "Known agents: claude, opencode (often misheard: 'clod', 'cloud "
              "code', 'open cold').",
-             # skip_private: this list goes to a cloud model. A project whose
-             # only appearance on this machine is a private session should
-             # not have its name leave with it — closing the same hole the
-             # session list below had. One named in the projects file is
-             # exempt: configuring it is the statement that it is knowable.
+             # skip_private: a project seen only in a private session stays
+             # out of the prompt. One named in the projects file is exempt:
+             # configuring it is the statement that it is knowable.
              "Known projects: "
              + ", ".join(sorted(load_projects(skip_private=True).keys()))]
     jobs = load_jobs()[:5]
@@ -852,11 +806,7 @@ def clarify_parts(text, pending=None):
                      "(\"promto\" -> Prompto, \"gladio\" -> Gladiolus) and "
                      "resolve them to the task number in the output command "
                      "(\"what did Prompto say\" -> \"what did task 3 say\").")
-    # The one reader that was missed when private sessions landed (a2852f1):
-    # this built the routing prompt straight from load_registry(), so a
-    # private session's project directory and status went out to the cloud
-    # model on every single voice command — the exact thing "keep your hands
-    # off this one" is asking not to happen. _live_sessions is the filter
+    # Private sessions stay out of the prompt. _live_sessions is the filter
     # gather_status_facts, do_read and do_send already share, and it also
     # drops Ignis's OWN job sessions, which have no business in a list the
     # model is told the user "can relay instructions to" when they are
@@ -981,7 +931,7 @@ def clarify_parts(text, pending=None):
 
 
 def clarify(text, pending=None):
-    """Repair STT damage with context via GLM turbo; ask when genuinely unclear.
+    """Repair STT damage with context; ask when genuinely unclear.
 
     Returns {"command": "..."} (possibly unchanged) or {"question": "..."}.
     Fails open: any error means the raw text passes through untouched."""
@@ -995,14 +945,7 @@ def clarify(text, pending=None):
         raw = llm_smart("\n\n".join(parts[:-1]), parts[-1], schema=schema,
                         timeout=25)
     except Exception as e:
-        log("local clarify failed (%s), trying cloud" % e)
-        try:
-            # Voice interaction: a slow clarifier is worse than an
-            # unclarified command — fail open quickly.
-            raw = llm_cloud("\n\n".join(parts), model=CLARIFY_MODEL,
-                            timeout=25, retries=0)
-        except Exception as e2:
-            log("clarify failed open: %s" % e2)
+        log("clarify failed open: %s" % e)
     if raw:
         parsed = extract_json(raw)
         if parsed and parsed.get("noise"):
@@ -1037,9 +980,8 @@ def _routed(parsed, text):
 
     The router's entire output is an op name and a handful of descriptions.
     Everything outside the generated schema is dropped rather than passed on:
-    the local calls are schema-constrained and cannot produce a stray key, but
-    the cloud fallback goes through `extract_json` and could — and a key the
-    schema never declared is, by construction, one nobody validated.
+    a key the schema never declared is, by construction, one nobody
+    validated.
 
     `intent` is added, not read: it is the label OP_INTENT gives this op so
     that every existing reader of a routed dict keeps working (§4.1's
@@ -1065,27 +1007,15 @@ def route(text):
     names an identity, and never sees an op it may not invoke. bind() below is
     what turns "the clock task" into `{"job_id": 42}`."""
     user = 'Command: "%s"' % text
-    # Smart local model first (routes better than the 3B and stays off the
-    # cloud); 3B as the quick local fallback; cloud only as a last resort.
-    for name, call in (
-            ("smart", lambda: llm_smart(ROUTER_PROMPT, user,
-                                        schema=ROUTER_SCHEMA, timeout=30)),
-            ("local", lambda: llm_local(ROUTER_PROMPT, user,
-                                        schema=ROUTER_SCHEMA))):
-        try:
-            spoken = _routed(json.loads(call()), text)
-            if spoken is not None:
-                return spoken
-            raise ValueError("bad op")
-        except Exception as e:
-            log("%s route failed (%s)" % (name, e))
     try:
-        spoken = _routed(extract_json(llm_cloud(ROUTER_PROMPT + "\n" + user)),
-                         text)
+        spoken = _routed(json.loads(llm_smart(ROUTER_PROMPT, user,
+                                              schema=ROUTER_SCHEMA,
+                                              timeout=30)), text)
         if spoken is not None:
             return spoken
+        log("route named no usable op for %r" % text[:60])
     except Exception as e:
-        log("cloud route failed (%s)" % e)
+        log("route failed (%s)" % e)
     return {"op": "chat", "intent": "chat", "text": text}
 
 
@@ -1177,7 +1107,7 @@ def norm(s):
 # name -> dir, from the projects file plus wherever agents have worked.
 # Lives in ignis_ops with `projects.list`, which is the UNFILTERED view.
 # `skip_private=True` stays a plain call, from clarify_parts() only: that one
-# guards what leaves the machine for a cloud model, while this dict is also
+# guards what goes into the clarifier prompt, while this dict is also
 # what resolve_project() turns a spoken name into a directory with. Collapse
 # the two and marking a session private silently breaks "dispatch to that
 # project" — see the docstring at the definition.
@@ -2203,7 +2133,7 @@ def _phrase_status(plan, r):
 
     THE COMPOSITION STAYS STOCHASTIC ON PURPOSE and so do its guards. The
     delta against the last report (a human answers "anything new?" with what
-    changed), the smart local model, the cloud fallback and the DIGIT GUARD
+    changed), the model and the DIGIT GUARD
     are all properties of composing prose, not of gathering facts — the op
     returns the facts and nothing here can add one (docs/command-protocol.md
     §2.1).
@@ -2262,12 +2192,11 @@ def _phrase_status(plan, r):
                    "only what CHANGED since that report; if nothing "
                    "meaningful changed, say so in ONE short sentence.\n"
                    % (mins, "s" if mins != 1 else "", prev["text"]))
-    # Accuracy matters most here: the local 3B invents task numbers, and
-    # the smart model once padded a single vague fact out to three
-    # invented tasks. So: NOT streamed (a spoken sentence can't be
-    # unspoken), low temperature, and a digit guard — any task number in
-    # the report that isn't in the facts discards the composition. Cloud
-    # GLM is the fallback, plain facts last.
+    # Accuracy matters most here: the model once padded a single vague fact
+    # out to three invented tasks. So: NOT streamed (a spoken sentence can't
+    # be unspoken), low temperature, and a digit guard — any task number in
+    # the report that isn't in the facts discards the composition, and the
+    # plain facts are spoken instead.
     allowed_digits = set(re.findall(r"\d+", "\n".join(facts)))
     if prev:
         allowed_digits |= set(re.findall(r"\d+", prev["text"]))
@@ -2294,8 +2223,7 @@ def _phrase_status(plan, r):
         if text and not digits_ok(text):
             # One self-repair pass: at low temperature the model repeats
             # the same "Task 1:" labeling verbatim, but pointed feedback
-            # reliably shakes it — and a local retry (~1.5s) beats the
-            # cloud fallback (~4s).
+            # reliably shakes it.
             log("smart status rejected (invented numbers): %r" % text[:120])
             text = llm_smart(
                 None, prompt + "\nYour previous attempt was: \"%s\" — it "
@@ -2306,12 +2234,6 @@ def _phrase_status(plan, r):
             return keep(text.strip('"'))
         if text:
             log("smart status rejected twice: %r" % text[:120])
-    except Exception as e:
-        log("smart status failed (%s), trying cloud" % e)
-    try:
-        text = llm_cloud(prompt, model=CLARIFY_MODEL, timeout=30).strip()
-        if text:
-            return keep(text.strip('"'))
     except Exception as e:
         log("status LLM failed: %s" % e)
     fallback = ". ".join(facts[:3]) + "."
@@ -2583,21 +2505,12 @@ def do_chat(intent, original, already_said=None):
                  "with ONE short sentence of substance; no greeting, do "
                  "not repeat it.\n" % already_said if already_said else "")
               + blocks + "User: " + text)
-    # The local 3B invents events ("you've caught me in the midst of a
-    # task review") — the same failure that disqualified it for acks and
-    # status; the SMART local model is grounded enough and streams (first
-    # sentence speaks while the rest composes). Cloud GLM as fallback;
-    # offline fallback is a safe template (or a plainly-attributed archive
-    # hit), never 3B prose.
+    # Streams: the first sentence speaks while the rest composes. When the
+    # model is down the reply is a safe template (or a plainly attributed
+    # archive hit) — never prose from a smaller model, which invents events.
     try:
         reply = speak_stream(
             llm_smart_stream(None, prompt)).strip().strip('"')
-        if reply:
-            return reply
-    except Exception as e:
-        log("smart chat failed (%s), trying cloud" % e)
-    try:
-        reply = llm_cloud(prompt, model=CLARIFY_MODEL, timeout=30).strip().strip('"')
         if reply:
             return reply
     except Exception as e:
@@ -2669,7 +2582,7 @@ def handle(text, do_speak=True):
     # repeat that?"). The mid-wait murmur ("Bear with me a moment") that
     # used to fill slow waits was removed too (2026-11-26, user request):
     # a slow reply now stays silent until it is ready.
-    # Clarification layer (smart local model, cloud fallback): repair STT
+    # Clarification layer: repair STT
     # damage using context; if the instruction is genuinely unclear, ask
     # instead of guessing. Fails open. Bare acknowledgments skip it —
     # UNLESS they answer a pending clarification question, which must go
@@ -3107,7 +3020,7 @@ def _v_clarify(args):
 
 
 @verb("clarify-prompt", "<command>",
-      "exactly what clarify would send a cloud model, with no LLM call",
+      "exactly what clarify would send the model, with no LLM call",
       group="debug")
 def _v_clarify_prompt(args):
     # `clarify-omits-private` asserts on this rather than on a model's reply,

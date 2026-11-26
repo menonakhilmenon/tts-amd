@@ -1,5 +1,7 @@
-# Shared helper: run a one-shot LLM prompt through a persistent OpenCode server.
-# Source this file, then call: llm_run "<prompt>"
+# Shared one-shot LLM helpers. Source this file, then call:
+#   llm_run_local "<prompt>"  — the resident Qwen via ollama. Everything uses this.
+#   llm_run "<prompt>"        — cloud GLM via the opencode server. Only the nightly
+#                               dream (ignis_memory.py) uses it.
 # Config via env: OPENCODE_PORT (default 4096), LLM_MODEL (default zai-coding-plan/glm-5.1)
 
 OPENCODE_PORT="${OPENCODE_PORT:-4096}"
