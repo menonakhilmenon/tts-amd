@@ -1801,6 +1801,55 @@ for k in voice-orpheus voice-pocket context add-order bad-file-kept; do
     else bad "lexicon-$k" "$(grep "^$k " <<<"$LEX_OUT" || echo 'did not run')"; fi
 done
 
+say "System echo cancellation (scripts/ignis-aec.py plan)"
+# The pure planner on fixture audio graphs: nothing touches PipeWire.
+AEC_OUT="$(python3 - "$REPO_DIR" 2>&1 <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("aec", sys.argv[1] + "/scripts/ignis-aec.py")
+a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
+BT, HDMI, MIC = "bluez_output.x", "alsa_output.hdmi", "alsa_input.blue"
+def snap(dsink, dsrc, mod=None, play=BT, cap=MIC, inputs=(), outputs=()):
+    sinks = [{"index": 1, "name": BT, "owner_module": 4294967295, "properties": {"priority.session": "1010"}},
+             {"index": 2, "name": HDMI, "owner_module": 4294967295, "properties": {"priority.session": "900"}}]
+    sources = [{"index": 1, "name": BT + ".monitor", "owner_module": 4294967295, "properties": {"device.class": "monitor"}},
+               {"index": 3, "name": MIC, "owner_module": 4294967295, "properties": {"priority.session": "2000"}}]
+    sin, sout, mods = list(inputs), list(outputs), []
+    if mod is not None:
+        mods = [{"index": mod, "name": "module-echo-cancel", "argument": "sink_name=" + a.SINK}]
+        sinks.append({"index": 9, "name": a.SINK, "owner_module": mod, "properties": {}})
+        sources.append({"index": 8, "name": a.SOURCE, "owner_module": mod, "properties": {}})
+        idx = {n["name"]: n["index"] for n in sinks + sources if not n["name"].endswith(".monitor")}
+        if play: sin.append({"index": 50, "sink": idx[play], "owner_module": str(mod), "properties": {"target.object": play}})
+        if cap: sout.append({"index": 51, "source": idx[cap], "owner_module": str(mod), "properties": {"target.object": cap}})
+    return {"info": {"default_sink_name": dsink, "default_source_name": dsrc},
+            "sinks": sinks, "sources": sources, "modules": mods,
+            "sink_inputs": sin, "source_outputs": sout}
+P = lambda s, st={}, **k: a.plan(s, st, **k)[0]
+acts = P(snap(BT, MIC))
+print("load-on-defaults", len(acts) == 1 and acts[0][0] == "load-module"
+      and "sink_master=" + BT in acts[0] and "source_master=" + MIC in acts[0])
+print("placed-is-quiet", P(snap(a.SINK, a.SOURCE, mod=7)) == [])
+print("new-output-reloads", P(snap(HDMI, a.SOURCE, mod=7)) == [["unload-module", "7"]])
+print("defaults-reclaimed", P(snap(BT, MIC, mod=7)) ==
+      [["set-default-sink", a.SINK], ["set-default-source", a.SOURCE]])
+follow = {"index": 60, "sink": 1, "properties": {}}
+pinned = {"index": 61, "sink": 1, "properties": {"target.object": BT}}
+print("followers-moved-pinned-kept", P(snap(a.SINK, a.SOURCE, mod=7, inputs=[follow, pinned])) ==
+      [["move-sink-input", "60", a.SINK]])
+acts = P(snap(BT, BT + ".monitor"), {"source": MIC})
+print("monitor-never-the-mic", bool(acts) and "source_master=" + MIC in acts[0])
+print("settling-waits", P(snap(a.SINK, a.SOURCE, mod=7, play=None, cap=None), settling=True) == []
+      and P(snap(a.SINK, a.SOURCE, mod=7, play=None, cap=None)) == [["unload-module", "7"]])
+s = snap(BT, MIC); s["sinks"] = []
+print("no-speakers-waits", P(s) == [])
+PYEOF
+)"
+for k in load-on-defaults placed-is-quiet new-output-reloads defaults-reclaimed \
+         followers-moved-pinned-kept monitor-never-the-mic settling-waits no-speakers-waits; do
+    if grep -qx "$k True" <<<"$AEC_OUT"; then ok "aec-$k"
+    else bad "aec-$k" "$(grep "^$k " <<<"$AEC_OUT" || tail -3 <<<"$AEC_OUT")"; fi
+done
+
 echo
 printf '\033[1mResult: %d passed, %d failed\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

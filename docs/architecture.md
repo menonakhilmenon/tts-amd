@@ -82,15 +82,26 @@ rewrite. It buys browser echo cancellation, push-to-talk instead of guessing at 
 in a room with a TV, a confirm button that cannot be misheard, and silence while no tab is
 open. It replaced the always-on desktop listener (§11).
 
-### 3.2 One echo canceller
+### 3.2 Echo cancellation: the browser's, behind the system's
 
-The page captures the **raw** mic with `getUserMedia({echoCancellation: true,
+The page captures the default mic with `getUserMedia({echoCancellation: true,
 noiseSuppression: true, autoGainControl: false})`, and Ignis's voice is rendered by the same
-browser, which is exactly the case browser AEC is built for. Nothing loads PipeWire's
-`module-echo-cancel` on this path, so there is exactly one canceller and no
-double-processing; there is also no PipeWire-side state to fall out of sync after a reboot.
-AGC stays off because a fixed-gain mic pumps the AEC residual. Validated acoustically in the
-room: talking over him hushes him, and his own voice does not open a segment.
+browser, which is exactly the case browser AEC is built for. AGC stays off because a
+fixed-gain mic pumps the AEC residual. Validated acoustically in the room (browser AEC
+alone): talking over him hushes him, and his own voice does not open a segment.
+
+Browser AEC only knows the browser's own output, so a game or video playing on the PC
+reached Ignis as speech. Since 2026-11-27 the `ignis-aec` unit (`scripts/ignis-aec.py`)
+puts PipeWire's `module-echo-cancel` (WebRTC AEC3) between every app and the real
+speakers and mic and makes that pair the defaults, so the page's mic is already the room
+minus everything the PC plays, Ignis included; the browser's canceller then works on the
+remainder. Measured: 25 s of loud speech played by the PC went from a word-perfect
+transcript to no recognisable words (20-40 dB down), while sound the PC does not play
+passes. A TV running its own apps is not PC audio and stays audible: that needs a
+speaker check, not echo cancellation. The unit owns the PipeWire-side state: it re-applies
+itself when devices change or come back after a reboot, and reloads on a new real
+speaker/mic chosen in the desktop (`systemctl --user disable --now ignis-aec` reverts to
+browser AEC alone).
 
 ### 3.3 Presence gating
 

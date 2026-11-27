@@ -686,6 +686,12 @@ stage_services() {
     # documented way to repair a partial install — silently un-retired the
     # daemon that had been deliberately stopped. install-handsfree.sh is still
     # on disk for a manual rollback; it is simply no longer automatic.
+    # System echo cancellation: the mic hears the room minus what this PC
+    # plays (games, videos, Ignis himself), so PC audio cannot reach Ignis as
+    # speech. Before the web server, so the page's mic is the cancelled one.
+    step "  ignis-aec.service (echo cancellation)"
+    run bash "${REPO_DIR}/scripts/install-aec-service.sh"
+
     step "  ignis-web.service"
     run bash "${REPO_DIR}/scripts/install-web-service.sh"
 

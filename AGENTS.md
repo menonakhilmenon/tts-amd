@@ -16,6 +16,7 @@ Docs: [architecture](docs/architecture.md) (how and why) ·
 
 ```
 browser tab http://127.0.0.1:8787  (getUserMedia mic w/ browser AEC, AudioContext speakers)
+   │ mic = ignis_aec_source: PipeWire AEC minus everything the PC plays (ignis-aec unit)
    │ WebSocket: 16 kHz PCM frames / JSON control (PTT, open-mic, typed text, ops)
    ▼
 scripts/ignis-web.py  (host, .venv python)  VAD segmenter scripts/ignis_segment.py
@@ -131,7 +132,8 @@ curl -s localhost:8787/healthz          # {"ok":true,"sessions":N,"speaking":boo
 journalctl --user -u ignis-web -f ; tail -f .voice/web.log .voice/ignis.log
 ```
 
-Units: `ignis-voicestack` (Ollama at login), `ignis-web`, `opencode-server` +
+Units: `ignis-voicestack` (Ollama at login), `ignis-aec` (system echo cancellation:
+`scripts/ignis-aec.py status`), `ignis-web`, `opencode-server` +
 `opencode-health.timer` (restart when unreachable, slow, or >24 h old),
 `ignis-dream.timer`, `ignis-bench.timer` (hourly latency tripwire). `ignis-handsfree` is
 retired (disabled; code kept). `dbox.sh rebuild` recreates the container without ROCm —
@@ -222,6 +224,7 @@ voice — never by guessing.
 | `scripts/ignis-job.sh`, `scripts/ignis-remind.sh` | Detached job runner; reminder firer (systemd-run timers) |
 | `scripts/agent-registry.sh`, `scripts/claude-*-hook.sh`, `opencode-plugin/voice.js` | Registry writer and the agent integrations |
 | `scripts/llm.sh` | `llm_run_local` (Qwen) and `llm_run` (cloud, dream only) |
+| `scripts/ignis-aec.py` | System echo cancellation: PipeWire AEC between every app and the real speakers/mic, kept in place across device changes |
 | `scripts/duck.sh`, `scripts/hush.sh`, `scripts/notify-phone.sh` | Ducking (never browsers), barge-in kill + epoch bump, phone push |
 | `scripts/ollama.sh`, `scripts/dbox.sh`, `scripts/install-*.sh` | Ollama, container, service installers |
 | `scripts/validate-*.sh`, `scripts/web-eval.py`, `scripts/ignis-listen-eval.py`, `scripts/ignis_eval_driver.py`, `scripts/ignis_eval_scenarios.py`, `scripts/ignis-speak-eval.py` | Test suites and generated-audio evals |

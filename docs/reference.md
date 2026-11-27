@@ -210,6 +210,7 @@ records live in `<IGNIS_AGENTS_DIR>/confirm/<id>.json`.
 | `notify-phone.sh "<title>" "<msg>"` | KDE Connect, then ntfy (`~/.config/voicemode/ntfy-topic`); silent no-op if neither. Logs `.voice/notify-phone.log` |
 | `ignis-remind.sh "<text>"` | Fired by a transient `ignis-reminder-<ms>` systemd-run timer: `agentspeak --force --raw` + phone push |
 | `ignis-job.sh <job.json> [continue "<text>"]` | Runs one dispatched job; claude runs `--permission-mode acceptEdits` (`bypassPermissions` only when the record has `perm=full`). Speaks only on failure; notifies the phone either way |
+| `ignis-aec.py serve\|on\|off\|status` | System echo cancellation (unit `ignis-aec`): loads PipeWire `module-echo-cancel` between the real speakers/mic and every app, makes `ignis_aec_sink`/`ignis_aec_source` the defaults, and keeps them so (devices changing, a new real device chosen → reload on it). Streams with an explicit `target.object` are left alone. `status` exits 0 when in place. State `~/.local/state/ignis-aec.json`; `IGNIS_AEC_ARGS` overrides the WebRTC options |
 | `ignis-gamemode.sh on\|off\|toggle\|status` | Free the GPU for a game: records state in `.voice/gamemode.state`, stops hands-free if active, parks voicemode, unloads Ollama models, kills SNAC; `off` restores and re-warms Qwen |
 | `fix-blue-mic.sh [method]` | Root only. Tries `portcycle uhubctl rebind authorized ioctl reenumerate` (and explicit `longcycle`), verifying capture after each. `DESKTOP_USER` (else `SUDO_USER`) names whose PipeWire to test with |
 
@@ -254,6 +255,7 @@ services validate` (`--stage X`, `--from X`, `--skip X`, `--list-stages`). The p
 | `install-rocm.sh` | ROCm 7.2.3 + ROCm PyTorch inside the container (root) |
 | `install-voice.sh` | Claude hooks into `~/.claude/settings.json` (backup `.bak-voice`; **replaces** the four hook arrays), OpenCode plugin symlink, KDE Meta+Alt+I desktop file, seeds `~/.config/voicemode/projects`, `voicemode on` |
 | `install-voicestack-service.sh` | `ignis-voicestack.service` (oneshot, 12 × `ollama.sh start` + probe at login). Mode 644: run with `bash` |
+| `install-aec-service.sh` | `ignis-aec.service` (`python3 scripts/ignis-aec.py serve`, `PartOf=pipewire-pulse`, `ExecStopPost=… off`) |
 | `install-web-service.sh` | `ignis-web.service` (`.venv/bin/python scripts/ignis-web.py`, `Wants=ignis-voicestack`) |
 | `install-opencode-service.sh` | `opencode-server.service` (`WorkingDirectory=<repo>`, `OPENCODE_TTS_DISABLE=1`, `Restart=always`) + `opencode-health.timer`; kills any unsupervised twin first |
 | `install-dream-timer.sh [--uninstall]` | `ignis-dream.timer` 03:30 daily, `Persistent=true`, explicit `PATH` for `opencode` |
@@ -531,16 +533,23 @@ the **mic** end, or try `sudo scripts/fix-blue-mic.sh`. Fix permanently in BIOS:
 
 ### Ignis mishears the TV, or responds to media
 
-The gates are `scripts/ignis_noise.py` (`IGNIS_NOISE_CONF/-COMP/-NO_SPEECH`); raise the
+Audio the **PC** plays (games, videos, music) is cancelled by `ignis-aec`:
+`python3 scripts/ignis-aec.py status` must show the module, the real speakers and mic, and
+`default: ignis_aec_sink / ignis_aec_source`. An app pinned to a real device bypasses it
+(`pactl list sink-inputs`, `target.object`). A TV playing its own apps is not PC audio and
+cannot be cancelled. The gates are `scripts/ignis_noise.py` (`IGNIS_NOISE_CONF/-COMP/-NO_SPEECH`); raise the
 floors before disabling anything, and keep `STT_ENGINE=whisper`. Confirmations are not at
 risk at any confidence: voice can arm an elevated dispatch or undo but only a click on
 the page redeems it.
 
 ### Ignis talks over himself, or will not stop when you speak
 
-On the browser path the page's echo cancellation is the only canceller (next section);
-PipeWire's `module-echo-cancel` belonged to the retired listener and is expected to be
-absent. **Doubled speech** means a guard is missing: internal sessions are titled
+On the browser path the system canceller (`ignis-aec`) removes everything the PC plays
+and the page's echo cancellation works on the rest (docs/architecture.md §3.2). If talking
+over him stopped working after it arrived, compare with it off:
+`systemctl --user stop ignis-aec` (restores the real devices; `start` puts it back).
+
+**Doubled speech** means a guard is missing: internal sessions are titled
 `voicemode-internal`, the OpenCode server runs with `OPENCODE_TTS_DISABLE=1`, and hooks
 must not be registered twice (`jq '.hooks' ~/.claude/settings.json`).
 
@@ -554,9 +563,10 @@ must not be registered twice (`jq '.hooks' ~/.claude/settings.json`).
 - **Close 1008 token error:** a stale page or hand-rolled client. Reload the served page;
   `.venv/bin/python scripts/ignis-web.py --print-token` prints the current token.
 - **No speech in the tab:** `curl -s localhost:8787/healthz` must show `sessions` ≥ 1.
-- **He hears himself:** the browser's default input must be the **raw** Blue mic
-  (`alsa_input.usb-…Blue_Microphones…`), not `ignis_aec_source`, and the capture
-  constraints must keep `echoCancellation:true, autoGainControl:false`.
+- **He hears himself:** the browser's input must be the default (`ignis_aec_source`,
+  "Ignis echo-cancelled mic", while `ignis-aec` runs; the raw Blue mic without it), his
+  voice must play through the default output, and the capture constraints must keep
+  `echoCancellation:true, autoGainControl:false`.
 - **Another tab took over:** the newest connection owns mic and speakers; older tabs
   become observers with only a log warning.
 - **A reminder or announcement with no tab open was not spoken:** dropped, not queued.
