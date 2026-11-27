@@ -50,7 +50,7 @@ QUICK=0
 if [ -z "${IGNIS_TTS_ENGINE:-}" ]; then
     IGNIS_TTS_ENGINE=$(systemctl --user show ignis-web -p Environment --value 2>/dev/null \
         | tr ' ' '\n' | sed -n 's/^IGNIS_TTS_ENGINE=//p' | tail -1)
-    export IGNIS_TTS_ENGINE="${IGNIS_TTS_ENGINE:-orpheus}"
+    export IGNIS_TTS_ENGINE="${IGNIS_TTS_ENGINE:-pocket}"
 fi
 
 PASS=0; FAIL=0

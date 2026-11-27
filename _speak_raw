@@ -113,9 +113,10 @@ if [ "${IGNIS_WEB_SINK:-1}" != "0" ]; then
 fi
 # --- end web sink; fall through to the local-speaker path unchanged ---
 
-# IGNIS_TTS_ENGINE=qwen3tts|pocket: the voice is orpheus/qtts.py or pocket.py
-# on the same socket and protocol, run on the host; it needs no Ollama.
-ENGINE="${IGNIS_TTS_ENGINE:-orpheus}"
+# IGNIS_TTS_ENGINE: pocket (default) or qwen3tts run orpheus/pocket.py or
+# qtts.py on the host, same socket and protocol, no Ollama; orpheus is
+# ignis-orpheus on Ollama + speak.py serve in the container.
+ENGINE="${IGNIS_TTS_ENGINE:-pocket}"
 case "$ENGINE" in qwen3tts) HOST_VOICE=qtts.py ;; pocket) HOST_VOICE=pocket.py ;; *) HOST_VOICE= ;; esac
 if [ -z "$HOST_VOICE" ] && ! curl -sf "http://localhost:8000/api/tags" >/dev/null 2>&1; then
     echo "Ollama not running, starting it..."

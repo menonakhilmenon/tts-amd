@@ -2,8 +2,9 @@
 
 Ignis listens through a browser tab, works out what you meant, drives Claude Code and
 OpenCode (dispatches jobs, relays into running sessions, reports status, undoes work) and
-answers in a fine-tuned Orpheus voice. Everything except the coding agents' own inference
-runs locally on an AMD GPU (ROCm). The persona is Ignis Scientia (FFXV).
+answers in Ignis's voice (Pocket TTS on the CPU, cloning game lines; the fine-tuned Orpheus
+and Qwen3-TTS voices remain selectable). Everything except the coding agents' own inference
+runs locally, the models on an AMD GPU (ROCm). The persona is Ignis Scientia (FFXV).
 
 Docs: [architecture](docs/architecture.md) (how and why) ·
 [reference](docs/reference.md) (CLI, scripts, env vars, files, troubleshooting by symptom) ·
@@ -28,14 +29,16 @@ scripts/ignis-ctl.py handle()   (host python3, stdlib only, one process per utte
    → bind (fuzzy → exact ids) → ignis_ops.execute() → phrase() → speak
    ▲ page buttons / `ignis-ctl.py op …` call execute() directly — no model in that path
 
-speech: agentspeak/controller → _speak_raw ─┬─ web sink: POST :8787/speak → SNAC daemon
+speech: agentspeak/controller → _speak_raw ─┬─ web sink: POST :8787/speak → voice daemon
                                             │   (orpheus/.snac.sock) → PCM to the tab
-                                            └─ fallback: Ollama :8000 ignis-orpheus →
-                                                SNAC (container, GPU) → paplay
+                                            └─ fallback: same daemon → paplay
+voice daemon (IGNIS_TTS_ENGINE): pocket (default; orpheus/pocket.py, CPU, no VRAM)
+  | orpheus (Ollama ignis-orpheus + SNAC in the container) | qwen3tts (orpheus/qtts.py)
+  text → pronounce.normalize(text, voice) with orpheus/lexicon.toml first
 ```
 
 The smart local model is Qwen3-30B-A3B (`IGNIS_SMART_MODEL`) on Ollama :8000, resident
-beside the Orpheus voice model. There is no other live model. Each caller degrades to a
+beside the embedder; the default voice runs on the CPU. There is no other live LLM. Each caller degrades to a
 template when Qwen is down: clarify fails open (raw text passes), route → chat, status →
 plain facts, chat → template, agentspeak → a generic line. Cloud GLM
 (`scripts/llm.sh llm_run`, the opencode `oneshot` agent on :4096) is used only by the
@@ -154,7 +157,8 @@ unset it). Ollama on the host at :8000 (not 11434); SNAC/STT daemons in the cont
   the GPU except 21 layers' expert weights, ~9.1 GB. Ollama doesn't know about that env
   var and predicts the full size, so a Qwen load evicts a resident Orpheus; load Qwen
   first (ignis-web's warm-up does). After any change, `ollama ps` after a speak must
-  show Qwen, ignis-orpheus and the embedder, with second-call `load_duration` ≈ 0.
+  show Qwen and the embedder (plus ignis-orpheus when `IGNIS_TTS_ENGINE=orpheus`), with
+  second-call `load_duration` ≈ 0.
 - **Ollama ≥ 0.40 drops a Modelfile `TEMPLATE` on `/api/chat`, and `/api/chat` + `format`
   flips Qwen's slot choices.** Orpheus is called raw on `/api/generate`, the controller's
   Qwen calls use `/api/generate`, and `Modelfile.ignis` pins the sampler (0.40 dropped
@@ -224,4 +228,5 @@ voice — never by guessing.
 | `scripts/stt-mine.py`, `scripts/stt-eval.py`, `scripts/ignis-handsfree.py` | STT flywheel (mine `.voice/stt-history.jsonl`, compare models); retired wake-word listener |
 | `orpheus/speak.py`, `transcribe.py`, `ipc.py`, `pronounce.py`, `Modelfile.ignis` | SNAC/TTS daemon, STT daemon, socket protocol, TTS text normalisation, `ignis-orpheus` model (v11 GGUF, gitignored) |
 | `orpheus/lexicon.toml`, `scripts/ignis-lexicon.py` | Pronunciation dictionary (how each voice says a word, with context and evidence; re-read on change) and its list/show/ab/add tool |
-| `orpheus/qtts.py`, `orpheus/qtts_finetune/`, `orpheus/pocket.py`, `orpheus/voiced.py` | Opt-in voices on the same socket: Qwen3-TTS fine-tune (`IGNIS_TTS_ENGINE=qwen3tts`, `./install.sh --stage qtts`) and its recipe; Pocket TTS on CPU (`IGNIS_TTS_ENGINE=pocket`, `--stage pocket`); their shared socket server |
+| `orpheus/pocket.py`, `orpheus/pocket-ref.clips`, `orpheus/voiced.py` | The default voice: Pocket TTS on the CPU cloning a reference built from the listed game clips (`./install.sh --stage pocket`); the socket server it shares with qtts.py |
+| `orpheus/qtts.py`, `orpheus/qtts_finetune/` | Opt-in Qwen3-TTS fine-tune voice (`IGNIS_TTS_ENGINE=qwen3tts`, `./install.sh --stage qtts`) and its recipe |

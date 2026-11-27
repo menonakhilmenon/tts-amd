@@ -40,7 +40,7 @@ SMART_MODEL="hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q3_K_XL"
 EMBED_MODEL="qwen3-embedding:0.6b"
 VOICE_MODEL_NAME="ignis-orpheus"
 
-STAGES=(preflight relocate container rocm venv ollama opencode services validate qtts pocket)
+STAGES=(preflight relocate container rocm venv ollama pocket opencode services validate qtts)
 
 DRY_RUN=0
 ASSUME_YES=0
@@ -501,20 +501,18 @@ stage_qtts() {
 # Stage: pocket (opt-in: runs only as `--stage pocket`)
 # ---------------------------------------------------------------------------
 
-# The Pocket TTS voice (orpheus/pocket.py, IGNIS_TTS_ENGINE=pocket, CPU only),
+# The Pocket TTS voice (orpheus/pocket.py), Ignis's default voice (CPU only),
 # in its own --target overlay for the same reason as qtts. Its other deps
 # (einops, safetensors, sentencepiece, tokenizers, scipy...) are already in
 # .venv. The weights are gated on Hugging Face (kyutai/pocket-tts): accept
-# the terms once; they download on first start. The reference clip
-# orpheus/pocket-ref.wav is a local artefact (15 s of game audio).
+# the terms once (and `hf auth login`); they download on first start. The
+# reference orpheus/pocket-ref.wav is game audio, so not in git: the first
+# start builds it from the clips named in orpheus/pocket-ref.clips (in
+# orpheus/training_data_v11), else the voice falls back to a stock one.
 POCKET_PKGS=(pocket-tts==4.0.1 typer==0.29.3)
 
 stage_pocket() {
-    step "Pocket TTS voice (opt-in)"
-    if [ "$ONLY_STAGE" != pocket ]; then
-        info "skipped: opt-in, run ./install.sh --stage pocket"
-        return 0
-    fi
+    step "Pocket TTS voice (the default voice)"
     run "$VENV_PY" -m pip install -q --no-deps --upgrade \
         --target "${REPO_DIR}/orpheus/pocket-pydeps" "${POCKET_PKGS[@]}"
     if [ "$DRY_RUN" -eq 0 ]; then
@@ -523,9 +521,18 @@ stage_pocket() {
         else
             warn "pocket_tts does not import; run: .venv/bin/python orpheus/pocket.py say test -o /dev/shm/t.wav"
         fi
-        [ -f "${REPO_DIR}/orpheus/pocket-ref.wav" ] \
-            && ok "reference clip at orpheus/pocket-ref.wav" \
-            || warn "no orpheus/pocket-ref.wav: copy ~15 s of clean Ignis audio there (24 kHz wav)"
+        if [ -f "${REPO_DIR}/orpheus/pocket-ref.wav" ]; then
+            ok "reference clip at orpheus/pocket-ref.wav"
+        elif "$VENV_PY" -c "import sys; sys.argv=['x']; sys.path.insert(0, '${REPO_DIR}/orpheus'); import pocket; sys.exit(0 if pocket.build_reference() else 1)" 2>/dev/null; then
+            ok "built orpheus/pocket-ref.wav from orpheus/pocket-ref.clips"
+        else
+            warn "no orpheus/pocket-ref.wav and its clips are missing: Ignis will speak with a stock voice (see orpheus/pocket.py)"
+        fi
+        if "$VENV_PY" -c "import huggingface_hub as h; h.hf_hub_download('kyutai/pocket-tts', 'README.md')" >/dev/null 2>&1; then
+            ok "Hugging Face access to kyutai/pocket-tts"
+        else
+            warn "cannot download kyutai/pocket-tts: accept its terms at huggingface.co/kyutai/pocket-tts and run 'hf auth login'"
+        fi
     fi
 }
 

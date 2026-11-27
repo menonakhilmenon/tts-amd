@@ -303,11 +303,31 @@ def snac_alive():
         return False
 
 
+HOST_VOICES = {"qwen3tts": "qtts.py", "pocket": "pocket.py"}
+
+
 def ensure_snac(timeout=120):
-    """ignis-web.py:_ensure_snac_blocking, minus the logging: ollama first,
-    then `speak.py serve` inside the distrobox (the GPU lives there)."""
+    """ignis-web.py:_ensure_snac_blocking, minus the logging: the voice of
+    IGNIS_TTS_ENGINE (default pocket). pocket/qwen3tts are host daemons;
+    orpheus is ollama first, then `speak.py serve` inside the distrobox."""
     if snac_alive():
         return True
+    engine = os.environ.get("IGNIS_TTS_ENGINE", "pocket")
+    if engine in HOST_VOICES:
+        print("starting the %s voice daemon..." % engine, file=sys.stderr)
+        env = dict(os.environ)
+        env.pop("HSA_OVERRIDE_GFX_VERSION", None)
+        with open(SNAC_LOG, "a") as logf:
+            subprocess.Popen([os.path.join(REPO, ".venv", "bin", "python"),
+                              os.path.join(REPO, "orpheus", HOST_VOICES[engine]),
+                              "serve"], stdout=logf, stderr=logf, env=env,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            time.sleep(0.5)
+            if snac_alive():
+                return True
+        return False
     if subprocess.run(["curl", "-sf", "http://localhost:8000/api/tags"],
                       capture_output=True).returncode != 0:
         print("starting ollama...", file=sys.stderr)

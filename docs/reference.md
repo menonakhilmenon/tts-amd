@@ -367,7 +367,7 @@ Ollama reload Qwen per call and evict the TTS model.
 | `IGNIS_WEB_RELEASE_GPU` | `1` | Unload Ollama models and stop SNAC when the last tab closes; `0` keeps them resident |
 | `IGNIS_WEB_WARM` | `1` | Warm Qwen when the first tab connects; `0` disables |
 | `IGNIS_LEXICON` | `orpheus/lexicon.toml` | Pronunciation dictionary read by `pronounce.normalize` (re-read when its mtime changes; a broken edit keeps the last good copy) |
-| `IGNIS_TTS_ENGINE` | `orpheus` | Voice daemon behind `orpheus/.snac.sock`: `orpheus` (Ollama `ignis-orpheus` + SNAC), `qwen3tts` (`orpheus/qtts.py`, opt-in; `./install.sh --stage qtts`) or `pocket` (`orpheus/pocket.py`, CPU only, no VRAM; `./install.sh --stage pocket`). Read by ignis-web (replaces a daemon of another engine on next use) and `_speak_raw`; set it in the ignis-web unit (`systemctl --user edit ignis-web`) and restart it |
+| `IGNIS_TTS_ENGINE` | `pocket` | Voice daemon behind `orpheus/.snac.sock`: `pocket` (`orpheus/pocket.py`, CPU only, no VRAM; reference built from `orpheus/pocket-ref.clips`), `orpheus` (Ollama `ignis-orpheus` + SNAC) or `qwen3tts` (`orpheus/qtts.py`, opt-in; `./install.sh --stage qtts`). Read by ignis-web (replaces a daemon of another engine on next use), `_speak_raw`, validate-web and the speak eval; to change it, `systemctl --user edit ignis-web` → `Environment=IGNIS_TTS_ENGINE=orpheus`, then restart |
 | `QTTS_MODEL` | `orpheus/ignis-qtts` | qtts.py: fine-tuned custom-voice checkpoint; if absent, Base model cloning `QTTS_REF` (`orpheus/qtts-ref.wav` + `.txt`) |
 | `POCKET_REF` / `POCKET_THREADS` | `orpheus/pocket-ref.wav` / `4` | pocket.py: the Ignis clip it clones zero-shot; CPU threads |
 | `QTTS_SCHED` | `3,4,6,8` | qtts.py: streaming chunk sizes in 80 ms frames, last repeats |

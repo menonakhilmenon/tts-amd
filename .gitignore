@@ -41,7 +41,7 @@ orpheus/qtts-pydeps/
 orpheus/ignis-qtts*/
 orpheus/qtts-ref.*
 orpheus/pocket-pydeps/
-orpheus/pocket-ref.*
+orpheus/pocket-ref*.wav
 orpheus/train_venv/
 orpheus/training_data*/
 orpheus/ignis_voice_lines/synthetic_clean/

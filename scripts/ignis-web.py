@@ -432,10 +432,10 @@ SMART_MODEL = os.environ.get(
     "hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q3_K_XL")
 SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "99"))
 WARM_BRAIN = os.environ.get("IGNIS_WEB_WARM", "1") != "0"
-# Which voice daemon serves orpheus/.snac.sock: "orpheus" (Ollama
-# ignis-orpheus + SNAC in the container), "qwen3tts" (orpheus/qtts.py) or
-# "pocket" (orpheus/pocket.py, CPU only).
-TTS_ENGINE = os.environ.get("IGNIS_TTS_ENGINE", "orpheus")
+# Which voice daemon serves orpheus/.snac.sock: "pocket" (the default since
+# 2026-11-27: orpheus/pocket.py, CPU only), "orpheus" (Ollama ignis-orpheus +
+# SNAC in the container) or "qwen3tts" (orpheus/qtts.py).
+TTS_ENGINE = os.environ.get("IGNIS_TTS_ENGINE", "pocket")
 HOST_VOICES = {"qwen3tts": "qtts.py", "pocket": "pocket.py"}
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 
