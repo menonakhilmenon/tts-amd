@@ -1457,12 +1457,23 @@ async def on_segment(samples, duration, mode="openmic"):
         except Exception as e:                           # noqa: BLE001
             log("voiceprint check failed (passing): %s" % e)
     if vp is not None and mode != "ptt" and vp["drop"]:
-        VOICEPRINT.log(dict(vp, source=mode, dropped=True))
-        log("dropped %.1fs of open-mic speech: not the user's voice (%.2f < %.2f)"
-            % (vp["speech"], vp["score"], ignis_voiceprint.THRESH))
-        hub.broadcast({"t": "log", "level": "info",
-                       "msg": "ignored %.1fs of speech that doesn't sound like you"
-                              " (voice match %.2f)" % (vp["speech"], vp["score"])})
+        # Still transcribed, never routed: the page shows it struck through
+        # ("not your voice"), so a wrongly dropped command is visible, and
+        # scores.jsonl gets the words to calibrate against.
+        text, conf, _ = await hub.loop.run_in_executor(
+            STT_POOL, _transcribe_blocking, samples)
+        VOICEPRINT.log(dict(vp, source=mode, dropped=True, text=(text or "")[:80]))
+        log("dropped %.1fs of open-mic speech: not the user's voice (%.2f < %.2f): %r"
+            % (vp["speech"], vp["score"], ignis_voiceprint.THRESH, (text or "")[:80]))
+        if text:
+            hub.transcript_seq += 1
+            tid = "h%d" % hub.transcript_seq
+            hub.broadcast({"t": "transcript", "id": tid, "text": text,
+                           "conf": conf, "source": "stt"})
+            hub.broadcast({"t": "verdict", "id": tid, "verdict": "voice",
+                           "detail": "doesn't sound like you (voice match %.2f,"
+                                     " needs %.2f)" % (vp["score"],
+                                                       ignis_voiceprint.THRESH)})
         return
     if vp is not None and mode != "ptt" and vp["enforcing"] and \
             vp["score"] >= ignis_voiceprint.BARGE_MIN and (

@@ -547,22 +547,23 @@ async def suite_voiceprint(args, res):
 
         await cli.stream(np.concatenate([impostor, tail]), args.speed)
         try:
-            await cli.wait(lambda e: e.get("t") == "log"
-                           and "doesn't sound like you" in (e.get("msg") or ""),
-                           args.stt_timeout, "voiceprint drop")
-            dropped = True
+            await cli.wait(lambda e: e.get("t") == "verdict", args.stt_timeout,
+                           "verdict for the impostor")
         except Timeout:
-            dropped = False
+            pass
         await asyncio.sleep(1.0)
+        v = cli.find("verdict")
         res.add("voiceprint-openmic-impostor-dropped",
-                dropped and not cli.find("transcript"),
-                "dropped before STT" if dropped and not cli.find("transcript")
-                else "transcripts=%r" % [e.get("text") for e in cli.find("transcript")])
+                len(v) == 1 and v[0].get("verdict") == "voice" and not cli.find("reply"),
+                "shown struck through, not routed: %r" % [
+                    e.get("text") for e in cli.find("transcript")]
+                if len(v) == 1 and v[0].get("verdict") == "voice"
+                else "verdicts=%r replies=%d" % (v, len(cli.find("reply"))))
 
         await cli.stream(np.concatenate([load_pcm16(user), tail]), args.speed)
         try:
-            await cli.wait(lambda e: e.get("t") == "transcript", args.stt_timeout,
-                           "user transcript")
+            await cli.wait(lambda e: e.get("t") == "verdict" and e.get("verdict") != "voice",
+                           args.stt_timeout, "user verdict")
             res.add("voiceprint-openmic-user-passes", True,
                     repr(cli.find("transcript")[-1].get("text")))
         except Timeout as e:

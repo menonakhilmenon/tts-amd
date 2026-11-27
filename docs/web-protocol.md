@@ -79,7 +79,7 @@ an unknown `t` with `{"t":"error","msg":"unknown message …"}`.
 | `{"t":"hello","session":"…","mode":"…","engine":"whisper"\|"parakeet"}` | Accepted. **Sent twice**: unprompted on accept, and in reply to the client's `hello`. A client must not wait for it before sending its own `hello`, or both sides wait forever |
 | `{"t":"state","listening":bool,"speaking":bool,"thinking":bool,"mode":"…"}` | Any state change |
 | `{"t":"transcript","id":"h<n>","text":"…","conf":float\|null,"source":"stt"\|"typed"}` | What was heard. `id` is per-server-run and only correlates the `verdict` |
-| `{"t":"verdict","id":"h<n>","verdict":"answered"\|"noise"\|"silent"\|"timeout","detail":"…"}` | What the controller decided about that transcript. **Exactly one per `transcript`, always sent** (`answered` included). `detail` is tooltip prose, never parse it (§5.1) |
+| `{"t":"verdict","id":"h<n>","verdict":"answered"\|"noise"\|"silent"\|"timeout"\|"voice","detail":"…"}` | What the controller decided about that transcript (`voice`: the server's voiceprint gate dropped it before the controller; it was transcribed only to be shown). **Exactly one per `transcript`, always sent** (`answered` included). `detail` is tooltip prose, never parse it (§5.1) |
 | `{"t":"reply","text":"…","final":bool}` | Controller reply text. Currently always `final:true` with the complete reply; if partials are ever added, `text` is **cumulative** |
 | `{"t":"flush"}` | **Drop the playback buffer immediately** (barge-in) |
 | `{"t":"audio_end"}` | Current utterance finished streaming |

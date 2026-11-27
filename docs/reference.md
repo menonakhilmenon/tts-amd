@@ -364,7 +364,7 @@ Ollama reload Qwen per call and evict the TTS model.
 | `IGNIS_WEB_LOG` | `<repo>/.voice/web.log` | Log, rotated by rename at 2 MB |
 | `IGNIS_WEB_LEAD` | `0.25` | Seconds of playback lead TTS sends are paced to |
 | `IGNIS_VOICEPRINT` | `auto` | `auto` (shadow until 20 s / 5 pieces are enrolled, then enforce), `enforce`, `shadow` (score and log only), `off` (no model) |
-| `IGNIS_VOICEPRINT_MIN` | `0.40` | Open-mic segments with ≥ 2 s of speech scoring below this are dropped (centroid cosine; user 0.50–0.77, TV ≤ 0.24 on 2026-11-27) |
+| `IGNIS_VOICEPRINT_MIN` | `0.30` | Open-mic segments with ≥ 2 s of speech scoring below this are not routed, shown struck through as "not your voice" (centroid cosine; user 0.41–0.77, TV ≤ 0.24 on 2026-11-27) |
 | `IGNIS_VOICEPRINT_MIN_SPEECH` / `_SHORT_MIN` | `2.0` / `0.10` | Shorter speech is judged only against the lower floor (1–2 s) or not at all (< 1 s) — short clips score unreliably |
 | `IGNIS_VOICEPRINT_BARGE_MIN` | `0.25` | Open-mic speech over Ignis stops him once it scores this (checked at 1 s and 2 s of speech) |
 | `IGNIS_VOICEPRINT_THREADS` | `2` | Torch CPU threads for the embedding |

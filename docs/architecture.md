@@ -149,7 +149,8 @@ Echo cancellation cannot remove a sound source the PC never sees, and on the eve
 shipped the offender was exactly that: the TV running its own apps. `scripts/ignis_voiceprint.py`
 embeds each open-mic segment with ECAPA-TDNN (speechbrain, 192-d, CPU, ~50 ms, silence
 trimmed) and scores its cosine to the centroid of the user's enrolled embeddings. Below
-`IGNIS_VOICEPRINT_MIN` (0.40) the segment is dropped before STT and the page says so.
+`IGNIS_VOICEPRINT_MIN` (0.30) the segment is never routed; it is still transcribed so the
+page shows it struck through ("ignored — not your voice") and a wrong drop is visible.
 Push-to-talk is the user by construction (holding the button proves it), so it is never
 gated and each transcribed PTT turn enrols itself; `ignis_voiceprint.py record` enrols from
 a minute of reading. `auto` mode only logs until 20 s / 5 pieces are enrolled.

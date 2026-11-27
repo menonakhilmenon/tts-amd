@@ -266,7 +266,8 @@
     line.classList.add('ignored');
     const tag = document.createElement('span');
     tag.className = 'verdict';
-    tag.textContent = verdict === 'noise' ? 'ignored — noise' : 'ignored — ' + verdict;
+    tag.textContent = verdict === 'noise' ? 'ignored — noise'
+      : verdict === 'voice' ? 'ignored — not your voice' : 'ignored — ' + verdict;
     if (detail) tag.title = detail;
     line.appendChild(tag);
   }

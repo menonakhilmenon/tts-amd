@@ -55,7 +55,10 @@ AGENTS_DIR = os.environ.get("IGNIS_AGENTS_DIR",
 VP_DIR = os.environ.get("IGNIS_VOICEPRINT_DIR",
                         os.path.join(AGENTS_DIR, "voiceprint"))
 MODE = os.environ.get("IGNIS_VOICEPRINT", "auto")
-THRESH = float(os.environ.get("IGNIS_VOICEPRINT_MIN", "0.40"))
+# 0.30: the user's real open-mic speech scored 0.41-0.54 on the first evening
+# (lower than the 0.50-0.77 of the enrolment), and segments at 0.30-0.35 were
+# dropped; the TV never passed 0.24 in calibration.
+THRESH = float(os.environ.get("IGNIS_VOICEPRINT_MIN", "0.30"))
 # Below MIN_SPEECH_S of (silence-trimmed) speech a segment is never dropped:
 # on the user's enrolment, 1.5 s clips scored < 0.40 21 % of the time, 2 s
 # clips ~never, and the TV never reached 0.35 at any length (2026-11-27).
