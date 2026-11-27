@@ -64,6 +64,7 @@ import json
 import os
 import secrets
 import socket
+import subprocess
 import sys
 import time
 
@@ -494,6 +495,96 @@ async def suite_audio(args, res):
                     % (100 * mean, scored, 100 * args.max_corpus_wer))
     finally:
         await cli.close()
+
+
+async def suite_voiceprint(args, res):
+    """The voiceprint gate over the real socket (scripts/ignis_voiceprint.py).
+
+    The sandbox profile is enrolled from the Ignis eval clips (the "user");
+    an impostor is a piper voice saying a safe sentence. Open mic: the
+    impostor is dropped before STT, the user is transcribed. Push-to-talk:
+    never gated (and enrols, so it runs last)."""
+    agents_dir = os.environ.get("IGNIS_AGENTS_DIR")
+    if not agents_dir or agents_dir.startswith(os.path.join(REPO, ".voice")):
+        res.add("voiceprint-sandboxed", False,
+                "refusing: IGNIS_AGENTS_DIR must be a sandbox (it enrols a profile)")
+        return
+    enrol = [os.path.join(CLIP_DIR, "clip%02d.wav" % i)
+             for i in (1, 2, 3, 6, 7, 8, 12, 13, 14, 15, 17)]
+    enrol = [p for p in enrol if os.path.exists(p)]
+    user = os.path.join(CLIP_DIR, "clip11.wav")
+    piper_model = os.path.expanduser("~/.local/share/piper/en_US-lessac-medium.onnx")
+    if len(enrol) < 8 or not os.path.exists(user) or not os.path.exists(piper_model):
+        res.add("voiceprint-inputs", False,
+                "need eval clips (stt-eval.py --render) and the piper lessac voice")
+        return
+    r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "ignis_voiceprint.py"),
+                        "enroll", *enrol], capture_output=True, text=True, timeout=180)
+    res.add("voiceprint-enrolled", r.returncode == 0,
+            (r.stdout.strip().splitlines() or [r.stderr.strip()[-200:]])[-1])
+    if r.returncode:
+        return
+    import wave
+    from piper import PiperVoice
+    imp_path = os.path.join(os.environ.get("TMPDIR", "/dev/shm"),
+                            "ignis-vp-impostor-%d.wav" % os.getpid())
+    with wave.open(imp_path, "wb") as w:
+        PiperVoice.load(piper_model).synthesize_wav(stt_eval().SENTENCES[11], w)
+    impostor = load_pcm16(imp_path)
+    os.unlink(imp_path)
+    tail = np.zeros(int(2.5 * SR), "<i2")       # lets the open-mic segment close
+
+    cli = await Client(args.base, args.token, mode="openmic").connect()
+    try:
+        await cli.send({"t": "mode", "mode": "openmic"})
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 60:       # the model loads on first activation
+            if args.log and "voiceprint loaded" in open(args.log, errors="replace").read():
+                break
+            await asyncio.sleep(0.5)
+        res.add("voiceprint-loaded", time.monotonic() - t0 < 60,
+                "%.1fs" % (time.monotonic() - t0))
+
+        await cli.stream(np.concatenate([impostor, tail]), args.speed)
+        try:
+            await cli.wait(lambda e: e.get("t") == "log"
+                           and "doesn't sound like you" in (e.get("msg") or ""),
+                           args.stt_timeout, "voiceprint drop")
+            dropped = True
+        except Timeout:
+            dropped = False
+        await asyncio.sleep(1.0)
+        res.add("voiceprint-openmic-impostor-dropped",
+                dropped and not cli.find("transcript"),
+                "dropped before STT" if dropped and not cli.find("transcript")
+                else "transcripts=%r" % [e.get("text") for e in cli.find("transcript")])
+
+        await cli.stream(np.concatenate([load_pcm16(user), tail]), args.speed)
+        try:
+            await cli.wait(lambda e: e.get("t") == "transcript", args.stt_timeout,
+                           "user transcript")
+            res.add("voiceprint-openmic-user-passes", True,
+                    repr(cli.find("transcript")[-1].get("text")))
+        except Timeout as e:
+            res.add("voiceprint-openmic-user-passes", False, str(e))
+
+        await cli.send({"t": "mode", "mode": "ptt"})
+        before = len(cli.find("transcript"))
+        await cli.utter(impostor, args.speed, args.settle)
+        try:
+            await cli.wait(lambda e, b=before: e.get("t") == "transcript"
+                           and len(cli.find("transcript")) > b,
+                           args.stt_timeout, "push-to-talk transcript")
+            res.add("voiceprint-ptt-never-gated", True,
+                    repr(cli.find("transcript")[-1].get("text")))
+        except Timeout as e:
+            res.add("voiceprint-ptt-never-gated", False, str(e))
+    finally:
+        await cli.close()
+        # Later suites (bargein) share this sandbox: an enrolled profile
+        # would make them voice-checked.
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(agents_dir, "voiceprint", "profile.npz"))
 
 
 async def suite_ptt(args, res):
@@ -1600,9 +1691,9 @@ async def suite_verdict(args, res):
 SUITES = {"audio": suite_audio, "ptt": suite_ptt, "presence": suite_presence,
           "ops": suite_ops, "rowops": suite_rowops, "verdict": suite_verdict,
           "security": suite_security, "bargein": suite_bargein,
-          "ttl": suite_ttl}
+          "ttl": suite_ttl, "voiceprint": suite_voiceprint}
 ALL_SUITES = ["audio", "ptt", "presence", "ops", "rowops", "verdict",
-              "security", "bargein", "ttl"]
+              "security", "bargein", "ttl", "voiceprint"]
 
 
 def read_token(path):

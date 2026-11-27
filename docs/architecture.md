@@ -97,8 +97,8 @@ speakers and mic and makes that pair the defaults, so the page's mic is already 
 minus everything the PC plays, Ignis included; the browser's canceller then works on the
 remainder. Measured: 25 s of loud speech played by the PC went from a word-perfect
 transcript to no recognisable words (20-40 dB down), while sound the PC does not play
-passes. A TV running its own apps is not PC audio and stays audible: that needs a
-speaker check, not echo cancellation. The unit owns the PipeWire-side state: it re-applies
+passes. A TV running its own apps is not PC audio and stays audible: the voiceprint
+gate (§3.5a) handles that. The unit owns the PipeWire-side state: it re-applies
 itself when devices change or come back after a reboot, and reloads on a new real
 speaker/mic chosen in the desktop (`systemctl --user disable --now ignis-aec` reverts to
 browser AEC alone).
@@ -131,8 +131,8 @@ disconnect releases the GPU at once (`ollama.sh unload`, then the SNAC daemon;
 - **Scratch WAVs go to `/dev/shm/ignis-web/`**, which the container shares, so the
   highest-churn file in the pipeline never touches a disk.
 - **PTT and open mic.** In PTT mode the segment is bounded by the button. In open-mic mode
-  every segment goes to the controller, whose noise gates (§4, §10.2) reject media. There is no
-  wake word on this path.
+  every segment passes the voiceprint gate (§3.5a) and then goes to the controller, whose
+  noise gates (§4, §10.2) reject the rest of the media. There is no wake word on this path.
 
 ### 3.5 Barge-in and the speech queue
 
@@ -142,6 +142,29 @@ per-utterance TTL. Speech onset while speaking cancels the utterance, drains the
 within one render quantum; sends are paced near real time (`IGNIS_WEB_LEAD`) so a flush loses
 little. `duck.sh` lowers other PC audio meanwhile (`IGNIS_WEB_DUCK=0`). The controller
 subprocess is never awaited on the event loop: it speaks by POSTing back to this server.
+
+### 3.5a The voiceprint gate
+
+Echo cancellation cannot remove a sound source the PC never sees, and on the evening it
+shipped the offender was exactly that: the TV running its own apps. `scripts/ignis_voiceprint.py`
+embeds each open-mic segment with ECAPA-TDNN (speechbrain, 192-d, CPU, ~50 ms, silence
+trimmed) and scores its cosine to the centroid of the user's enrolled embeddings. Below
+`IGNIS_VOICEPRINT_MIN` (0.40) the segment is dropped before STT and the page says so.
+Push-to-talk is the user by construction (holding the button proves it), so it is never
+gated and each transcribed PTT turn enrols itself; `ignis_voiceprint.py record` enrols from
+a minute of reading. `auto` mode only logs until 20 s / 5 pieces are enrolled.
+
+Measured 2026-11-27 (Blue mic, after `ignis-aec`, user's 45 s enrolment): user 0.50–0.77
+leave-one-out, TV segments ≤ 0.24, nine synthetic voices played through the room ≤ 0.29.
+Short speech is the weak spot: at 1 s the user's own clips scored under 0.40 half the time,
+at 2 s almost never. So speech under 2 s is dropped only below 0.10 and under 1 s never;
+short TV fragments still meet the noise gates. Barge-in is the same trade with the costs
+reversed (a false stop loses a sentence, a missed one talks over the user): open-mic
+speech over Ignis stops him once 1 s, or else 2 s, of it scores ≥ 0.25, a whole accepted
+segment stops him, and PTT stops him at once. Every scored segment goes to
+`agents/voiceprint/scores.jsonl`; `calibrate` reads the spread from real use. If the model
+cannot load, every voice passes (the gate fails open; going deaf is worse than hearing
+the TV).
 
 ### 3.6 The board and the map
 

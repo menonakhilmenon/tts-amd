@@ -445,6 +445,16 @@ stage_venv() {
     info "ensuring PyTorch is the ROCm build, not CUDA"
     run "${REPO_DIR}/scripts/ollama.sh" fix-torch
 
+    # The voiceprint gate's model (public, ~80 MB). Without it ignis-web
+    # still runs; every voice passes the gate.
+    if [ "$DRY_RUN" -eq 0 ]; then
+        if "$VENV_PY" -c "import huggingface_hub as h; h.snapshot_download('speechbrain/spkrec-ecapa-voxceleb')" >/dev/null 2>&1; then
+            ok "voiceprint model (speechbrain/spkrec-ecapa-voxceleb) cached"
+        else
+            warn "could not fetch speechbrain/spkrec-ecapa-voxceleb: the voiceprint gate will pass every voice"
+        fi
+    fi
+
     if [ "$DRY_RUN" -eq 0 ]; then
         if in_container "${VENV_PY} -c 'import torch; print(torch.__version__); print(torch.cuda.is_available())'" 2>/dev/null | tail -1 | grep -qi true; then
             ok "PyTorch sees the GPU"

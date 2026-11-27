@@ -386,6 +386,9 @@ fi
 say "Push-to-talk gating"
 run_suite ptt
 
+say "Voiceprint gate (open mic drops a voice that isn't the enrolled one)"
+run_suite voiceprint
+
 say "Segmenter (constants must not drift from ignis-handsfree.py)"
 R="$("$VENV_PY" - "$REPO_DIR" <<'PYEOF'
 import importlib.util, os, sys

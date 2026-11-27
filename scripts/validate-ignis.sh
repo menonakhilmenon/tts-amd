@@ -1850,6 +1850,53 @@ for k in load-on-defaults placed-is-quiet new-output-reloads defaults-reclaimed 
     else bad "aec-$k" "$(grep "^$k " <<<"$AEC_OUT" || tail -3 <<<"$AEC_OUT")"; fi
 done
 
+say "Voiceprint gate (scripts/ignis_voiceprint.py)"
+# Policy, enrolment and scoring with a fake embedder: a sample's "voice" is
+# its first value, so no model loads. Scratch profile dir.
+VP_TMP="$(mktemp -d /dev/shm/ignis-vp.XXXXXX)"
+VP_OUT="$(IGNIS_VOICEPRINT=auto "${REPO_DIR}/.venv/bin/python" - "$REPO_DIR" "$VP_TMP" 2>&1 <<'PYEOF'
+import sys, numpy as np
+sys.path.insert(0, sys.argv[1] + "/scripts")
+import ignis_voiceprint as v
+rng = np.random.default_rng(0)
+base = {k: rng.standard_normal(192) for k in ("user", "tv", "other")}
+def fake(x):                      # voice id in x[0]; small per-utterance jitter
+    k = ["user", "tv", "other"][int(round(x[0] * 10))]
+    return base[k] + 0.3 * rng.standard_normal(192)
+def utt(k, s=2.5, lead=0.0):          # level 0.1 throughout (trim keeps it), id in x[0]
+    x = np.full(int(s * v.SR), 0.1, np.float32); x[0] = ["user", "tv", "other"].index(k) / 10
+    return np.concatenate([x, np.zeros(int(lead * v.SR), np.float32)])
+vp = v.Voiceprint(vp_dir=sys.argv[2], embedder=fake)
+r = vp.check(utt("tv"), 2.0)
+print("unenrolled-passes", r["verdict"] == "unenrolled" and not r["drop"] and not vp.enforcing())
+for _ in range(4):
+    vp.enroll(vp.embed(utt("user", 4)), 4.0)
+print("shadow-until-enough", not vp.enforcing() and not vp.check(utt("tv"), 2.0)["drop"])
+for _ in range(3):
+    vp.enroll(vp.embed(utt("user", 4)), 4.0)
+print("enforces-once-enrolled", vp.enforcing())
+print("user-passes", vp.check(utt("user"), 2.0)["verdict"] == "you")
+print("tv-dropped", vp.check(utt("tv"), 2.5)["drop"] and vp.check(utt("other"), 2.5)["drop"])
+print("under-1s-never-judged", not vp.check(utt("tv", 0.6), 0.6)["drop"])
+print("short-tier-drops-clear-mismatch", vp.check(utt("tv", 1.5), 1.5)["drop"])
+print("trim-drops-silent-tail", abs(len(v.trim(utt("user", 1.0, lead=1.4))) / v.SR - 1.0) < 0.15
+      and vp.check(utt("tv", 1.5, lead=1.4), 2.9)["speech"] < 1.7)
+print("shadow-never-drops", not v.decide(0.0, 99, 99, mode="shadow")[1])
+print("off-loads-nothing", not v.decide(0.0, 99, 99, mode="off")[1])
+for _ in range(v.MAX_EMB + 5):
+    vp.enroll(vp.embed(utt("user", 1)), 1.0)
+print("profile-capped", vp.enrolled()[0] == v.MAX_EMB)
+vp2 = v.Voiceprint(vp_dir=sys.argv[2], embedder=fake)   # what a second process sees
+print("profile-shared", vp2.enrolled() == vp.enrolled())
+PYEOF
+)"
+rm -rf "${VP_TMP:?}"
+for k in unenrolled-passes shadow-until-enough enforces-once-enrolled user-passes tv-dropped \
+         under-1s-never-judged short-tier-drops-clear-mismatch trim-drops-silent-tail shadow-never-drops off-loads-nothing profile-capped profile-shared; do
+    if grep -qx "$k True" <<<"$VP_OUT"; then ok "voiceprint-$k"
+    else bad "voiceprint-$k" "$(grep "^$k " <<<"$VP_OUT" || tail -3 <<<"$VP_OUT")"; fi
+done
+
 echo
 printf '\033[1mResult: %d passed, %d failed\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

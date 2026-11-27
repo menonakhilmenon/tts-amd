@@ -20,6 +20,8 @@ browser tab http://127.0.0.1:8787  (getUserMedia mic w/ browser AEC, AudioContex
    │ WebSocket: 16 kHz PCM frames / JSON control (PTT, open-mic, typed text, ops)
    ▼
 scripts/ignis-web.py  (host, .venv python)  VAD segmenter scripts/ignis_segment.py
+   │ open mic: voiceprint gate scripts/ignis_voiceprint.py (ECAPA, CPU) drops voices
+   │ that aren't the user's (the TV) and decides barge-in; push-to-talk enrols it
    │ segment WAV in /dev/shm
    ▼
 orpheus/.stt.sock  STT daemon (faster-whisper small, CPU int8, hotwords, fix_vocab)
@@ -221,6 +223,7 @@ voice — never by guessing.
 | `scripts/ignis_ops.py` | The command layer: every op, its schema, guards, confirm tokens |
 | `scripts/ignis_agents.py`, `scripts/ignis_noise.py`, `scripts/ignis_memory.py` | Job/registry reader + page snapshot; noise heuristic; memory, dream, recall |
 | `scripts/ignis-web.py`, `scripts/ignis_segment.py`, `web/` | Browser front-end server, VAD segmenter, page (index.html, app.js, worklets) |
+| `scripts/ignis_voiceprint.py` | Voiceprint gate: ECAPA speaker check on open-mic segments and barge-in; `record`/`enroll`/`calibrate` CLI; profile in `.voice/agents/voiceprint/` (biometric, local only) |
 | `scripts/ignis-job.sh`, `scripts/ignis-remind.sh` | Detached job runner; reminder firer (systemd-run timers) |
 | `scripts/agent-registry.sh`, `scripts/claude-*-hook.sh`, `opencode-plugin/voice.js` | Registry writer and the agent integrations |
 | `scripts/llm.sh` | `llm_run_local` (Qwen) and `llm_run` (cloud, dream only) |

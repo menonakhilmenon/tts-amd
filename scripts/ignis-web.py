@@ -84,6 +84,7 @@ from ipc import sock_recv_json, sock_send_json  # noqa: E402
 # The hands-free listener's tuned VAD state machine (hysteresis, 512 ms
 # preroll, min-segment retry). Import it; never re-implement it.
 from ignis_segment import CHUNK, SR, Segmenter  # noqa: E402
+import ignis_voiceprint  # noqa: E402
 # The same registry/job readers as the spoken status report, so the panel
 # can never disagree with what he says out loud.
 import ignis_agents  # noqa: E402
@@ -523,6 +524,16 @@ CTL_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ctl")
 STT_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
 SNAC_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snac")
 VAD_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vad")
+# Voiceprint (ECAPA, CPU): one segment at a time; loads lazily.
+VP_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vp")
+VOICEPRINT = ignis_voiceprint.Voiceprint()
+# Voice-checked barge-in: with the voiceprint enforcing, open-mic speech over
+# Ignis stops him only once it sounds like the user (a TV must not cut him
+# off): checked after 1 s of speech and again after 2 s, against the lenient
+# ignis_voiceprint.BARGE_MIN. Push-to-talk and an un-enrolled profile stop
+# him at once; a whole accepted segment stops him too (on_segment).
+BARGE_CHECKS_S = (1.0, 2.0)
+PREROLL_S = 0.512
 AUX_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aux")
 # duck.sh on/off get one ordered worker: on a shared pool a short utterance's
 # `off` could run before its `on` and leave other audio ducked.
@@ -552,6 +563,8 @@ class Session:
         self.audio_in = asyncio.Queue(maxsize=AUDIO_Q_MAX)
         self.tail = b""              # partial mic frame carried between reads
         self.seg = None              # Segmenter, only while active
+        self.barge = None            # None | "pending" | "checking" | "done"
+        self.barge_at = 0            # index into BARGE_CHECKS_S
         self.closing = False
         self._overflow_logged = 0.0
 
@@ -1432,8 +1445,30 @@ async def run_command(text, conf=None, sig=None, source="stt"):
         return reply
 
 
-async def on_segment(samples, duration):
-    """A VAD-bounded speech segment: transcribe it, then route it."""
+async def on_segment(samples, duration, mode="openmic"):
+    """A VAD-bounded speech segment: check the voice (open mic), transcribe
+    it, then route it. Push-to-talk is the user by construction: never
+    gated, and enrolled into the voiceprint when it transcribes."""
+    vp = None
+    if VOICEPRINT.ready():
+        try:
+            vp = await hub.loop.run_in_executor(
+                VP_POOL, VOICEPRINT.check, samples, duration)
+        except Exception as e:                           # noqa: BLE001
+            log("voiceprint check failed (passing): %s" % e)
+    if vp is not None and mode != "ptt" and vp["drop"]:
+        VOICEPRINT.log(dict(vp, source=mode, dropped=True))
+        log("dropped %.1fs of open-mic speech: not the user's voice (%.2f < %.2f)"
+            % (vp["speech"], vp["score"], ignis_voiceprint.THRESH))
+        hub.broadcast({"t": "log", "level": "info",
+                       "msg": "ignored %.1fs of speech that doesn't sound like you"
+                              " (voice match %.2f)" % (vp["speech"], vp["score"])})
+        return
+    if vp is not None and mode != "ptt" and vp["enforcing"] and \
+            vp["score"] >= ignis_voiceprint.BARGE_MIN and (
+            hub.speaking or (hub.speech_q and not hub.speech_q.empty())):
+        # A short "stop" ends before the barge-in check had its 0.8 s.
+        await cancel_speech("user spoke over Ignis (voice matched)")
     async with hub.cmd_lock:
         hub.thinking = True
         hub.state()
@@ -1443,6 +1478,12 @@ async def on_segment(samples, duration):
         finally:
             hub.thinking = False
             hub.state()
+    if vp is not None:
+        VOICEPRINT.log(dict(vp, source=mode, text=(text or "")[:80]))
+    if mode == "ptt" and text and vp is not None and \
+            duration >= ignis_voiceprint.ENROLL_MIN_DUR:
+        hub.loop.run_in_executor(VP_POOL, VOICEPRINT.enroll, vp["emb"],
+                                 duration, "ptt")
     if not text:
         log("segment %.1fs transcribed to nothing" % duration)
         hub.broadcast({"t": "log", "level": "info",
@@ -1495,9 +1536,61 @@ async def mic_pump(sess):
                 # Fired on the ONSET frame, which is what makes barge-in
                 # feel immediate.
                 if hub.speaking or (hub.speech_q and not hub.speech_q.empty()):
-                    await cancel_speech("user spoke over Ignis")
+                    if sess.mode != "ptt" and VOICEPRINT.enforcing():
+                        sess.barge = "pending"   # decided once it is heard
+                        sess.barge_at = 0
+                    else:
+                        await cancel_speech("user spoke over Ignis")
             elif ev["event"] == "segment":
-                asyncio.create_task(on_segment(ev["samples"], ev["duration"]))
+                sess.barge = None
+                asyncio.create_task(on_segment(ev["samples"], ev["duration"],
+                                               sess.mode))
+        if sess.barge == "pending":
+            cur = sess.seg.current()
+            if cur is None:
+                sess.barge = None
+            elif len(cur) >= (BARGE_CHECKS_S[sess.barge_at] + PREROLL_S) * SR:
+                sess.barge = "checking"
+                asyncio.create_task(voice_barge(sess, cur))
+
+
+async def voice_barge(sess, samples):
+    """Open-mic speech over Ignis with the voiceprint enforcing: stop him
+    if what has been heard so far sounds like the user (lenient threshold);
+    otherwise look again at the next BARGE_CHECKS_S mark."""
+    try:
+        r = await hub.loop.run_in_executor(VP_POOL, VOICEPRINT.check,
+                                           samples, len(samples) / SR)
+        mine = r["score"] is None or r["score"] >= ignis_voiceprint.BARGE_MIN
+    except Exception as e:                               # noqa: BLE001
+        log("voiceprint barge check failed (stopping anyway): %s" % e)
+        r, mine = {"score": None}, True
+    if sess.barge != "checking":
+        return                                           # segment ended first
+    if not mine:
+        sess.barge_at += 1
+        more = sess.barge_at < len(BARGE_CHECKS_S)
+        sess.barge = "pending" if more else "done"
+        log("speech over Ignis doesn't sound like the user (%.2f)%s"
+            % (r["score"], "" if more else ": not stopping"))
+        return
+    sess.barge = "done"
+    if hub.speaking or (hub.speech_q and not hub.speech_q.empty()):
+        await cancel_speech("user spoke over Ignis (voice matched)")
+
+
+async def ensure_voiceprint():
+    if ignis_voiceprint.MODE == "off" or VOICEPRINT.ready():
+        return
+    t0 = time.time()
+    ok = await hub.loop.run_in_executor(VP_POOL, VOICEPRINT.ensure)
+    if ok:
+        n, total = VOICEPRINT.enrolled()
+        log("voiceprint loaded in %.1fs (%d segments, %.0f s enrolled; %s)"
+            % (time.time() - t0, n, total,
+               "enforcing" if VOICEPRINT.enforcing() else "shadow"))
+    else:
+        log("voiceprint unavailable, every voice passes: %s" % VOICEPRINT.error)
 
 
 async def flush_ptt(sess):
@@ -1520,7 +1613,8 @@ async def flush_ptt(sess):
                                                 silence)
         for ev in events:
             if ev["event"] == "segment":
-                asyncio.create_task(on_segment(ev["samples"], ev["duration"]))
+                asyncio.create_task(on_segment(ev["samples"], ev["duration"],
+                                               "ptt"))
         if not sess.seg.in_speech:
             return
 
@@ -1540,6 +1634,7 @@ async def make_segmenter(sess):
     vad = await ensure_vad()
     # 1400 ms of silence ends a segment; 900 ms cut users off mid-thought.
     sess.seg = Segmenter(sil_ms=1400, max_s=25.0, vad=vad)
+    asyncio.create_task(ensure_voiceprint())
 
 
 # ------------------------------------------------------------------ the app

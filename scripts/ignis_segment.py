@@ -64,6 +64,14 @@ class Segmenter:
     def in_speech(self) -> bool:
         return self._in_speech
 
+    def current(self):
+        """The open segment so far (preroll included) as int16, or None
+        outside speech. Read-only: the voice-checked barge-in peeks at the
+        first second of an utterance without disturbing the state machine."""
+        if not self._in_speech or not self._frames:
+            return None
+        return np.concatenate(self._frames)
+
     def reset(self) -> None:
         """Drop all buffered/rolling state (e.g. on a fresh WS session or
         after a barge-in flush) without reloading the VAD model."""

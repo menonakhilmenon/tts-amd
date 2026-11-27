@@ -28,6 +28,13 @@ faster-whisper        # default STT engine; also bundles the Silero VAD the
 # --- misc ------------------------------------------------------------------
 requests
 
+# --- voiceprint gate (scripts/ignis_voiceprint.py, loaded by ignis-web) -----
+# ECAPA speaker embeddings on the CPU: open-mic speech that isn't the user's
+# voice (a TV, a video) is dropped. Pulls torchaudio, which `ollama.sh
+# fix-torch` (run right after this file) swaps for the ROCm build.
+speechbrain
+soundfile
+
 # --- optional: the Parakeet STT engine (STT_ENGINE=parakeet) ---------------
 # Faster than faster-whisper but emits no per-word confidence, so every
 # confidence-based noise gate downstream fails open. Leave these out unless you

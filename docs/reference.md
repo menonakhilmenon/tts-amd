@@ -142,7 +142,8 @@ auto-started daemons never inherit the lock fd.
 | `ignis_agents.py` | The one reader of job and registry records; the board snapshot; `is_private()` (fails closed). Writes nothing |
 | `ignis_memory.py` | Working/long-term/archival memory and the nightly dream: `dream`, `render`, `recall "<q>"`, `compact`, `status` |
 | `ignis_noise.py` | The one media/hallucination heuristic, `looks_like_noise(text, conf, comp, no_speech)`. Import it, never copy it |
-| `ignis_segment.py` | VAD hysteresis segmenter (`Segmenter(sil_ms, max_s, vad).feed(chunk)` on 512-sample int16 chunks at 16 kHz) shared by `ignis-web.py` |
+| `ignis_segment.py` | VAD hysteresis segmenter (`Segmenter(sil_ms, max_s, vad).feed(chunk)` on 512-sample int16 chunks at 16 kHz; `current()` peeks at the open segment) shared by `ignis-web.py` |
+| `ignis_voiceprint.py status\|record [--seconds N]\|enroll WAV…\|score WAV…\|calibrate\|reset` | Voiceprint gate (.venv; ECAPA on the CPU, loaded by ignis-web): open-mic speech that doesn't sound like the user is dropped before STT, and only the user's voice stops Ignis mid-sentence. Push-to-talk is never gated and enrols itself. `record` enrols you from a minute of reading; `calibrate` prints the score spread from real use. Profile `agents/voiceprint/profile.npz` |
 | `ignis-web.py` | Browser front-end server (FastAPI, host, `.venv`): sessions, presence flag, segmentation, speech queue, board. `--host`, `--port`, `--print-token` |
 | `ignis-handsfree.py` | Retired always-on wake-word listener (service disabled; code kept) |
 | `llm.sh` | Sourced library (mode 644): `llm_run_local "<prompt>" [temp] [max-time]` (Qwen, `num_ctx` 8192), `llm_run "<prompt>"` (cloud via OpenCode `--agent oneshot`; dream only), `ensure_opencode` |
@@ -362,6 +363,11 @@ Ollama reload Qwen per call and evict the TTS model.
 | `IGNIS_WEB_ORIGINS` / `IGNIS_WEB_HOSTS` | unset | Extra allowed `Origin` / `Host` values (comma-separated) |
 | `IGNIS_WEB_LOG` | `<repo>/.voice/web.log` | Log, rotated by rename at 2 MB |
 | `IGNIS_WEB_LEAD` | `0.25` | Seconds of playback lead TTS sends are paced to |
+| `IGNIS_VOICEPRINT` | `auto` | `auto` (shadow until 20 s / 5 pieces are enrolled, then enforce), `enforce`, `shadow` (score and log only), `off` (no model) |
+| `IGNIS_VOICEPRINT_MIN` | `0.40` | Open-mic segments with ≥ 2 s of speech scoring below this are dropped (centroid cosine; user 0.50–0.77, TV ≤ 0.24 on 2026-11-27) |
+| `IGNIS_VOICEPRINT_MIN_SPEECH` / `_SHORT_MIN` | `2.0` / `0.10` | Shorter speech is judged only against the lower floor (1–2 s) or not at all (< 1 s) — short clips score unreliably |
+| `IGNIS_VOICEPRINT_BARGE_MIN` | `0.25` | Open-mic speech over Ignis stops him once it scores this (checked at 1 s and 2 s of speech) |
+| `IGNIS_VOICEPRINT_THREADS` | `2` | Torch CPU threads for the embedding |
 | `IGNIS_WEB_SLICE` | `0.04` | TTS forward slice, seconds |
 | `IGNIS_WEB_DUCK` | `1` | `0` = don't duck other PC audio while the tab speaks |
 | `IGNIS_WEB_IDLE_DEAD` | `75` | Seconds of client silence before the reaper drops a session |
@@ -431,6 +437,7 @@ shared JSON is written tmp + `os.replace`; lock files are opened in append mode
 | `duck-*`, `gamemode.state`, `*-recording.wav` | Ducking state; game mode on (bench skips); `listen` scratch |
 | `agents/` | Controller state (`IGNIS_AGENTS_DIR`) and the registry (`IGNIS_REGISTRY_ROOT`); `agents/memory/` holds `long-term.json`, `state.json`, `last-status.json`, `facts-emb.jsonl`, `archive/` |
 | `agents/inbox/claude-<sid>.json` | Queued relay, consumed once by the Stop hook |
+| `agents/voiceprint/` | `profile.npz` (the user's voice embeddings, newest 60; biometric, never leaves the machine), `scores.jsonl` (every scored segment: source, score, verdict, text), `enroll-last.wav` (the last `record`) |
 
 Elsewhere: `orpheus/.snac-daemon.log`, `/tmp/ollama-server.log`,
 `<repo>/.opencode-serve.log`, `/dev/shm/ignis-web/` (web STT scratch WAVs), and the
@@ -537,7 +544,13 @@ Audio the **PC** plays (games, videos, music) is cancelled by `ignis-aec`:
 `python3 scripts/ignis-aec.py status` must show the module, the real speakers and mic, and
 `default: ignis_aec_sink / ignis_aec_source`. An app pinned to a real device bypasses it
 (`pactl list sink-inputs`, `target.object`). A TV playing its own apps is not PC audio and
-cannot be cancelled. The gates are `scripts/ignis_noise.py` (`IGNIS_NOISE_CONF/-COMP/-NO_SPEECH`); raise the
+cannot be cancelled: the voiceprint gate drops it in open mic instead.
+`.venv/bin/python scripts/ignis_voiceprint.py status` must say `enforcing`; if it says
+shadow, enrol (`… record`, or hold push-to-talk for a few sentences). `web.log` names each
+drop (`dropped 2.4s of open-mic speech: not the user's voice`); speech under 2 s is judged
+leniently and under 1 s not at all, so short TV fragments still reach the gates below.
+If your own open-mic commands get dropped, run `… calibrate`, then `… record` again
+in your usual spot. The gates are `scripts/ignis_noise.py` (`IGNIS_NOISE_CONF/-COMP/-NO_SPEECH`); raise the
 floors before disabling anything, and keep `STT_ENGINE=whisper`. Confirmations are not at
 risk at any confidence: voice can arm an elevated dispatch or undo but only a click on
 the page redeems it.
@@ -548,6 +561,10 @@ On the browser path the system canceller (`ignis-aec`) removes everything the PC
 and the page's echo cancellation works on the rest (docs/architecture.md §3.2). If talking
 over him stopped working after it arrived, compare with it off:
 `systemctl --user stop ignis-aec` (restores the real devices; `start` puts it back).
+With the voiceprint enforcing, open-mic speech stops him only once it sounds like you
+(after 1 s, or 2 s, of speech; `web.log`: `speech over Ignis doesn't sound like the
+user`); push-to-talk always stops him at once. `IGNIS_VOICEPRINT=shadow` restores
+instant barge-in.
 
 **Doubled speech** means a guard is missing: internal sessions are titled
 `voicemode-internal`, the OpenCode server runs with `OPENCODE_TTS_DISABLE=1`, and hooks
