@@ -40,6 +40,8 @@ orpheus/ignis_model_merged*/
 orpheus/qtts-pydeps/
 orpheus/ignis-qtts*/
 orpheus/qtts-ref.*
+orpheus/pocket-pydeps/
+orpheus/pocket-ref.*
 orpheus/train_venv/
 orpheus/training_data*/
 orpheus/ignis_voice_lines/synthetic_clean/

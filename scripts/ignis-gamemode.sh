@@ -78,12 +78,15 @@ do_on() {
 
     # The SNAC vocoder daemon holds GPU memory too; agentspeak re-spawns
     # it on demand. Split pattern so our own cmdline can never match.
-    local a='speak.py' q='qtts.py'
+    local a='speak.py' q='qtts.py' p='pocket.py'
     if pkill -f "$a serve" 2>/dev/null; then
         echo "  SNAC daemon stopped"
     fi
     if pkill -f "$q serve" 2>/dev/null; then
         echo "  Qwen3-TTS voice daemon stopped"
+    fi
+    if pkill -f "$p serve" 2>/dev/null; then
+        echo "  Pocket TTS voice daemon stopped"
     fi
 
     echo "gamemode: ON — GPU is yours. 'ignis-gamemode off' when done."

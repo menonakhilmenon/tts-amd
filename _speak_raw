@@ -113,10 +113,11 @@ if [ "${IGNIS_WEB_SINK:-1}" != "0" ]; then
 fi
 # --- end web sink; fall through to the local-speaker path unchanged ---
 
-# IGNIS_TTS_ENGINE=qwen3tts: the voice is orpheus/qtts.py on the same socket
-# and protocol, run on the host (.venv's ROCm torch); it needs no Ollama.
+# IGNIS_TTS_ENGINE=qwen3tts|pocket: the voice is orpheus/qtts.py or pocket.py
+# on the same socket and protocol, run on the host; it needs no Ollama.
 ENGINE="${IGNIS_TTS_ENGINE:-orpheus}"
-if [ "$ENGINE" != qwen3tts ] && ! curl -sf "http://localhost:8000/api/tags" >/dev/null 2>&1; then
+case "$ENGINE" in qwen3tts) HOST_VOICE=qtts.py ;; pocket) HOST_VOICE=pocket.py ;; *) HOST_VOICE= ;; esac
+if [ -z "$HOST_VOICE" ] && ! curl -sf "http://localhost:8000/api/tags" >/dev/null 2>&1; then
     echo "Ollama not running, starting it..."
     "${REPO_DIR}/scripts/ollama.sh" start-ollama
 fi
@@ -126,9 +127,9 @@ ensure_daemon() {
         return 0
     fi
 
-    if [ "$ENGINE" = qwen3tts ]; then
-        echo "Starting Qwen3-TTS voice daemon..."
-        env -u HSA_OVERRIDE_GFX_VERSION setsid -f "$PYTHON" "${REPO_DIR}/orpheus/qtts.py" serve \
+    if [ -n "$HOST_VOICE" ]; then
+        echo "Starting the $ENGINE voice daemon..."
+        env -u HSA_OVERRIDE_GFX_VERSION setsid -f "$PYTHON" "${REPO_DIR}/orpheus/$HOST_VOICE" serve \
             >> "${REPO_DIR}/orpheus/.snac-daemon.log" 2>&1 < /dev/null
     else
         echo "Starting SNAC daemon..."

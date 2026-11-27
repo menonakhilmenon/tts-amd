@@ -40,7 +40,7 @@ SMART_MODEL="hf.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q3_K_XL"
 EMBED_MODEL="qwen3-embedding:0.6b"
 VOICE_MODEL_NAME="ignis-orpheus"
 
-STAGES=(preflight relocate container rocm venv ollama opencode services validate qtts)
+STAGES=(preflight relocate container rocm venv ollama opencode services validate qtts pocket)
 
 DRY_RUN=0
 ASSUME_YES=0
@@ -494,6 +494,38 @@ stage_qtts() {
         [ -f "${REPO_DIR}/orpheus/ignis-qtts/config.json" ] \
             && ok "fine-tuned voice at orpheus/ignis-qtts" \
             || warn "no orpheus/ignis-qtts: qtts.py falls back to cloning orpheus/qtts-ref.wav with the Base model"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Stage: pocket (opt-in: runs only as `--stage pocket`)
+# ---------------------------------------------------------------------------
+
+# The Pocket TTS voice (orpheus/pocket.py, IGNIS_TTS_ENGINE=pocket, CPU only),
+# in its own --target overlay for the same reason as qtts. Its other deps
+# (einops, safetensors, sentencepiece, tokenizers, scipy...) are already in
+# .venv. The weights are gated on Hugging Face (kyutai/pocket-tts): accept
+# the terms once; they download on first start. The reference clip
+# orpheus/pocket-ref.wav is a local artefact (15 s of game audio).
+POCKET_PKGS=(pocket-tts==4.0.1 typer==0.29.3)
+
+stage_pocket() {
+    step "Pocket TTS voice (opt-in)"
+    if [ "$ONLY_STAGE" != pocket ]; then
+        info "skipped: opt-in, run ./install.sh --stage pocket"
+        return 0
+    fi
+    run "$VENV_PY" -m pip install -q --no-deps --upgrade \
+        --target "${REPO_DIR}/orpheus/pocket-pydeps" "${POCKET_PKGS[@]}"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        if "$VENV_PY" -c "import sys; sys.path.insert(0, '${REPO_DIR}/orpheus/pocket-pydeps'); import pocket_tts" 2>/dev/null; then
+            ok "pocket_tts imports over .venv"
+        else
+            warn "pocket_tts does not import; run: .venv/bin/python orpheus/pocket.py say test -o /dev/shm/t.wav"
+        fi
+        [ -f "${REPO_DIR}/orpheus/pocket-ref.wav" ] \
+            && ok "reference clip at orpheus/pocket-ref.wav" \
+            || warn "no orpheus/pocket-ref.wav: copy ~15 s of clean Ignis audio there (24 kHz wav)"
     fi
 }
 

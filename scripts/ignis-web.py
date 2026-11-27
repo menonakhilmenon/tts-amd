@@ -330,11 +330,11 @@ def _snac_daemon_pids():
     and `speak.py serve` has several host-visible wrappers (dbox.sh,
     distrobox enter, podman exec, sh -c) carrying the same text. Only the
     final python process holds VRAM, so require argv to be exactly
-    [<python>, <REPO>/orpheus/speak.py, "serve"] — or orpheus/qtts.py, the
-    Qwen3-TTS daemon on the same socket. Wrappers start with bash/sh/podman,
+    [<python>, <REPO>/orpheus/speak.py, "serve"] — or orpheus/qtts.py /
+    pocket.py, the host-side voices on the same socket. Wrappers start with bash/sh/podman,
     and this server is named neither."""
     want = {os.path.realpath(os.path.join(REPO, "orpheus", f))
-            for f in ("speak.py", "qtts.py")}
+            for f in ("speak.py", "qtts.py", "pocket.py")}
     pids = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -433,8 +433,10 @@ SMART_MODEL = os.environ.get(
 SMART_NUM_GPU = int(os.environ.get("IGNIS_SMART_NUM_GPU", "99"))
 WARM_BRAIN = os.environ.get("IGNIS_WEB_WARM", "1") != "0"
 # Which voice daemon serves orpheus/.snac.sock: "orpheus" (Ollama
-# ignis-orpheus + SNAC in the container) or "qwen3tts" (orpheus/qtts.py).
+# ignis-orpheus + SNAC in the container), "qwen3tts" (orpheus/qtts.py) or
+# "pocket" (orpheus/pocket.py, CPU only).
 TTS_ENGINE = os.environ.get("IGNIS_TTS_ENGINE", "orpheus")
+HOST_VOICES = {"qwen3tts": "qtts.py", "pocket": "pocket.py"}
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:8000")
 
 
@@ -460,7 +462,7 @@ def _warm_brain_blocking():
     except Exception as e:
         log("brain warm-up failed (the first command will load it): %s" % e)
         return
-    if TTS_ENGINE == "qwen3tts":
+    if TTS_ENGINE in HOST_VOICES:
         # The voice is its own daemon, not an ollama model: start it now so
         # the first reply does not wait ~15 s for the model to load.
         _ensure_snac_blocking()
@@ -825,7 +827,7 @@ def _ensure_snac_blocking(timeout=90):
     """Start the voice daemon if none answers on the socket, or replace one
     of the other engine (IGNIS_TTS_ENGINE). Orpheus is the same sequence
     `_speak_raw` uses (ollama first, then speak.py serve inside the
-    distrobox); qwen3tts is orpheus/qtts.py on the host and needs no ollama."""
+    distrobox); qwen3tts and pocket are host daemons that need no ollama."""
     pong = _snac_ping()
     if pong is not None:
         if pong.get("engine", "orpheus") == TTS_ENGINE:
@@ -834,10 +836,11 @@ def _ensure_snac_blocking(timeout=90):
         log("voice daemon is %s, IGNIS_TTS_ENGINE wants %s: replacing it"
             % (pong.get("engine", "orpheus"), TTS_ENGINE))
         _stop_snac_blocking()
-    if TTS_ENGINE == "qwen3tts":
+    if TTS_ENGINE in HOST_VOICES:
         return _start_voice_daemon(
             [os.path.join(REPO, ".venv", "bin", "python"),
-             os.path.join(REPO, "orpheus", "qtts.py"), "serve"], timeout)
+             os.path.join(REPO, "orpheus", HOST_VOICES[TTS_ENGINE]), "serve"],
+            timeout)
     try:
         subprocess.run(["curl", "-sf", "http://localhost:8000/api/tags"],
                        capture_output=True, timeout=10, check=True)

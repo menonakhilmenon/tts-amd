@@ -365,8 +365,9 @@ Ollama reload Qwen per call and evict the TTS model.
 | `IGNIS_WEB_PRESENCE_LINGER` | `20` | Seconds the presence flag survives the last tab closing |
 | `IGNIS_WEB_RELEASE_GPU` | `1` | Unload Ollama models and stop SNAC when the last tab closes; `0` keeps them resident |
 | `IGNIS_WEB_WARM` | `1` | Warm Qwen when the first tab connects; `0` disables |
-| `IGNIS_TTS_ENGINE` | `orpheus` | Voice daemon behind `orpheus/.snac.sock`: `orpheus` (Ollama `ignis-orpheus` + SNAC) or `qwen3tts` (`orpheus/qtts.py`, opt-in; `./install.sh --stage qtts`). Read by ignis-web (replaces a daemon of the other engine on next use) and `_speak_raw`; set it in the ignis-web unit (`systemctl --user edit ignis-web`) and restart it |
+| `IGNIS_TTS_ENGINE` | `orpheus` | Voice daemon behind `orpheus/.snac.sock`: `orpheus` (Ollama `ignis-orpheus` + SNAC), `qwen3tts` (`orpheus/qtts.py`, opt-in; `./install.sh --stage qtts`) or `pocket` (`orpheus/pocket.py`, CPU only, no VRAM; `./install.sh --stage pocket`). Read by ignis-web (replaces a daemon of another engine on next use) and `_speak_raw`; set it in the ignis-web unit (`systemctl --user edit ignis-web`) and restart it |
 | `QTTS_MODEL` | `orpheus/ignis-qtts` | qtts.py: fine-tuned custom-voice checkpoint; if absent, Base model cloning `QTTS_REF` (`orpheus/qtts-ref.wav` + `.txt`) |
+| `POCKET_REF` / `POCKET_THREADS` | `orpheus/pocket-ref.wav` / `4` | pocket.py: the Ignis clip it clones zero-shot; CPU threads |
 | `QTTS_SCHED` | `3,4,6,8` | qtts.py: streaming chunk sizes in 80 ms frames, last repeats |
 | `IGNIS_WEB_AGENTS_POLL` | `4` | Board poll interval while a tab is open |
 | `IGNIS_WEB_SINK` | `1` | Read by `_speak_raw`: `0` always uses local `paplay` |
