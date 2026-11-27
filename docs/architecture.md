@@ -151,6 +151,13 @@ embeds each open-mic segment with ECAPA-TDNN (speechbrain, 192-d, CPU, ~50 ms, s
 trimmed) and scores its cosine to the centroid of the user's enrolled embeddings. Below
 `IGNIS_VOICEPRINT_MIN` (0.30) the segment is never routed; it is still transcribed so the
 page shows it struck through ("ignored — not your voice") and a wrong drop is visible.
+A TV that never pauses merges the user's words and its own into one segment, so the score
+is the best of the whole segment and its 1.5 s windows (hop 0.25 s); a segment that passes
+only on windows is cropped to them before STT, so the TV's words stay out of the command.
+A segment the gate vouches for (PTT, or a match) reaches the controller with
+`IGNIS_VOICE=you`, and the clarifier's "overheard media" verdict is overruled for it: on the
+first live evening "I have something playing in the background, can you hear that?" was
+discarded as media.
 Push-to-talk is the user by construction (holding the button proves it), so it is never
 gated and each transcribed PTT turn enrols itself; `ignis_voiceprint.py record` enrols from
 a minute of reading. `auto` mode only logs until 20 s / 5 pieces are enrolled.

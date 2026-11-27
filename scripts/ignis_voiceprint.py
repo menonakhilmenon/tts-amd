@@ -93,20 +93,39 @@ def _unit(v):
     return v / n if n > 0 else v
 
 
-def trim(x, frame=320):
-    """float32 audio -> the span from the first to the last frame within
+def trim_span(x, frame=320):
+    """(start, end) sample span from the first to the last frame within
     30 dB of the loudest (floor -50 dBFS), padded 100 ms. Segments carry a
     0.5 s lead-in and a 1.4 s silent tail; embedding them dilutes the voice."""
     n = len(x) // frame
     if n < 3:
-        return x
+        return 0, len(x)
     rms = np.sqrt(np.mean(x[:n * frame].reshape(n, frame) ** 2, axis=1) + 1e-12)
     db = 20 * np.log10(rms)
     on = np.nonzero(db > max(db.max() - 30, -50))[0]
     if not len(on):
-        return x
+        return 0, len(x)
     pad = 5
-    return x[max(0, on[0] - pad) * frame: min(n, on[-1] + 1 + pad) * frame]
+    return max(0, on[0] - pad) * frame, min(n, on[-1] + 1 + pad) * frame
+
+
+def trim(x, frame=320):
+    a, b = trim_span(x, frame)
+    return x[a:b]
+
+
+# Windowed scoring. With a TV talking non-stop the VAD never hears a gap, so
+# the user's words land in one segment with the TV's and the whole-segment
+# score is mostly TV ("Sounds good? I think this is better than..." 0.14,
+# 2026-11-27). The segment's score is therefore the best of its whole-score
+# and 1.5 s windows (hop 0.25 s); a segment that passes only on windows is
+# cropped to them before STT. Offline (user's enrolment spliced between TV
+# segments, 0.30): 1.2 s of the user kept 14/14, 0.7 s 13/14, TV alone 0/21,
+# 9 other voices 0/50. 1.0 s windows let a TV segment reach 0.39.
+WIN_S = 1.5
+HOP_S = 0.25
+MAX_WINDOWS = 64
+CROP_PAD_S = 0.3
 
 
 def knn_score(e, embs):
@@ -175,6 +194,18 @@ class Voiceprint:
             except Exception as e:                       # noqa: BLE001
                 self.error = "%s: %s" % (type(e).__name__, e)
                 return False
+
+    def embed_many(self, chunks):
+        """Equal-length float32 chunks -> [N, 192] unit vectors, one batch."""
+        if self._embedder is not None:
+            return np.stack([_unit(self._embedder(c)) for c in chunks])
+        if not self.ensure():
+            raise RuntimeError(self.error or "voiceprint model unavailable")
+        import torch
+        with torch.inference_mode():
+            e = self._model.encode_batch(torch.from_numpy(np.stack(chunks)))
+        e = e.reshape(len(chunks), -1).cpu().numpy()
+        return e / np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-9)
 
     def embed(self, samples, trimmed=False):
         """int16 or float32 mono 16 kHz -> unit 192-d vector (silence
@@ -252,12 +283,30 @@ class Voiceprint:
         """Score one segment. Returns {score, verdict, drop, speech, emb...};
         verdict 'short': too little speech to judge at THRESH (see
         MIN_SPEECH_S / SHORT_MIN), passed."""
-        x = trim(_float(samples))
+        full = _float(samples)
+        a, b = trim_span(full)
+        x = full[a:b]
         speech = len(x) / SR
         emb = self.embed(x, trimmed=True)
         embs, durs = self.profile()
         n, total = (0, 0.0) if embs is None else (len(embs), float(np.sum(durs)))
         score = knn_score(emb, embs)
+        crop = None
+        W, H = int(WIN_S * SR), int(HOP_S * SR)
+        if score is not None and score < THRESH and len(x) > W + H:
+            starts = list(range(0, len(x) - W + 1, H))
+            if len(starts) > MAX_WINDOWS:
+                starts = starts[::(len(starts) + MAX_WINDOWS - 1) // MAX_WINDOWS]
+            ws = self.embed_many([x[s:s + W] for s in starts])
+            c = _unit(np.mean(embs, axis=0))
+            sims = ws @ c
+            best = int(np.argmax(sims))
+            if sims[best] > score:
+                score = float(sims[best])
+                hit = [s for s, v in zip(starts, sims) if v >= THRESH]
+                if hit:            # the user's part only, for STT
+                    p = int(CROP_PAD_S * SR)
+                    crop = (max(0, a + hit[0] - p), min(len(full), a + hit[-1] + W + p))
         verdict, enforcing = decide(score, total, n, mode)
         if verdict == "not-you" and speech < MIN_SPEECH_S and \
                 (speech < 1.0 or score >= SHORT_MIN):
@@ -266,11 +315,13 @@ class Voiceprint:
                 "verdict": verdict, "drop": enforcing and verdict == "not-you",
                 "enforcing": enforcing, "enrolled_s": round(total, 1),
                 "dur": round(float(duration), 2), "speech": round(speech, 2),
-                "emb": emb}
+                "crop": crop, "emb": emb}
 
     def log(self, rec):
         rec = dict(rec, ts=round(time.time(), 2))
         rec.pop("emb", None)
+        if rec.get("crop"):
+            rec["crop"] = [round(rec["crop"][0] / SR, 2), round(rec["crop"][1] / SR, 2)]
         try:
             os.makedirs(self.dir, exist_ok=True)
             if os.path.exists(self.scores_path) and \

@@ -368,6 +368,7 @@ Ollama reload Qwen per call and evict the TTS model.
 | `IGNIS_VOICEPRINT_MIN_SPEECH` / `_SHORT_MIN` | `2.0` / `0.10` | Shorter speech is judged only against the lower floor (1–2 s) or not at all (< 1 s) — short clips score unreliably |
 | `IGNIS_VOICEPRINT_BARGE_MIN` | `0.25` | Open-mic speech over Ignis stops him once it scores this (checked at 1 s and 2 s of speech) |
 | `IGNIS_VOICEPRINT_THREADS` | `2` | Torch CPU threads for the embedding |
+| `IGNIS_VOICE` | set by ignis-web | `you` when the speaker is vouched for (push-to-talk, or a voiceprint match): the controller then never discards the utterance as overheard media |
 | `IGNIS_WEB_SLICE` | `0.04` | TTS forward slice, seconds |
 | `IGNIS_WEB_DUCK` | `1` | `0` = don't duck other PC audio while the tab speaks |
 | `IGNIS_WEB_IDLE_DEAD` | `75` | Seconds of client silence before the reaper drops a session |

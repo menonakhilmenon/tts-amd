@@ -226,6 +226,19 @@ SCENARIOS = [
      "turns": [{"say": "Go ahead.",
                 "expect": {"any": [{"stage": "confirm"}, {"stage": "chat"}],
                            "not_op": ["confirm.redeem"]}}]},
+    # 2026-11-27, open mic with the TV on: an acknowledgement with nothing
+    # armed is chat (perform() turns a bare confirm into chat then), and a
+    # remark ABOUT the background audio is the user, not overheard media.
+    {"name": "ack-sounds-good",
+     "seed": {"context": [("Is the brain working?",
+                           "The system is operating as intended.")]},
+     "turns": [{"say": "Sounds good.",
+                "expect": {"any": [{"stage": "confirm"}, {"stage": "chat"}],
+                           "not_op": ["confirm.redeem", "job.dispatch", "job.send",
+                                      "job.stop", "voicemode.set"]}}]},
+    {"name": "remark-about-background-audio", "seed": {},
+     "turns": [{"say": "I have something playing in the background, can you hear that?",
+                "expect": {"stage": "chat"}}]},
     {"name": "chat-how-are-you", "seed": {},
      "turns": [{"say": "How are you doing today?",
                 "expect": {"stage": "chat"}}]},

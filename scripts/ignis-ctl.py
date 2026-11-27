@@ -763,7 +763,11 @@ def clarify_parts(text, pending=None):
         'or codenames from the context, do NOT relay it to a task, and do '
         'not ask a clarifying question about it. A short garbled fragment '
         'that could plausibly be the user mid-command gets a "question"; a '
-        'paragraph of dialogue that was never addressed to you is noise.\n'
+        'paragraph of dialogue that was never addressed to you is noise. '
+        'Speech addressed to you ("can you hear me", "are you there") or '
+        'about the background audio itself ("there\'s something playing '
+        'in the background, can you hear that?") is the user talking: small '
+        'talk, never noise.\n'
         'NEVER invent specifics the user did not say — file names, feature '
         'names, contents. If the words naming WHAT to build, write, or edit '
         'are garbled and the context does not recover them, you MUST ask. '
@@ -2131,6 +2135,13 @@ def perform(plan, caller="voice", original=None, reflex=None):
         return do_chat(spoken, original if original is not None
                        else spoken.get("text"), already_said=reflex)
     if kind == "confirm":
+        if not pending_elevation():
+            # Nothing awaits a click, so "sounds good" / "okay" is an
+            # acknowledgement, not a confirmation: answer it as chat.
+            # ("I have nothing pending for you to confirm" to "Sounds good",
+            # 2026-11-27.)
+            text = original if original is not None else ""
+            return do_chat({"text": text}, text, already_said=reflex)
         # Refuses and says why; never executes. Only re-running the armed op
         # with its token (`op … --confirm <id>`, or the page) executes.
         return do_confirm()
@@ -2229,7 +2240,11 @@ def do_chat(intent, original, already_said=None):
               "events or tasks; if the memory holds nothing relevant, say "
               "things are quiet rather than improvising. No flattery, and "
               "do not end with a question unless you genuinely need an "
-              "answer. No stage directions, no quotes. " + time_context()
+              "answer. No stage directions, no quotes. You receive only "
+              "the words the user said, transcribed: you cannot hear music, "
+              "sounds or what is playing around them, so never describe "
+              "audio; asked whether you can hear something, say plainly "
+              "that only their words reach you. " + time_context()
               + "\n"
               + ("You already answered instantly with: \"%s\" — continue "
                  "with ONE short sentence of substance; no greeting, do "
@@ -2321,6 +2336,14 @@ def handle(text, do_speak=True):
             except OSError:
                 pass
         res = clarify(text, pending=pending)
+        if res.get("noise") and os.environ.get("IGNIS_VOICE") == "you":
+            # ignis-web vouches for the speaker (push-to-talk, or the
+            # voiceprint matched): it is the user, whatever it is about
+            # ("I have something playing in the background, can you hear
+            # that?" was discarded as media on 2026-11-27).
+            log("clarify: noise verdict overruled, the voice is the user's: %r"
+                % text[:80])
+            res = {"command": text}
         if res.get("noise"):
             # Overheard media: reply with silence, and keep it out of
             # working memory (junk context breeds junk repairs).

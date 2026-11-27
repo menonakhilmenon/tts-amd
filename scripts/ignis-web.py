@@ -946,6 +946,8 @@ def _ctl_handle(text, conf=None, sig=None):
                       ("no_speech", "IGNIS_STT_NO_SPEECH")):
         if sig and sig.get(key) is not None:
             env[name] = "%.3f" % sig[key]
+    if sig and sig.get("voice"):
+        env["IGNIS_VOICE"] = sig["voice"]      # see on_segment
     try:
         # python3, not the venv python: the controller is stdlib-only by
         # design and runs on host python everywhere else.
@@ -1480,12 +1482,20 @@ async def on_segment(samples, duration, mode="openmic"):
             hub.speaking or (hub.speech_q and not hub.speech_q.empty())):
         # A short "stop" ends before the barge-in check had its 0.8 s.
         await cancel_speech("user spoke over Ignis (voice matched)")
+    stt_samples = samples
+    if vp is not None and mode != "ptt" and vp.get("crop"):
+        # Passed on its windows only (the user's words inside a stretch of
+        # TV speech): transcribe the user's part, not the TV's words.
+        a, b = vp["crop"]
+        stt_samples = samples[a:b]
+        log("voiceprint: kept %.1f-%.1fs of a %.1fs segment (%.2f)"
+            % (a / SR, b / SR, duration, vp["score"]))
     async with hub.cmd_lock:
         hub.thinking = True
         hub.state()
         try:
             text, conf, sig = await hub.loop.run_in_executor(
-                STT_POOL, _transcribe_blocking, samples)
+                STT_POOL, _transcribe_blocking, stt_samples)
         finally:
             hub.thinking = False
             hub.state()
@@ -1502,6 +1512,10 @@ async def on_segment(samples, duration, mode="openmic"):
                               % duration})
         return
     log("heard (%.1fs, conf %s): %r" % (duration, conf, text[:100]))
+    if mode == "ptt" or (vp is not None and vp["verdict"] == "you"):
+        # The speaker is vouched for (the button, or the voiceprint): the
+        # controller must not discard it as overheard media.
+        sig = dict(sig or {}, voice="you")
     # No wake-word or noise gate here: ignis-ctl's handle() runs the shared
     # ignis_noise heuristic for every entry point. Don't copy it.
     await run_command(text, conf, sig, source="stt")

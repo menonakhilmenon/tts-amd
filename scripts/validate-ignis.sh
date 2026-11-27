@@ -1860,11 +1860,12 @@ sys.path.insert(0, sys.argv[1] + "/scripts")
 import ignis_voiceprint as v
 rng = np.random.default_rng(0)
 base = {k: rng.standard_normal(192) for k in ("user", "tv", "other")}
-def fake(x):                      # voice id in x[0]; small per-utterance jitter
-    k = ["user", "tv", "other"][int(round(x[0] * 10))]
+VOICES = ["user", "tv", "other"]
+def fake(x):                      # the voice is the signal level (median); jitter per call
+    k = VOICES[min(2, max(0, int(round(float(np.median(np.abs(x))) * 10)) - 1))]
     return base[k] + 0.3 * rng.standard_normal(192)
-def utt(k, s=2.5, lead=0.0):          # level 0.1 throughout (trim keeps it), id in x[0]
-    x = np.full(int(s * v.SR), 0.1, np.float32); x[0] = ["user", "tv", "other"].index(k) / 10
+def utt(k, s=2.5, lead=0.0):          # user 0.1, tv 0.2, other 0.3; silent tail `lead`
+    x = np.full(int(s * v.SR), (VOICES.index(k) + 1) / 10, np.float32)
     return np.concatenate([x, np.zeros(int(lead * v.SR), np.float32)])
 vp = v.Voiceprint(vp_dir=sys.argv[2], embedder=fake)
 r = vp.check(utt("tv"), 2.0)
@@ -1879,6 +1880,12 @@ print("user-passes", vp.check(utt("user"), 2.0)["verdict"] == "you")
 print("tv-dropped", vp.check(utt("tv"), 2.5)["drop"] and vp.check(utt("other"), 2.5)["drop"])
 print("under-1s-never-judged", not vp.check(utt("tv", 0.6), 0.6)["drop"])
 print("short-tier-drops-clear-mismatch", vp.check(utt("tv", 1.5), 1.5)["drop"])
+mixed = np.concatenate([utt("tv", 3.0), utt("user", 1.6), utt("tv", 4.0)])
+r = vp.check(mixed, len(mixed) / v.SR)
+print("windows-keep-user-inside-tv", not r["drop"] and r["crop"] is not None
+      and r["crop"][0] <= 3.0 * v.SR <= r["crop"][1] and r["crop"][1] - r["crop"][0] < 4.0 * v.SR)
+tvlong = np.concatenate([utt("tv", 4.0), utt("other", 4.0)])
+print("windows-still-drop-tv", vp.check(tvlong, 8.0)["drop"])
 print("trim-drops-silent-tail", abs(len(v.trim(utt("user", 1.0, lead=1.4))) / v.SR - 1.0) < 0.15
       and vp.check(utt("tv", 1.5, lead=1.4), 2.9)["speech"] < 1.7)
 print("shadow-never-drops", not v.decide(0.0, 99, 99, mode="shadow")[1])
@@ -1892,7 +1899,8 @@ PYEOF
 )"
 rm -rf "${VP_TMP:?}"
 for k in unenrolled-passes shadow-until-enough enforces-once-enrolled user-passes tv-dropped \
-         under-1s-never-judged short-tier-drops-clear-mismatch trim-drops-silent-tail shadow-never-drops off-loads-nothing profile-capped profile-shared; do
+         under-1s-never-judged short-tier-drops-clear-mismatch windows-keep-user-inside-tv windows-still-drop-tv \
+         trim-drops-silent-tail shadow-never-drops off-loads-nothing profile-capped profile-shared; do
     if grep -qx "$k True" <<<"$VP_OUT"; then ok "voiceprint-$k"
     else bad "voiceprint-$k" "$(grep "^$k " <<<"$VP_OUT" || tail -3 <<<"$VP_OUT")"; fi
 done
