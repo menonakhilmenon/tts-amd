@@ -3,8 +3,17 @@
 
 Same socket and protocol (server: orpheus/voiced.py); pong engine "pocket",
 selected with IGNIS_TTS_ENGINE=pocket. Pocket TTS (~100M params) clones the
-Ignis reference clip zero-shot (POCKET_REF, default orpheus/pocket-ref.wav,
-15 s of game audio) and runs on the CPU, so the voice holds no VRAM.
+Ignis reference clip zero-shot (POCKET_REF, default orpheus/pocket-ref.wav)
+and runs on the CPU, so the voice holds no VRAM.
+
+The reference sets the delivery. The first one (two animated lines, 137 Hz,
+pitch swing 12.6 semitones) made him sound upbeat. The live one is three
+loudness-matched game lines joined with 0.4 s gaps (22 s; the list is in
+orpheus/pocket-ref.txt). They were picked from training_data_v11 for a typical
+pitch (105-125 Hz; his median is 114), a moderate swing (7-12 st), an even
+pace (2.7-3.4 words/s), no "!" and ECAPA >= 0.78. Rendered: 116 Hz, swing 8.7,
+likeness 0.725 vs 0.668. The user chose it by ear over a flatter "measured"
+set and a deeper "lowcalm" set (2026-11-27).
 Scratch eval, 4 threads: first audio 0.07 s, RTF 0.16, WER 0.026, but
 Ignis likeness 0.70 vs the Qwen3-TTS fine-tune's 0.80.
 
@@ -49,7 +58,13 @@ torch.set_num_threads(THREADS)
 # Aranea: raw 3/9 ("Araneer"), "Arranea" 8/9; "Arra-nay-a" 4/9, the other
 # hyphenations 0-1/9. Qwen: no respelling beat pronounce.py's "Kwen" (3/9,
 # heard "qen"/"Quinn"; "Kuh-wen", "Chwen", "Kwehn" 0/9).
-LEXICON = [(re.compile(r"\bAranea\b"), "Arranea")]
+# With the "typical" reference: SNAC raw 6/9 ("essensack"), "snack" 9/9.
+# tts-amd: pronounce.py's "TTS AMD" loses the A in the speak-eval sentences
+# (4/8, heard "TTS MD"); "TTS A M D" 8/8, as do "TTS, AMD" / "TTS. AMD" but
+# those add a pause. Claude: raw 8/9, leave it.
+LEXICON = [(re.compile(r"\bAranea\b"), "Arranea"),
+           (re.compile(r"\bSNAC\b", re.I), "snack"),
+           (re.compile(r"\bTTS AMD\b"), "TTS A M D")]
 
 
 class Voice:
