@@ -385,7 +385,8 @@ into 0 would silence every producer by accident the moment the service is instal
 
 **Synthesis.** `orpheus/pronounce.py` normalises text first (tts-amd → "TTS AMD", Qwen →
 "Kwen", paths, markdown) and splits it into sentence-sized generations; every entry was
-chosen by `ignis-speak-eval.py --text` A/B. The model streams `<custom_token_N>`; seven make
+chosen by A/B on the live voice. The respellings are data (`orpheus/lexicon.toml`, per voice
+and optionally per context), re-read on change. The model streams `<custom_token_N>`; seven make
 one SNAC frame. A generation guard caps length against the input and catches repeated frames
 (the model's failure mode is runaway babble). The chunked decoder emits first audio after
 three frames and crossfades later chunks with warm context — the biggest lever on perceived

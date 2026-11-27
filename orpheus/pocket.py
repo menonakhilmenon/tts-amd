@@ -13,7 +13,8 @@ orpheus/pocket-ref.txt). They were picked from training_data_v11 for a typical
 pitch (105-125 Hz; his median is 114), a moderate swing (7-12 st), an even
 pace (2.7-3.4 words/s), no "!" and ECAPA >= 0.78. Rendered: 116 Hz, swing 8.7,
 likeness 0.725 vs 0.668. The user chose it by ear over a flatter "measured"
-set and a deeper "lowcalm" set (2026-11-27).
+set and a deeper "lowcalm" set (2026-11-27). Its word respellings are the `voices = ["pocket"]` entries
+of orpheus/lexicon.toml.
 Scratch eval, 4 threads: first audio 0.07 s, RTF 0.16, WER 0.026, but
 Ignis likeness 0.70 vs the Qwen3-TTS fine-tune's 0.80.
 
@@ -28,7 +29,6 @@ with the account whose token is in ~/.cache/huggingface/token.
 
 import argparse
 import os
-import re
 import sys
 import threading
 
@@ -52,21 +52,6 @@ from voiced import RATE, Daemon, say  # noqa: E402
 
 torch.set_num_threads(THREADS)
 
-# Respellings for this voice only, on top of pronounce.py's shared LEXICON
-# (applied by voiced.segments first). Chosen like pronounce.py's: 3 carrier
-# sentences x 3 renders, judge faster-whisper small.en (2026-11-27).
-# Aranea: raw 3/9 ("Araneer"), "Arranea" 8/9; "Arra-nay-a" 4/9, the other
-# hyphenations 0-1/9. Qwen: no respelling beat pronounce.py's "Kwen" (3/9,
-# heard "qen"/"Quinn"; "Kuh-wen", "Chwen", "Kwehn" 0/9).
-# With the "typical" reference: SNAC raw 6/9 ("essensack"), "snack" 9/9.
-# tts-amd: pronounce.py's "TTS AMD" loses the A in the speak-eval sentences
-# (4/8, heard "TTS MD"); "TTS A M D" 8/8, as do "TTS, AMD" / "TTS. AMD" but
-# those add a pause. Claude: raw 8/9, leave it.
-LEXICON = [(re.compile(r"\bAranea\b"), "Arranea"),
-           (re.compile(r"\bSNAC\b", re.I), "snack"),
-           (re.compile(r"\bTTS AMD\b"), "TTS A M D")]
-
-
 class Voice:
     def __init__(self):
         from pocket_tts import TTSModel
@@ -81,8 +66,6 @@ class Voice:
             os.path.basename(REF_WAV), THREADS)
 
     def stream(self, text):
-        for rx, rep in LEXICON:
-            text = rx.sub(rep, text)
         stop = threading.Event()
         try:
             for c in self.m.generate_audio_stream(self.state, text, stop=stop):
@@ -103,7 +86,7 @@ def main():
     if args.cmd == "serve":
         Daemon(args.socket, Voice, "pocket").start()
     else:
-        say(Voice(), args.text, args.output)
+        say(Voice(), args.text, args.output, "pocket")
 
 
 if __name__ == "__main__":

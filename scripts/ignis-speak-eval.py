@@ -159,7 +159,7 @@ ALIASES = [
     (r"\b(?:q ?wen|chwen|kwen|quenn?|chuen|tchwen)\b", "qwen"),
     (r"\b(?:snac|snack|snak)\b", "snac"),
     (r"\bopen ?code\b", "opencode"),
-    (r"\b(?:claude|clod|claud)\b", "claude"),
+    (r"\b(?:claude|clod|claud|clawed)\b", "claude"),   # clawed: a homophone
     (r"\b(?:cor|core|kor|corps)\b", "cor"),
     (r"\b(?:locke|lock|loch)\b", "locke"),
     (r"\b(?:setzer|setser|setza|setsa)\b", "setzer"),

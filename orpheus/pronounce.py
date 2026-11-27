@@ -1,54 +1,106 @@
-"""Text -> what Orpheus should be TOLD to say.
+"""Text -> what the voice should be TOLD to say.
 
-Orpheus reads its prompt literally and guesses at anything it has not heard:
-"tts-amd" came out as "titsund" (2026-11-26), "Qwen" as "Quinn", "Rinoa" as
-"Reno". This is the one place that rewrites text for the ear, applied by the
-SNAC daemon (`speak.py:_handle_speak`) and the local `stream_speak`, so every
-producer — agentspeak, ignis-ctl, hooks, reminders, the web page — gets it
-without knowing it exists. Callers keep logging and displaying the ORIGINAL
-text; only the audio changes.
+A TTS voice reads its prompt literally and guesses at anything it has not
+heard: "tts-amd" came out as "titsund" (2026-11-26), "Qwen" as "Quinn",
+"Rinoa" as "Reno". This is the one place that rewrites text for the ear,
+applied by every voice daemon (`speak.py`, and `voiced.py` for qtts/pocket,
+each passing its voice name), so every producer — agentspeak, ignis-ctl,
+hooks, reminders, the web page — gets it without knowing it exists. Callers
+keep logging and displaying the ORIGINAL text; only the audio changes.
 
-Every LEXICON entry was chosen with `scripts/ignis-speak-eval.py --repeat 3
---text ...` (judge: faster-whisper small.en, no hotwords), not by guessing:
-the comment on each is the evidence. Add a word the same way — render the
-candidates, keep the one the judge hears — and keep the table short: every
-entry is a respelling that will also be applied where it is not wanted.
+Word respellings are data: orpheus/lexicon.toml, the pronunciation
+dictionary, with per-voice and before/after-context entries and the evidence
+for each. Choose an entry by rendering the candidates on the live voice and
+keeping the one the judge hears (`scripts/ignis-lexicon.py ab`), not by
+guessing; keep it short, since every entry also applies where it is not
+wanted unless its context says otherwise.
 
 `split_sentences` cuts long text into generation-sized pieces, so one bad
 stretch (a babble loop, a GenGuard cut) costs a sentence, not the reply.
 """
 
+import os
 import re
+import sys
 
 # Orpheus's own paralinguistic tags; anything else in <> is markup.
 TAGS = {"laugh", "chuckle", "sigh", "cough", "sniffle", "groan", "yawn",
         "gasp"}
 
-# (pattern, replacement, flags). Order matters: specific before general.
-LEXICON = [
-    # tts-amd: raw 0/3 ("Tersan", "EARN", "Ta-Sand"); "T T S A M D" 2/3 and
-    # drawn out (pace x1.6); "T.T.S. A.M.D." 2/3; "TTS AMD" 3/3 at x1.1.
-    (r"\btts[-_ ]amd\b", "TTS AMD", re.I),
-    # Qwen: raw 1/3 ("Clen", "Quinn"); "Chwen" 1/3 ("Dwen", "Tren");
-    # "Q-wen" 0/3 ("QN", "Q1"); "Kwen" 3/3. Also eats the glued version
-    # number: "Qwen3.5" -> "Kwen 3.5".
-    (r"\bqwen(?=\d)", "Kwen ", re.I),
-    (r"\bqwen\b", "Kwen", re.I),
-    # Codenames (scripts/ignis-ctl.py's pool). Setzer: raw 0/3 ("Sancer",
-    # "sensor", "Satsuh"), "Set-zer" 1/3, "Setser" 2/3. Rinoa: raw 0/3
-    # ("Reno" x3), "Rin-oh-ah" 2/3, "Rinoah" 3/3. Cor/Core both 3/3 — kept
-    # as "Core" so a lone "Cor" cannot be read as an abbreviation.
-    (r"\bSetzer\b", "Setser", 0),
-    (r"\bRinoa\b", "Rinoah", 0),
-    (r"\bCor\b", "Core", 0),
-    (r"\bopencode\b", "open code", re.I),
-    (r"\bollama\b", "oh llama", re.I),
-    # Model-size / quant tokens: "35B" "A3B" "Q4_K_M" read as letters+digits.
-    (r"\b[Qq](\d)(?:_[A-Za-z0-9]+)+\b", r"Q\1", 0),
-    (r"\bA(\d+)B\b", r"A \1 B", 0),
-    (r"\b(\d+(?:\.\d+)?)B\b", r"\1 B", 0),
-]
-_LEX = [(re.compile(p, f), r) for p, r, f in LEXICON]
+# Word respellings live in orpheus/lexicon.toml (the pronunciation dictionary:
+# per voice, with optional before/after context), re-read when it changes.
+LEXICON_PATH = os.environ.get(
+    "IGNIS_LEXICON", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "lexicon.toml"))
+
+
+class Entry:
+    def __init__(self, d):
+        if ("word" in d) == ("pattern" in d):
+            raise ValueError("entry needs exactly one of word/pattern: %r" % d)
+        if "say" not in d:
+            raise ValueError("entry has no 'say': %r" % d)
+        flags = 0 if d.get("case") else re.I
+        src = d.get("pattern") or r"\b%s\b" % re.escape(d["word"])
+        self.rx = re.compile(src, flags)
+        self.say = d["say"]
+        self.voices = set(d.get("voices") or ())
+        self.before = re.compile(d["before"] + r"\Z", re.I) if d.get("before") else None
+        self.after = re.compile(r"\A" + d["after"], re.I) if d.get("after") else None
+        self.d = d
+
+    def applies(self, voice):
+        return not self.voices or voice in self.voices
+
+    def sub(self, text):
+        """Replace every match whose surroundings satisfy before/after."""
+        def rep(m):
+            if self.before and not self.before.search(text, 0, m.start()):
+                return m.group(0)
+            if self.after and not self.after.match(text[m.end():]):
+                return m.group(0)
+            return m.expand(self.say)
+        return self.rx.sub(rep, text)
+
+
+def load_lexicon_text(text):
+    import tomllib
+    return [Entry(d) for d in tomllib.loads(text).get("entry", [])]
+
+
+def load_lexicon(path):
+    with open(path, encoding="utf-8") as f:
+        return load_lexicon_text(f.read())
+
+
+_lex = {"mtime": None, "entries": []}
+
+
+def lexicon():
+    """The dictionary, re-read when the file's mtime changes. A broken edit
+    keeps the last good copy (and says so once) rather than silencing the
+    voice or speaking raw text."""
+    try:
+        mt = os.stat(LEXICON_PATH).st_mtime_ns
+    except OSError:
+        return _lex["entries"]
+    if mt != _lex["mtime"]:
+        _lex["mtime"] = mt
+        try:
+            _lex["entries"] = load_lexicon(LEXICON_PATH)
+        except Exception as e:
+            print("pronounce: %s ignored, keeping the last good copy: %s"
+                  % (LEXICON_PATH, e), file=sys.stderr, flush=True)
+    return _lex["entries"]
+
+
+# Token shapes, not words: model-size / quant tokens "35B" "A3B" "Q4_K_M"
+# otherwise read as letters+digits. Applied after the dictionary.
+_TOKENS = [(re.compile(p), r) for p, r in (
+    (r"\b[Qq](\d)(?:_[A-Za-z0-9]+)+\b", r"Q\1"),
+    (r"\bA(\d+)B\b", r"A \1 B"),
+    (r"\b(\d+(?:\.\d+)?)B\b", r"\1 B"),
+)]
 
 # File extensions said the way a person reads them aloud.
 EXT = {"py": "P Y", "js": "J S", "ts": "T S", "md": "M D", "sh": "S H",
@@ -69,7 +121,10 @@ def _file(m):
     return "%s dot %s" % (stem, EXT[m.group(3)])
 
 
-def normalize(text: str) -> str:
+def normalize(text: str, voice: str | None = None) -> str:
+    """Rewrite text for the ear. `voice` (orpheus / pocket / qwen3tts) picks
+    the dictionary entries restricted to that voice; None applies only the
+    entries for every voice."""
     t = text
     # Markdown: links keep their words, code fences and emphasis go.
     t = re.sub(r"```.*?```", " ", t, flags=re.S)
@@ -87,7 +142,10 @@ def normalize(text: str) -> str:
     # compound: "Qwen3.5-35B-A3B" is three names, "mid-2026" two words.
     t = re.sub(r"[\w.]*\d[\w.]*(?:-[\w.]+)+|[\w.]+(?:-[\w.]*\d[\w.]*)+",
                lambda m: m.group(0).replace("-", " "), t)
-    for rx, rep in _LEX:
+    for e in lexicon():
+        if e.applies(voice):
+            t = e.sub(t)
+    for rx, rep in _TOKENS:
         t = rx.sub(rep, t)
     t = re.sub(r"\s+([.,;:!?])", r"\1", t)
     return re.sub(r"\s+", " ", t).strip()

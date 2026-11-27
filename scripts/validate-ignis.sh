@@ -1770,6 +1770,37 @@ sink=${SINK} spoke=${SPOKE}"
     fi
 fi
 
+say "Pronunciation dictionary (orpheus/lexicon.toml)"
+# Voice- and context-specific entries, add's ordering, live reload, and a
+# broken edit keeping the last good copy. Runs on a scratch copy.
+LEX_TMP="$(mktemp -d /dev/shm/ignis-lex.XXXXXX)"
+cp "${REPO_DIR}/orpheus/lexicon.toml" "${LEX_TMP}/l.toml"
+LEX_OUT="$(IGNIS_LEXICON="${LEX_TMP}/l.toml" python3 - "$REPO_DIR" 2>/dev/null <<'PYEOF'
+import os, subprocess, sys, time
+repo = sys.argv[1]; sys.path.insert(0, repo + "/orpheus")
+import pronounce as p
+path = os.environ["IGNIS_LEXICON"]
+def lex(*a):
+    subprocess.run([sys.executable, repo + "/scripts/ignis-lexicon.py", *a],
+                   check=True, capture_output=True)
+t = "Claude on tts-amd, the SNAC daemon, Aranea and Rinoa."
+print("voice-orpheus", p.normalize(t, "orpheus") == "Claude on TTS AMD, the SNAC daemon, Aranea and Rinoah.")
+print("voice-pocket", p.normalize(t, "pocket") == "Claude on TTS A M D, the snack daemon, Arranea and Rinoah.")
+lex("add", "live", "lyve", "--after", r"\s*(?:voice|stream)\b", "--why", "t")
+print("context", p.normalize("the live voice where they live", "pocket") == "the lyve voice where they live")
+lex("add", "qwen", "Kwenn", "--voice", "pocket", "--why", "t")
+print("add-order", p.normalize("Qwen", "pocket") == "Kwenn" and p.normalize("Qwen", "orpheus") == "Kwen")
+time.sleep(0.02)
+open(path, "a").write("\n[[entry]]\nword = 'oops'\n")
+print("bad-file-kept", p.normalize("Qwen", "pocket") == "Kwenn")
+PYEOF
+)"
+rm -rf "${LEX_TMP:?}"
+for k in voice-orpheus voice-pocket context add-order bad-file-kept; do
+    if grep -qx "$k True" <<<"$LEX_OUT"; then ok "lexicon-$k"
+    else bad "lexicon-$k" "$(grep "^$k " <<<"$LEX_OUT" || echo 'did not run')"; fi
+done
+
 echo
 printf '\033[1mResult: %d passed, %d failed\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

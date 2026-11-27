@@ -78,18 +78,21 @@ one sentence, not the reply.
 ### pronounce.py
 
 Applied inside the daemon (`_handle_speak`) and the local `stream_speak`, so every
-producer gets it; callers still log and display the original text. `LEXICON` is a short
-respelling table (e.g. `tts-amd` → "TTS AMD", `Qwen` → "Kwen"); file paths and markdown
+producer gets it; callers still log and display the original text. Word respellings come
+from the pronunciation dictionary `lexicon.toml` (e.g. `tts-amd` → "TTS AMD", `Qwen` →
+"Kwen"; entries can be limited to one voice or to a before/after context, and carry their
+evidence), re-read whenever it changes; file paths and markdown
 are flattened; Orpheus's own tags (`<laugh>`, `<chuckle>`, `<sigh>`, `<cough>`,
 `<sniffle>`, `<groan>`, `<yawn>`, `<gasp>`) pass through and other `<...>` markup is
 dropped; URLs become "a link".
-Add an entry only after A/B-ing candidates with the judge:
+Add an entry only after A/B-ing candidates with the judge on the live voice:
 
 ```bash
-scripts/ignis-speak-eval.py --repeat 3 --text "candidate one" --text "candidate two"
+scripts/ignis-lexicon.py ab Aranea Arranea "Arra-nay-a" [--carrier "Shall I ask {}?"] [--play]
+scripts/ignis-lexicon.py add Aranea Arranea --voice pocket --why "raw 3/9, Arranea 8/9"
 ```
 
-Keep the table short — every respelling also applies where it is not wanted.
+Keep it short — an entry applies everywhere its voice and context allow.
 
 ### run_orpheus.py
 

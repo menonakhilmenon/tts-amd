@@ -75,7 +75,7 @@ def tts_segments(text: str, normalize: bool = True,
     `normalize`/`split` false is the pre-2026-11-26 behaviour, kept reachable
     so scripts/ignis-speak-eval.py --raw can A/B it on the live daemon."""
     if normalize:
-        text = tts_normalize(text)
+        text = tts_normalize(text, "orpheus")
     if not text:
         return []
     return split_sentences(text) if split else [text]

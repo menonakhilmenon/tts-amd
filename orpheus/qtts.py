@@ -206,7 +206,7 @@ def main():
     if args.cmd == "serve":
         Daemon(args.socket, Voice, "qwen3tts").start()
     else:
-        say(Voice(), args.text, args.output)
+        say(Voice(), args.text, args.output, "qwen3tts")
 
 
 if __name__ == "__main__":

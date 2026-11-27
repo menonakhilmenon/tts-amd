@@ -271,6 +271,7 @@ services validate` (`--stage X`, `--from X`, `--skip X`, `--list-stages`). The p
 | `bench-voice.sh` | Per-stage latency, silent and sandboxed (STT, clarify, route, ack, status, chat, recall, TTS) → `.voice/bench-history.log`. `IGNIS_REPO_DIR` benches another checkout's scripts |
 | `ignis-listen-eval.py` | Generated speech (piper) → STT → real `handle()` via `ignis_eval_driver.py`, asserting the bound op of each turn in `ignis_eval_scenarios.py`; executes nothing. `-s NAME`, `--oracle`, `--text-only`, `--repeat N`, `--voices`, `--snr`, `--gain`, `--stt-engine whisper\|parakeet`, `--json`, `--list`, `-v`. Add a scenario for every live misroute |
 | `ignis-speak-eval.py` | Renders through the live SNAC daemon; Whisper `small.en` judge (WER, missed vocab), loudness drift, clipping, latency. `--text` (A/B spellings for `orpheus/pronounce.py`), `--raw`, `--only short\|long`, `--repeat`, `--save`, `--curve`, `--max-wer`, `--max-drift`. Cache: `IGNIS_SPEAK_EVAL_CACHE`. `IGNIS_SNAC_SOCK` judges a daemon on another socket (a candidate voice) |
+| `ignis-lexicon.py` | The pronunciation dictionary `orpheus/lexicon.toml`: `list`, `show TEXT` (per voice), `ab WORD CAND…` (judge on the live voice, `--carrier`, `--repeat`, `--play`), `add WORD SAY [--voice] [--before RE] [--after RE] --why` (placed above the general entry) |
 | `stt-daemon-pids.py` | PIDs of the STT daemon by exact argv; the validate suites stop a daemon only if they started it |
 | `stt-eval.py [--render] [--dir D]` | Whisper sizes on `stt-eval-sentences.txt`: WER, hotword recall, s/clip |
 | `stt-eval-engines.py [--dir D]` | Whisper vs Parakeet (± vocab fix). `IGNIS_REPO` = repo root |
@@ -365,6 +366,7 @@ Ollama reload Qwen per call and evict the TTS model.
 | `IGNIS_WEB_PRESENCE_LINGER` | `20` | Seconds the presence flag survives the last tab closing |
 | `IGNIS_WEB_RELEASE_GPU` | `1` | Unload Ollama models and stop SNAC when the last tab closes; `0` keeps them resident |
 | `IGNIS_WEB_WARM` | `1` | Warm Qwen when the first tab connects; `0` disables |
+| `IGNIS_LEXICON` | `orpheus/lexicon.toml` | Pronunciation dictionary read by `pronounce.normalize` (re-read when its mtime changes; a broken edit keeps the last good copy) |
 | `IGNIS_TTS_ENGINE` | `orpheus` | Voice daemon behind `orpheus/.snac.sock`: `orpheus` (Ollama `ignis-orpheus` + SNAC), `qwen3tts` (`orpheus/qtts.py`, opt-in; `./install.sh --stage qtts`) or `pocket` (`orpheus/pocket.py`, CPU only, no VRAM; `./install.sh --stage pocket`). Read by ignis-web (replaces a daemon of another engine on next use) and `_speak_raw`; set it in the ignis-web unit (`systemctl --user edit ignis-web`) and restart it |
 | `QTTS_MODEL` | `orpheus/ignis-qtts` | qtts.py: fine-tuned custom-voice checkpoint; if absent, Base model cloning `QTTS_REF` (`orpheus/qtts-ref.wav` + `.txt`) |
 | `POCKET_REF` / `POCKET_THREADS` | `orpheus/pocket-ref.wav` / `4` | pocket.py: the Ignis clip it clones zero-shot; CPU threads |
@@ -478,8 +480,11 @@ Work down the list.
 - **Clipped start in loopback tests:** an idle sink suspended; keep it fed with silence.
 - **Choppy/rough:** tune `ORPHEUS_FIRST_FRAMES` / `ORPHEUS_CTX_FRAMES` /
   `ORPHEUS_FADE_MS`; dump with `ORPHEUS_STREAM_DUMP`.
-- **Mispronounced words:** add an entry to `orpheus/pronounce.py`, chosen with
-  `scripts/ignis-speak-eval.py --text "a" --text "b"`.
+- **Mispronounced words:** `scripts/ignis-lexicon.py ab WORD CAND1 CAND2` ear-tests the
+  spellings on the live voice (add `--carrier "…{}…"` for the real sentence, `--play` to
+  hear them) and prints the `add` command for a winner; entries live in
+  `orpheus/lexicon.toml` and take effect on the next sentence. `show "text"` prints what
+  each voice is told.
 - **Plays after you moved on:** check the epoch moves:
   `cat .voice/speak-epoch; bash scripts/hush.sh; cat .voice/speak-epoch`.
 - **Loud at the end, quiet while talking:** a browser was being ducked. Browsers are

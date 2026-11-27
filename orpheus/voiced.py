@@ -26,10 +26,11 @@ from pronounce import normalize as tts_normalize, split_sentences
 RATE = 24000
 
 
-def segments(text, normalize=True, split=True):
-    """Same pieces as speak.py's tts_segments: one generation per sentence."""
+def segments(text, normalize=True, split=True, voice=None):
+    """Same pieces as speak.py's tts_segments: one generation per sentence,
+    normalised with `voice`'s entries of orpheus/lexicon.toml."""
     if normalize:
-        text = tts_normalize(text)
+        text = tts_normalize(text, voice)
     if not text:
         return []
     return split_sentences(text) if split else [text]
@@ -39,11 +40,11 @@ def pcm16(a):
     return (np.clip(a, -1.0, 1.0) * 32767).astype("<i2").tobytes()
 
 
-def say(voice, text, out_path):
+def say(voice, text, out_path, engine=None):
     """The `say` CLI: one utterance to a wav file."""
     import soundfile as sf
     t0 = time.time()
-    parts = [a for p in segments(text) for a in voice.stream(p)]
+    parts = [a for p in segments(text, voice=engine) for a in voice.stream(p)]
     sf.write(out_path, np.concatenate(parts), RATE)
     print("%.2fs audio in %.2fs" % (sum(map(len, parts)) / RATE,
                                      time.time() - t0))
@@ -143,7 +144,7 @@ class Daemon:
             sock_send_json(conn, {"type": "status", "msg": "Generating..."})
             sock_send_json(conn, {"type": "text", "data": text})
             for piece in segments(text, msg.get("normalize", True),
-                                  msg.get("split", True)):
+                                  msg.get("split", True), self.engine):
                 for a in self.voice.stream(piece):
                     if not len(a):
                         continue

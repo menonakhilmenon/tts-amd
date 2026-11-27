@@ -198,8 +198,10 @@ scripts/bench-voice.sh                  # stage latencies
 The listen eval renders turns with piper, transcribes like the daemon and asserts the op
 `handle()` binds (nothing executes; `--oracle` splits ear from brain failures). **Add a
 scenario to `scripts/ignis_eval_scenarios.py` for every live misroute.** The speak eval
-judges the live voice (WER, missed vocab, loudness drift, latency); A/B every
-`orpheus/pronounce.py` entry with `--text`.
+judges the live voice (WER, missed vocab, loudness drift, latency). Mispronounced words go in
+the pronunciation dictionary `orpheus/lexicon.toml` (per voice, optional before/after
+context, live-reloaded), chosen with `scripts/ignis-lexicon.py ab WORD CAND…` on the live
+voice — never by guessing.
 
 ## Key files
 
@@ -221,4 +223,5 @@ judges the live voice (WER, missed vocab, loudness drift, latency); A/B every
 | `scripts/validate-*.sh`, `scripts/web-eval.py`, `scripts/ignis-listen-eval.py`, `scripts/ignis_eval_driver.py`, `scripts/ignis_eval_scenarios.py`, `scripts/ignis-speak-eval.py` | Test suites and generated-audio evals |
 | `scripts/stt-mine.py`, `scripts/stt-eval.py`, `scripts/ignis-handsfree.py` | STT flywheel (mine `.voice/stt-history.jsonl`, compare models); retired wake-word listener |
 | `orpheus/speak.py`, `transcribe.py`, `ipc.py`, `pronounce.py`, `Modelfile.ignis` | SNAC/TTS daemon, STT daemon, socket protocol, TTS text normalisation, `ignis-orpheus` model (v11 GGUF, gitignored) |
+| `orpheus/lexicon.toml`, `scripts/ignis-lexicon.py` | Pronunciation dictionary (how each voice says a word, with context and evidence; re-read on change) and its list/show/ab/add tool |
 | `orpheus/qtts.py`, `orpheus/qtts_finetune/`, `orpheus/pocket.py`, `orpheus/voiced.py` | Opt-in voices on the same socket: Qwen3-TTS fine-tune (`IGNIS_TTS_ENGINE=qwen3tts`, `./install.sh --stage qtts`) and its recipe; Pocket TTS on CPU (`IGNIS_TTS_ENGINE=pocket`, `--stage pocket`); their shared socket server |

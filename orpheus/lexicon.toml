@@ -1,0 +1,96 @@
+# How Ignis should SAY words: the pronunciation dictionary.
+#
+# Read by orpheus/pronounce.py (normalize) for every voice daemon, and re-read
+# whenever this file changes, so an edit is live on the next sentence: no
+# restart. A file that fails to parse is ignored (the last good copy stays in
+# use) and the error goes to the daemon's log.
+#
+# Each [[entry]] has:
+#   word    = "Aranea"          a whole word or phrase, case-insensitive
+#   pattern = '\bqwen(?=\d)'    ... or a Python regex instead of `word`
+#   say     = "Arranea"         what the voice is told to say ($1-style groups: \1)
+#   case    = true              (optional) match `word`/`pattern` case-sensitively
+#   voices  = ["pocket"]        (optional) only these voices; omitted = all.
+#                               Voices: orpheus, pocket, qwen3tts.
+#   before  = '\b(?:the|a)\s*$' (optional) regex the text BEFORE the word must
+#                               match at its end: context, e.g. "the live voice"
+#   after   = '^\s*(?:voice|stream)\b'  (optional) regex the text AFTER must
+#                               match at its start
+#   why     = "..."             the evidence: what was tried, what the judge heard
+#
+# Entries apply top to bottom, each to the output of the ones above, so put a
+# voice- or context-specific entry ABOVE the general one for the same word.
+#
+# Choose entries by ear-test, not by guessing (see the judge note below):
+#   scripts/ignis-lexicon.py ab Aranea Arranea "Arra-nay-a"   # live voice, 3 carriers x 3
+#   scripts/ignis-lexicon.py show "Shall I dispatch Aranea?"  # what each voice is told
+#   scripts/ignis-lexicon.py list
+# Judge: faster-whisper small.en, no hotwords. "x/9" = heard right in 9 renders.
+# A new voice or a new reference clip can blur words the old one said fine:
+# re-test the entries for that voice after changing either.
+
+# --- project and model names -------------------------------------------------
+
+[[entry]]
+pattern = '\btts[-_ ]amd\b'
+say = "TTS A M D"
+voices = ["pocket"]
+why = "pocket (typical ref): 'TTS AMD' loses the A in the speak-eval sentences 4/8 ('TTS MD'); 'TTS A M D' 8/8, as do 'TTS, AMD' / 'TTS. AMD' but those add a pause (2026-11-27)"
+
+[[entry]]
+pattern = '\btts[-_ ]amd\b'
+say = "TTS AMD"
+why = "orpheus: raw 0/3 ('Tersan', 'EARN', 'Ta-Sand'); 'T T S A M D' 2/3 and drawn out (pace x1.6); 'T.T.S. A.M.D.' 2/3; 'TTS AMD' 3/3 at x1.1 (2026-11-26)"
+
+[[entry]]
+pattern = '\bqwen(?=\d)'
+say = "Kwen "
+why = "Qwen glued to its version number: 'Qwen3.5' -> 'Kwen 3.5' (same evidence as the next entry)"
+
+[[entry]]
+word = "qwen"
+say = "Kwen"
+why = "orpheus: raw 1/3 ('Clen', 'Quinn'); 'Chwen' 1/3; 'Q-wen' 0/3; 'Kwen' 3/3. pocket: nothing beats 'Kwen' (3/9, heard 'qen'/'Quinn'; 'Kuh-wen', 'Chwen', 'Kwehn' 0/9) (2026-11-27)"
+
+[[entry]]
+word = "SNAC"
+say = "snack"
+voices = ["pocket"]
+why = "pocket (typical ref): raw 6/9 ('essensack', 'snsac'); 'snack' 9/9; 'S-nack' 8/9 (2026-11-27)"
+
+[[entry]]
+word = "opencode"
+say = "open code"
+why = "read as one mangled word otherwise"
+
+[[entry]]
+word = "ollama"
+say = "oh llama"
+why = "read as one mangled word otherwise"
+
+# --- task codenames (scripts/ignis-ctl.py's pool) ------------------------------
+
+[[entry]]
+word = "Setzer"
+say = "Setser"
+case = true
+why = "orpheus: raw 0/3 ('Sancer', 'sensor', 'Satsuh'); 'Set-zer' 1/3; 'Setser' 2/3"
+
+[[entry]]
+word = "Rinoa"
+say = "Rinoah"
+case = true
+why = "orpheus: raw 0/3 ('Reno' x3); 'Rin-oh-ah' 2/3; 'Rinoah' 3/3"
+
+[[entry]]
+word = "Cor"
+say = "Core"
+case = true
+why = "Cor/Core both 3/3; 'Core' so a lone 'Cor' cannot be read as an abbreviation"
+
+[[entry]]
+word = "Aranea"
+say = "Arranea"
+case = true
+voices = ["pocket"]
+why = "pocket: raw 3/9 ('Araneer'); 'Arranea' 8/9; 'Arra-nay-a' 4/9; other hyphenations 0-1/9 (2026-11-27)"
