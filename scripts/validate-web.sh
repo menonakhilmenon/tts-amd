@@ -43,6 +43,16 @@ SPEAK_LOG="${REPO_DIR}/.voice/agentspeak.log"
 QUICK=0
 [ "${1:-}" = "--quick" ] && QUICK=1
 
+# Test the voice the live server uses. The sandbox server is started by hand,
+# not by the unit, so without this it would default to orpheus and replace a
+# live qwen3tts/pocket daemon on the shared socket (2026-11-27: a run quietly
+# swapped Pocket back to Orpheus).
+if [ -z "${IGNIS_TTS_ENGINE:-}" ]; then
+    IGNIS_TTS_ENGINE=$(systemctl --user show ignis-web -p Environment --value 2>/dev/null \
+        | tr ' ' '\n' | sed -n 's/^IGNIS_TTS_ENGINE=//p' | tail -1)
+    export IGNIS_TTS_ENGINE="${IGNIS_TTS_ENGINE:-orpheus}"
+fi
+
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 bad()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s — %s\n' "$1" "$2"; }

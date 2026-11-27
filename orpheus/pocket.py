@@ -19,6 +19,7 @@ with the account whose token is in ~/.cache/huggingface/token.
 
 import argparse
 import os
+import re
 import sys
 import threading
 
@@ -42,6 +43,14 @@ from voiced import RATE, Daemon, say  # noqa: E402
 
 torch.set_num_threads(THREADS)
 
+# Respellings for this voice only, on top of pronounce.py's shared LEXICON
+# (applied by voiced.segments first). Chosen like pronounce.py's: 3 carrier
+# sentences x 3 renders, judge faster-whisper small.en (2026-11-27).
+# Aranea: raw 3/9 ("Araneer"), "Arranea" 8/9; "Arra-nay-a" 4/9, the other
+# hyphenations 0-1/9. Qwen: no respelling beat pronounce.py's "Kwen" (3/9,
+# heard "qen"/"Quinn"; "Kuh-wen", "Chwen", "Kwehn" 0/9).
+LEXICON = [(re.compile(r"\bAranea\b"), "Arranea")]
+
 
 class Voice:
     def __init__(self):
@@ -57,6 +66,8 @@ class Voice:
             os.path.basename(REF_WAV), THREADS)
 
     def stream(self, text):
+        for rx, rep in LEXICON:
+            text = rx.sub(rep, text)
         stop = threading.Event()
         try:
             for c in self.m.generate_audio_stream(self.state, text, stop=stop):
