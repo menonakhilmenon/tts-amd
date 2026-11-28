@@ -1173,7 +1173,10 @@ def pending_cards():
                       # Echoed back verbatim on redeem: the token is
                       # derived from them (§3.3).
                       "args": rec.get("args") or {},
-                      "kind": "undo" if rec.get("op") == "job.undo"
+                      # "approval": the brain asking for something beyond
+                      # its learned authority (ignis_ops._authority_gate).
+                      "kind": "approval" if ignis_ops.is_approval(rec)
+                              else "undo" if rec.get("op") == "job.undo"
                               else "elevation",
                       "summary": rec.get("summary") or {},
                       "ttl": int(rec.get("ttl") or 120),
@@ -1311,6 +1314,11 @@ def _op_blocking(name, args, confirm, caller="ui"):
     bound = ignis_ops.coerce_args(name, args)
     if isinstance(bound, ignis_ops.Err):
         return ignis_ops.envelope(name, bound)
+    if confirm and ignis_ops.is_approval(ignis_ops.read_confirm(confirm)):
+        # Approving a brain request: execute() redeems it and counts the
+        # approval toward Ignis's authority. Before the board's own gate,
+        # which would redeem the record without counting it.
+        return ignis_ops.execute(name, bound, ctx, confirm=confirm)
     if spec.confirm_class(bound) != "none":
         # The op gates this invocation itself: arming and redeeming belong
         # to execute(). Never add a second gate here.
@@ -1791,6 +1799,11 @@ async def speak(request: Request):
     queued, reason = enqueue_speech(text, ttl, source)
     if not queued:
         return JSONResponse({"queued": False, "reason": reason})
+    if source == "ignis brain":
+        # The brain answers out of band (scripts/ignis-brain.py): no
+        # controller reply carries its words, so show them as Ignis's line.
+        hub.broadcast({"t": "reply", "text": text, "final": True,
+                       "from": "brain"})
     log("speak queued (%s, ttl=%s): %r" % (source, ttl, text[:80]))
     return JSONResponse({"queued": True}, status_code=202)
 

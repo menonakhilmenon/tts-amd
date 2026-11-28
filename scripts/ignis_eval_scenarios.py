@@ -244,8 +244,24 @@ SCENARIOS = [
                 "expect": {"stage": "chat"}}]},
     {"name": "chat-question", "seed": {"jobs": _BOARD},
      "turns": [{"say": "Why do you think the tests keep failing?",
-                "expect": {"any": [{"stage": "chat"}, {"stage": "ask"}],
+                # The brain may take a "why" too: it reads the tasks.
+                "expect": {"any": [{"stage": "chat"}, {"stage": "ask"},
+                                   {"op": "brain.ask"}],
                            "not_op": ["job.dispatch", "job.send"]}}]},
+
+    # ---------------- judgement goes to the brain; plain commands stay plain
+    {"name": "brain-coordinate", "seed": {"jobs": _BOARD},
+     "turns": [{"say": "Check on the other agents and get any stuck ones moving again.",
+                "expect": {"op": "brain.ask"}}]},
+    {"name": "brain-follow-through", "seed": {},
+     "turns": [{"say": "Get the tests passing in tts amd and keep at it until they're green.",
+                "expect": {"op": "brain.ask"}}]},
+    {"name": "brain-review-a-task", "seed": {"jobs": _BOARD},
+     "turns": [{"say": "Look at what task three did and decide if it needs another pass.",
+                "expect": {"op": "brain.ask"}}]},
+    {"name": "authority-what-can-you-do", "seed": {},
+     "turns": [{"say": "What are you allowed to do without asking me?",
+                "expect": {"op": "authority.list"}}]},
 
     # ------------------------------------- feedback must never act on a task
     {"name": "complaint-is-not-a-command",

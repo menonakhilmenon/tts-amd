@@ -5,7 +5,7 @@ result shape, its confirm class, who may call it, and the guards it enforces.
 Sibling of `docs/web-protocol.md`, same house rule: **change it here first,
 never in one component only.** Architecture: `docs/architecture.md`.
 
-Every caller goes through the twenty ops in §2: the voice path
+Every caller goes through the twenty-four ops in §2: the voice path
 (`ignis-ctl.py handle`: route → bind → execute → phrase, §4.4), the CLI
 (`ignis-ctl.py op|ops|plan`, §4.1) and the browser (`{"t":"op"}`, §4.2). A page
 control sends an op with the exact arguments the click already held; nothing
@@ -95,6 +95,8 @@ Closed set (`ERROR_CODES`). Adding a code is a change to this document first.
 | `subprocess_failed` | A helper exited non-zero or produced nothing usable | `session.*`, `voicemode.set`, `reminder.*` |
 | `timeout` | A helper exceeded its timeout | as above |
 | `io_error` | A state write or signal delivery failed, or the body raised. Carries `detail` | any op |
+| `needs_approval` | A brain request beyond Ignis's learned authority. Nothing happened; an approval card is armed (§8.2). Carries `kind`, `label` | any mutating op, caller `brain` |
+| `limit_reached` | The brain has given this task its `IGNIS_BRAIN_ROUNDS` follow-ups, or started its per-run quota of tasks | `job.send` (brain), `ignis-mcp.py` |
 
 `bind()`'s refusal codes (`no_job`, `nothing_to_read`, `none_pending`,
 `bad_setting`, `unknown_project`) are a separate voice-side vocabulary (§4.4)
@@ -160,28 +162,32 @@ def job_stop(ctx, job_id):
 
 ## 2. The op catalogue
 
-| Op | confirm (ttl) | cli | ui | voice | mutates |
-| --- | --- | --- | --- | --- | --- |
-| `status.facts` | none | ✓ | ✓ | ✓ | no |
-| `agents.snapshot` | none | ✓ | ✓ | ✗ | no |
-| `projects.list` | none | ✓ | ✓ | ✓ | no |
-| `job.diff` | none | ✓ | ✓ | ✓ | no¹ |
-| `job.read` | none | ✓ | ✓ | ✓ | no¹ |
-| `session.read` | none | ✓ | ✓ | ✓ | no |
-| `job.dispatch` | none / **token** (120 s) if `elevated` | ✓ | ✓ | ✓ | yes |
-| `job.send` | none / **token** (120 s) if `elevated` | ✓ | ✓ | ✓ | yes |
-| `job.stop` | none (UI arms its own, §2.9) | ✓ | ✓ | ✓ | yes |
-| `job.focus` | none | ✓ | ✓ | ✗ | yes |
-| `job.undo` | **token** (120 s) | ✓ | ✓ | ✓ (arm only) | yes |
-| `session.send` | none | ✓ | ✓ | ✓ | yes |
-| `session.private` | none if `on`, **token** (20 s) if `off` | ✓ | ✓ | ✗ | yes |
-| `session.dismiss` | **token** (20 s) | ✓ | ✓ | ✗ | yes |
-| `voicemode.set` | none | ✓ | ✓ | ✓ | yes |
-| `speech.cancel` | none | ✓ | ✓ | ✓ | yes |
-| `reminder.create` | none | ✓ | ✓ | ✓ | yes |
-| `reminder.list` | none | ✓ | ✓ | ✓ | no |
-| `reminder.cancel` | none | ✓ | ✓ | ✓ | yes |
-| `confirm.redeem` | none | ✓ | ✓ | **✗** | yes |
+| Op | confirm (ttl) | cli | ui | voice | brain | mutates |
+| --- | --- | --- | --- | --- | --- | --- |
+| `status.facts` | none | ✓ | ✓ | ✓ | ✓ | no |
+| `agents.snapshot` | none | ✓ | ✓ | ✗ | ✓ | no |
+| `projects.list` | none | ✓ | ✓ | ✓ | ✓ | no |
+| `job.diff` | none | ✓ | ✓ | ✓ | ✓ | no¹ |
+| `job.read` | none | ✓ | ✓ | ✓ | ✓ | no¹ |
+| `session.read` | none | ✓ | ✓ | ✓ | ✓ | no |
+| `job.dispatch` | none / **token** (120 s) if `elevated` | ✓ | ✓ | ✓ | ✓ (gated, §8) | yes |
+| `job.send` | none / **token** (120 s) if `elevated` | ✓ | ✓ | ✓ | ✓ (gated, §8) | yes |
+| `job.stop` | none (UI arms its own, §2.9) | ✓ | ✓ | ✓ | ✓ (gated, §8) | yes |
+| `job.focus` | none | ✓ | ✓ | ✗ | ✗ | yes |
+| `job.undo` | **token** (120 s) | ✓ | ✓ | ✓ (arm only) | ✓ (arm only) | yes |
+| `session.send` | none | ✓ | ✓ | ✓ | ✓ (gated, §8) | yes |
+| `session.private` | none if `on`, **token** (20 s) if `off` | ✓ | ✓ | ✗ | ✗ | yes |
+| `session.dismiss` | **token** (20 s) | ✓ | ✓ | ✗ | ✗ | yes |
+| `voicemode.set` | none | ✓ | ✓ | ✓ | ✗ | yes |
+| `speech.cancel` | none | ✓ | ✓ | ✓ | ✗ | yes |
+| `reminder.create` | none | ✓ | ✓ | ✓ | ✓ (gated, §8) | yes |
+| `reminder.list` | none | ✓ | ✓ | ✓ | ✓ | no |
+| `reminder.cancel` | none | ✓ | ✓ | ✓ | ✓ (gated, §8) | yes |
+| `confirm.redeem` | none | ✓ | ✓ | **✗** | **✗** | yes |
+| `brain.ask` | none | ✓ | ✓ | ✓ | ✗ | yes |
+| `authority.list` | none | ✓ | ✓ | ✓ | ✓ | no |
+| `authority.revoke` | none | ✓ | ✓ | ✗ | **✗** | yes |
+| `confirm.decline` | none | ✓ | ✓ | ✗ | **✗** | yes |
 
 ¹ Read-only on the project, but they move the conversation focus (§2.4).
 
@@ -400,6 +406,44 @@ confirm=id)` — the same route as `{"t":"op", …, "confirm": …}` and
 `captured` reaches a body. The page and CLI redeem by re-sending the op; this
 op is for a caller holding only an id. A redeem that skipped `execute()` would
 run every confirmed elevation with `edits` (§5.4).
+
+### 2.21 `brain.ask`
+
+- **args**: `request: string` (required) — the user's whole utterance; route()
+  overwrites the router's copy with the words themselves
+- **data**: `{queued: true, busy: bool}` (`busy`: the brain is mid-request; this
+  one is next)
+- **guards**: `subprocess_failed` when `IGNIS_BRAIN=0`
+
+Queues the request for `scripts/ignis-brain.py` and returns at once; the reply
+is only the acknowledgement. The brain speaks its own answer when done (§8).
+Never `brain=True`: the brain does not consult itself.
+
+### 2.22 `authority.list`
+
+- **data**: `{kinds: [{kind, label, granted, streak, needed, approved,
+  rejected, granted_at, updated}], grant_after}`
+
+What Ignis may do without asking, and how close he is to the rest (§8.3).
+
+### 2.23 `authority.revoke`
+
+- **args**: `kind: string` (required), e.g. `"job.dispatch@tts-amd"`
+- **guards**: `nothing_to_do` when the kind has no grant and no streak
+
+Page and CLI only. Resets the streak too, so the grant must be re-earned.
+
+### 2.24 `confirm.decline`
+
+- **args**: `id: string` (required)
+- **data**: `{id, op, approval: bool, authority?}`
+- **guards**: `nothing_pending`
+
+The page's **Decline**: removes the record now instead of letting it lapse. On
+an approval card it is a rejection of that kind (§8.3); on an elevated
+dispatch the reserved task becomes `declined`. Never redeems anything, so it
+is safe from any transport, but it is `voice=False` like the other card
+controls.
 
 ---
 
@@ -774,3 +818,69 @@ record carries `captured` (§3.2); arming an elevated dispatch writes the job
 record (§2.7); `speech.cancel` is not the browser's barge-in (§2.16);
 `agents.snapshot` stays in-process for the page (§2.2); `reminder.list` and
 `reminder.cancel` stay separate (§2.19).
+
+---
+
+## 8. The brain: a caller with learned authority
+
+Qwen is the interface; **the brain** (`scripts/ignis-brain.py`) is a headless
+Claude that the router hands anything needing thought (`brain.ask`), and that
+a finished task it is following wakes. It acts on the machine **only through
+ops**: `claude -p --tools "" --strict-mcp-config --mcp-config <ignis only>
+--allowedTools mcp__ignis`, hooks disabled, run from a directory outside the
+repo. `scripts/ignis-mcp.py` serves `catalog("brain")` as MCP tools and runs
+each with `Ctx(caller="brain", reason=…)`.
+
+### 8.1 What the brain may call
+
+The `brain` column of §2. Reads are free. Mutations are gated (§8.2). Never
+callable: `confirm.redeem`, `confirm.decline`, `authority.revoke`,
+`session.private`, `session.dismiss`, `voicemode.set`, `speech.cancel`,
+`job.focus`, `brain.ask`. The MCP server also caps new tasks per brain run
+(`IGNIS_BRAIN_DISPATCH_MAX`, 3) and strips tokens from what it returns.
+
+### 8.2 The gate, in `execute()`
+
+For `caller == "brain"` and a mutating op whose confirm class is `none`:
+
+1. `authority_kind(op, args)` names the kind (`job.dispatch@<project>`,
+   `job.send@<project>`, `job.stop@<project>`, `session.send@<project>`,
+   `reminder.create`, `reminder.cancel`), a spoken label and a card question.
+   A request that cannot run anyway (no such task/session/project) is refused
+   with its own code and arms nothing.
+2. A granted kind runs at once.
+3. Otherwise an **approval record** is armed in the ordinary store (§3.2) with
+   `captured: {"approval": {kind, label}}`, summary `{question, reason, kind,
+   label, needed}`, TTL `IGNIS_APPROVAL_TTL` (1800 s), and the op returns
+   `needs_approval`.
+
+Token-gated invocations (elevated dispatch/send, undo) skip the gate and arm
+their usual token: **elevation and undo are never learnable**. A brain caller
+passing `confirm` is refused (`bad_args`): the brain arms, it never redeems.
+
+**Redeeming an approval** is the ordinary route — `{"t":"op"}` / `op …
+--confirm` with the card's op, args and id. `execute()` takes the record,
+counts the approval, sets `ctx.origin = "brain"` (so the task is stamped `by:
+"brain"`, `brain_watch: true`) and runs the body **without** `captured`:
+approval can never grant `perm:"full"` or an undo's deletions. ignis-web
+checks for an approval record before the board's own `job.stop` gate, which
+would redeem without counting.
+
+### 8.3 Learning
+
+`scripts/ignis_authority.py`, store `<agents-dir>/authority.json` (tmp +
+replace under `locks/authority.lock`). Per kind: `IGNIS_AUTHORITY_AFTER` (3)
+approvals in a row grant it, and Ignis says so; one `confirm.decline` resets
+the streak and revokes a grant; `authority.revoke` does the same by hand.
+Decisions are also noted for the brain's next run (`brain/notes.jsonl`) and in
+working memory. The user's own commands never consult the store.
+
+### 8.4 Follow-through
+
+A task with `brain_watch` (started or followed up by the brain) runs with
+`IGNIS_QUIET=1`/`OPENCODE_TTS_DISABLE=1`, so its own narration is silent, and
+`ignis-job.sh` runs `ignis-brain.py wake --job N` when it ends. The brain
+reviews (`job_diff`, `job_read`) and either follows up (`job.send`, at most
+`IGNIS_BRAIN_ROUNDS` per task, then `limit_reached`) or reports. A follow-up
+from the user clears `brain_watch`: the task is theirs again.
+

@@ -164,7 +164,8 @@ GREETING = re.compile(
 
 INTENTS = {"status", "dispatch", "send", "read", "stop", "diff",
            "reminder", "reminders", "undo",
-           "projects", "voicemode", "silence", "chat", "confirm"}
+           "projects", "voicemode", "silence", "chat", "confirm",
+           "brain", "authority"}
 
 # Which ops an intent can reach. This is a map of CANDIDATES, not bind():
 # `send` becomes job.send or session.send depending on what the target names,
@@ -185,6 +186,8 @@ INTENT_OPS = {
     "projects": ["projects.list"],
     "voicemode": ["voicemode.set"],
     "silence": ["speech.cancel"],
+    "brain": ["brain.ask"],
+    "authority": ["authority.list"],
     "chat": [],
     "confirm": [],
 }
@@ -303,6 +306,13 @@ def _router_prompt():
         '"cancel the opencode task" -> {"op":"job.stop","target":"opencode"}',
         '"stop task three" -> {"op":"job.stop","target":"task three"}',
         '"what projects do you know" -> {"op":"projects.list"}',
+        # The brain takes what needs judgement or several steps; a plain
+        # one-op command stays a plain op (the dispatch examples above).
+        '"check on the other agents and get any stuck ones moving again" -> {"op":"brain.ask","request":"check on the other agents and get any stuck ones moving again"}',
+        '"get the tests passing in tts amd and keep at it until they are green" -> {"op":"brain.ask","request":"get the tests passing in tts amd and keep at it until they are green"}',
+        '"have a think about how we should split up the docs work and get it started" -> {"op":"brain.ask","request":"have a think about how we should split up the docs work and get it started"}',
+        '"when Locke is done have someone review what it changed" -> {"op":"brain.ask","request":"when Locke is done have someone review what it changed"}',
+        '"what can you do without asking me" -> {"op":"authority.list"}',
         '"mute the agents" -> {"op":"voicemode.set","setting":"off"}',
         '"be quiet" -> {"op":"speech.cancel"}',
         '"confirm" -> {"op":"confirm"}',
@@ -940,6 +950,10 @@ def _routed(parsed, text):
                 and not spoken.get("instruction") and spoken.get("text")):
             spoken["instruction"] = spoken.pop("text")
     spoken["intent"] = OP_INTENT[spoken["op"]]
+    if spoken["op"] == "brain.ask":
+        # The brain gets the user's own words, never the router's copy: it
+        # is the one reader able to use all of them.
+        spoken["request"] = text
     if spoken["op"] == "chat" and not (spoken.get("text") or "").strip():
         # The local router sometimes writes its own answer into `text`, or
         # nothing at all; do_chat prefers the user's actual words anyway.
@@ -1449,6 +1463,16 @@ def _bind_reminder_cancel(spoken):
                   spoken, victims=victims)
 
 
+def _bind_brain(spoken):
+    """brain.ask — the whole request (route() put the user's own words in
+    `request`); nothing to resolve, the brain reads the board itself."""
+    request = (spoken.get("request") or spoken.get("instruction")
+               or spoken.get("text") or "").strip()
+    if not request:
+        return _ask("What would you like me to think through?", spoken)
+    return _bound("brain.ask", {"request": request}, spoken)
+
+
 def _bind_voicemode(spoken):
     """voicemode.set — "on"/"off" to a boolean, and nothing else.
 
@@ -1468,6 +1492,8 @@ def _bind_voicemode(spoken):
 _BINDERS = {
     "status.facts": _bind_status,
     "projects.list": _bind_nothing,
+    "authority.list": _bind_nothing,
+    "brain.ask": _bind_brain,
     "reminder.list": _bind_nothing,
     "speech.cancel": _bind_nothing,
     "job.stop": _bind_job_target,
@@ -2002,6 +2028,46 @@ def _phrase_projects(plan, r):
     return "I know these projects: %s." % ", ".join(names)
 
 
+def _phrase_brain(plan, r):
+    """The acknowledgement only: the brain speaks its own answer when done."""
+    if not r["ok"]:
+        return ("I cannot consult my planning side at the moment, I'm "
+                "afraid; it is switched off.")
+    if r["data"].get("busy"):
+        return canned("I'll take that up as soon as I've finished the "
+                      "current matter.",
+                      "Noted. I'm still mid-thought on something else; "
+                      "that comes next.")
+    return canned("Leave it with me. I'll think it through and report back.",
+                  "Very good. Allow me a moment to work that out.",
+                  "Understood. I'll see to it and let you know.")
+
+
+def _phrase_authority(plan, r):
+    kinds = r["data"].get("kinds", []) if r["ok"] else []
+    trusted = [k["label"] for k in kinds if k["granted"]]
+    earning = [k for k in kinds if not k["granted"] and k["streak"]]
+    if not trusted and not earning:
+        return ("Nothing yet: I ask before I change anything on my own. "
+                "Approve the same kind of request a few times and I'll "
+                "stop asking.")
+    bits = []
+    if trusted:
+        bits.append("Without asking, I may %s." % _join_and(trusted))
+    for k in earning[:3]:
+        bits.append("%d more approval%s and I'll %s on my own."
+                    % (k["needed"], "" if k["needed"] == 1 else "s",
+                       k["label"]))
+    return " ".join(bits)
+
+
+def _join_and(items):
+    items = list(items)
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
 def _phrase_voicemode(plan, r):
     """The sentence is chosen by the requested SETTING, not the envelope.
 
@@ -2048,6 +2114,8 @@ _PHRASE = {
     "session.read": (_phrase_read, "spoken"),
     "reminder.create": (_phrase_reminder_create, "speak"),
     "reminder.list": (_phrase_reminder_list, "speak"),
+    "brain.ask": (_phrase_brain, "speak"),
+    "authority.list": (_phrase_authority, "speak"),
     "reminder.cancel": (_phrase_reminder_cancel, "speak"),
     "voicemode.set": (_phrase_voicemode, "speak"),
     "speech.cancel": (_phrase_silence, "silent"),

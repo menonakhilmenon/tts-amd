@@ -32,6 +32,19 @@ NAME="$(field name)"
 LABEL="${NAME:-task ${ID}}"
 if [ "$MODE" = "continue" ]; then PROMPT="$EXTRA"; else PROMPT="$(field prompt)"; fi
 LOG="${JOB%.json}.log"
+# A task the brain is following (job.brain_watch, set when the brain starts
+# or follows it up): the brain reviews the outcome and speaks for it, so the
+# agent's own narration (Stop hook / OpenCode plugin) and the failure line
+# below stay quiet, and the brain is woken when the task ends.
+WATCH="$(jq -r '.brain_watch // false' "$JOB")"
+if [ "$WATCH" = "true" ]; then
+    export IGNIS_QUIET=1 OPENCODE_TTS_DISABLE=1
+fi
+wake_brain() {
+    [ "$WATCH" = "true" ] || return 0
+    setsid -f python3 "${REPO_DIR}/scripts/ignis-brain.py" wake --job "$ID" \
+        >/dev/null 2>&1 </dev/null || true
+}
 
 upd --argjson pid "$$" --argjson now "$(date +%s)" \
     '.pid = $pid | .status = "running" | .updated = $now'
@@ -58,8 +71,12 @@ fail() {
     upd --arg why "$1" --argjson now "$(date +%s)" \
         '.status = "failed" | .error = $why | .updated = $now'
     context_event "${LABEL} (task ${ID}, ${AGENT} on $(basename "$DIR")) FAILED: ${1}"
-    setsid -f "${REPO_DIR}/agentspeak" --force --raw --source ignis -- \
-        "I'm afraid ${LABEL} has failed. ${1}" >/dev/null 2>&1 </dev/null
+    if [ "$WATCH" = "true" ]; then
+        wake_brain
+    else
+        setsid -f "${REPO_DIR}/agentspeak" --force --raw --source ignis -- \
+            "I'm afraid ${LABEL} has failed. ${1}" >/dev/null 2>&1 </dev/null
+    fi
     bash "${REPO_DIR}/scripts/notify-phone.sh" "Ignis" \
         "${LABEL} (task ${ID}) failed: ${1:0:150}" || true
     exit 1
@@ -112,6 +129,7 @@ upd --arg sid "$NEW_SID" --arg msg "${RESULT:0:4000}" --argjson now "$(date +%s)
     "dir=$DIR" "status=idle" "last_message=${RESULT:0:400}" >/dev/null 2>&1 || true
 
 context_event "${LABEL} (task ${ID}, ${AGENT} on $(basename "$DIR")) finished: ${RESULT:0:200}"
+wake_brain
 
 # Phone push (KDE Connect or ntfy — no-op when neither is configured).
 bash "${REPO_DIR}/scripts/notify-phone.sh" "Ignis" \

@@ -180,6 +180,7 @@ export IGNIS_AGENTS_DIR="${SANDBOX}/agents"
 export IGNIS_REGISTRY_ROOT="${SANDBOX}/registry-root"
 mkdir -p "${IGNIS_REGISTRY_ROOT}/registry"
 export IGNIS_NO_SPEAK=1
+export IGNIS_PROJECT_ROOTS=""   # only the projects the suite creates
 export IGNIS_WEB_DUCK=0            # never touch the user's PC audio levels
 # ...and never touch the user's GPU. The fixture connects and disconnects
 # dozens of times, and every drop to zero sessions would otherwise unload

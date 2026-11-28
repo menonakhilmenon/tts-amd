@@ -143,6 +143,9 @@ auto-started daemons never inherit the lock fd.
 | `ignis_memory.py` | Working/long-term/archival memory and the nightly dream: `dream`, `render`, `recall "<q>"`, `compact`, `status` |
 | `ignis_noise.py` | The one media/hallucination heuristic, `looks_like_noise(text, conf, comp, no_speech)`. Import it, never copy it |
 | `ignis_segment.py` | VAD hysteresis segmenter (`Segmenter(sil_ms, max_s, vad).feed(chunk)` on 512-sample int16 chunks at 16 kHz; `current()` peeks at the open segment) shared by `ignis-web.py` |
+| `ignis-brain.py ask -- TEXT\|wake --job N\|worker\|run -- TEXT\|status\|reset` | Ignis's planning mind: a headless Claude (`claude -p`, no built-in tools, no hooks) consulted for anything needing thought (`brain.ask`) and woken when a task it follows ends. Acts only through `ignis-mcp.py`; one request at a time (queue in `agents/brain/queue/`); speaks its reply and shows it on the page. `run` is one request in the foreground, nothing spoken; `reset` starts a fresh session |
+| `ignis-mcp.py [tools]` | The brain's MCP server (stdio): `catalog("brain")` as tools, executed with caller `brain`; mutating tools take a `reason`. `tools` prints the list |
+| `ignis_authority.py` | Learned authority: per-kind approval streaks, grants and revokes (`agents/authority.json`); imported by `ignis_ops` |
 | `ignis_voiceprint.py status\|record [--seconds N]\|enroll WAV…\|score WAV…\|calibrate\|reset` | Voiceprint gate (.venv; ECAPA on the CPU, loaded by ignis-web): open-mic speech that doesn't sound like the user is dropped before STT, and only the user's voice stops Ignis mid-sentence. Push-to-talk is never gated and enrols itself. `record` enrols you from a minute of reading; `calibrate` prints the score spread from real use. Profile `agents/voiceprint/profile.npz` |
 | `ignis-web.py` | Browser front-end server (FastAPI, host, `.venv`): sessions, presence flag, segmentation, speech queue, board. `--host`, `--port`, `--print-token` |
 | `ignis-handsfree.py` | Retired always-on wake-word listener (service disabled; code kept) |
@@ -176,26 +179,34 @@ auto-started daemons never inherit the lock fd.
 
 | Op | Required args | Optional | Mutates | Confirm | Callers |
 |---|---|---|---|---|---|
-| `agents.snapshot` | — | — | no | none | cli/ui |
+| `agents.snapshot` | — | — | no | none | cli/ui/brain |
+| `authority.list` | — | — | no | none | cli/ui/voice/brain |
+| `authority.revoke` | `kind` | — | yes | none | cli/ui |
+| `brain.ask` | `request` | — | yes | none | cli/ui/voice |
+| `confirm.decline` | `id` | — | yes | none | cli/ui |
 | `confirm.redeem` | `id` | `args`, `op` | yes | none | cli/ui |
-| `job.diff` | `job_id` | — | no | none | cli/ui/voice |
-| `job.dispatch` | `instruction` | `agent`, `elevated`, `project_dir` | yes | token — when the task asks for full permissions | cli/ui/voice |
+| `job.diff` | `job_id` | — | no | none | cli/ui/voice/brain |
+| `job.dispatch` | `instruction` | `agent`, `elevated`, `project_dir` | yes | token — when the task asks for full permissions | cli/ui/voice/brain (gated) |
 | `job.focus` | `job_id` | — | yes | none | cli/ui |
-| `job.read` | `job_id` | — | no | none | cli/ui/voice |
-| `job.send` | `instruction`, `job_id` | `elevated` | yes | token — when the follow-up asks for full permissions | cli/ui/voice |
-| `job.stop` | `job_id` | — | yes | none at the op layer; the board arms one | cli/ui/voice |
-| `job.undo` | `job_id` | — | yes | token, always | cli/ui/voice |
-| `projects.list` | — | — | no | none | cli/ui/voice |
-| `reminder.cancel` | `units` | — | yes | none | cli/ui/voice |
-| `reminder.create` | `seconds` | `text` | yes | none | cli/ui/voice |
-| `reminder.list` | — | — | no | none | cli/ui/voice |
+| `job.read` | `job_id` | — | no | none | cli/ui/voice/brain |
+| `job.send` | `instruction`, `job_id` | `elevated` | yes | token — when the follow-up asks for full permissions | cli/ui/voice/brain (gated) |
+| `job.stop` | `job_id` | — | yes | none at the op layer; the board arms one | cli/ui/voice/brain (gated) |
+| `job.undo` | `job_id` | — | yes | token, always | cli/ui/voice/brain (gated) |
+| `projects.list` | — | — | no | none | cli/ui/voice/brain |
+| `reminder.cancel` | `units` | — | yes | none | cli/ui/voice/brain (gated) |
+| `reminder.create` | `seconds` | `text` | yes | none | cli/ui/voice/brain (gated) |
+| `reminder.list` | — | — | no | none | cli/ui/voice/brain |
 | `session.dismiss` | `session` | — | yes | token, always | cli/ui |
 | `session.private` | `on`, `session` | — | yes | token — when turning privacy off | cli/ui |
-| `session.read` | `session` | — | no | none | cli/ui/voice |
-| `session.send` | `instruction`, `session` | — | yes | none | cli/ui/voice |
+| `session.read` | `session` | — | no | none | cli/ui/voice/brain |
+| `session.send` | `instruction`, `session` | — | yes | none | cli/ui/voice/brain (gated) |
 | `speech.cancel` | — | — | yes | none | cli/ui/voice |
-| `status.facts` | — | `project_dir` | no | none | cli/ui/voice |
+| `status.facts` | — | `project_dir` | no | none | cli/ui/voice/brain |
 | `voicemode.set` | `on` | — | yes | none | cli/ui/voice |
+
+`brain` is Ignis's planning mind (`ignis-brain.py` through `ignis-mcp.py`); "(gated)"
+means a brain call runs only within learned authority, otherwise it arms an approval
+card ([command-protocol.md §8](command-protocol.md)).
 
 Voice arms and never redeems: `confirm.redeem` is not in the voice catalogue, and the
 only executing route is re-running the armed op with its token
@@ -368,6 +379,17 @@ Ollama reload Qwen per call and evict the TTS model.
 | `IGNIS_VOICEPRINT_MIN_SPEECH` / `_SHORT_MIN` | `2.0` / `0.10` | Shorter speech is judged only against the lower floor (1–2 s) or not at all (< 1 s) — short clips score unreliably |
 | `IGNIS_VOICEPRINT_BARGE_MIN` | `0.25` | Open-mic speech over Ignis stops him once it scores this (checked at 1 s and 2 s of speech) |
 | `IGNIS_VOICEPRINT_THREADS` | `2` | Torch CPU threads for the embedding |
+| `IGNIS_BRAIN` | `1` | `0` switches the brain off: `brain.ask` refuses, nothing is queued |
+| `IGNIS_BRAIN_CMD` / `IGNIS_BRAIN_MODEL` | `claude` / CLI default | The brain's Claude binary and model |
+| `IGNIS_BRAIN_TIMEOUT` | `900` | Seconds one brain request may take |
+| `IGNIS_BRAIN_CWD` | `~/.local/state/ignis-brain` | Where the brain runs (outside the repo, so no CLAUDE.md/AGENTS.md is read) |
+| `IGNIS_BRAIN_SESSION_TURNS` / `_HOURS` | `30` / `12` | When the brain starts a fresh session (memory is re-injected) |
+| `IGNIS_BRAIN_ROUNDS` | `3` | Follow-ups the brain may give one task before it must report |
+| `IGNIS_BRAIN_DISPATCH_MAX` | `3` | New tasks per brain request |
+| `IGNIS_AUTHORITY_AFTER` | `3` | Approvals in a row that grant Ignis a kind of action |
+| `IGNIS_APPROVAL_TTL` | `1800` | Seconds an approval card waits |
+| `IGNIS_PROJECT_ROOTS` | `~:~/dev:~/Projects:~/projects:~/src:~/code` | Where git repos are discovered as projects (direct children only); empty disables |
+| `IGNIS_QUIET` | set by ignis-job.sh | `1` on a task the brain follows: the Claude Stop hook does not narrate it (the brain reports instead) |
 | `IGNIS_VOICE` | set by ignis-web | `you` when the speaker is vouched for (push-to-talk, or a voiceprint match): the controller then never discards the utterance as overheard media |
 | `IGNIS_WEB_SLICE` | `0.04` | TTS forward slice, seconds |
 | `IGNIS_WEB_DUCK` | `1` | `0` = don't duck other PC audio while the tab speaks |
@@ -438,6 +460,8 @@ shared JSON is written tmp + `os.replace`; lock files are opened in append mode
 | `duck-*`, `gamemode.state`, `*-recording.wav` | Ducking state; game mode on (bench skips); `listen` scratch |
 | `agents/` | Controller state (`IGNIS_AGENTS_DIR`) and the registry (`IGNIS_REGISTRY_ROOT`); `agents/memory/` holds `long-term.json`, `state.json`, `last-status.json`, `facts-emb.jsonl`, `archive/` |
 | `agents/inbox/claude-<sid>.json` | Queued relay, consumed once by the Stop hook |
+| `agents/brain/` | `state.json` (thinking/idle, session id, last reply), `queue/`, `notes.jsonl` (decisions on its cards, read once), `mcp.json`, `brain.log` |
+| `agents/authority.json` | Learned authority: per kind, approvals, rejections, streak, granted |
 | `agents/voiceprint/` | `profile.npz` (the user's voice embeddings, newest 60; biometric, never leaves the machine), `scores.jsonl` (every scored segment: source, score, verdict, text), `enroll-last.wav` (the last `record`) |
 
 Elsewhere: `orpheus/.snac-daemon.log`, `/tmp/ollama-server.log`,
@@ -616,6 +640,17 @@ one server may own `:4096`. Check `systemctl --user cat opencode-server | grep
 WorkingDirectory`; fix `bash scripts/install-opencode-service.sh`. Days-old servers
 degrade; the watchdog restarts them, and a manual `systemctl --user restart
 opencode-server` is always safe.
+
+### Ignis's brain does nothing, or keeps asking
+
+`ignis-brain.py status` shows the last reply and `last_error`; `agents/brain/brain.log`
+has each `claude` exit and its stderr. "My deliberations came to nothing" means the
+`claude -p` call failed (auth, network, timeout). A stuck "thinking" clears itself after
+20 minutes on the page; `ignis-brain.py reset` drops a confused session. It asks
+before every change until you approve the same kind of request
+`IGNIS_AUTHORITY_AFTER` times in a row; one Decline sets that kind back to zero. The
+Authority panel on the page shows each kind's streak; `ignis-ctl.py op authority.list`
+from a terminal.
 
 ### The agent went agentic, or spoke by itself
 

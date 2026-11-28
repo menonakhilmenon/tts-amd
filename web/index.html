@@ -577,6 +577,12 @@ select {
   margin-bottom: 10px;
 }
 .pending-card.elevation { border-color: var(--err); background: color-mix(in srgb, var(--err) 12%, var(--bg-2)); }
+.pending-card.approval { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--bg-2)); }
+.pending-reason { margin-top: 4px; font-size: 13px; color: var(--fg-dim); font-style: italic; }
+.mind-brain { font-size: 13px; color: var(--fg-dim); margin-bottom: 8px; overflow-wrap: anywhere; }
+.mind-brain .k { color: var(--fg-faint); font-size: 11px; margin-right: 6px; }
+.item-tag { font-family: var(--mono); font-size: 11px; color: var(--fg-faint); white-space: nowrap; }
+.item-tag.is-trusted { color: var(--ok, var(--accent)); }
 .pending-head { font-weight: 700; margin-bottom: 4px; }
 .pending-body { color: var(--fg-dim); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .pending-row { display: flex; gap: 10px; margin-top: 10px; }
@@ -733,6 +739,19 @@ kbd {
         <div id="target-confirm" class="slot-confirm"></div>
       </form>
       <div class="hint" id="agents-hint">Click a row to select it, then say what it should do.</div>
+    </div>
+
+    <!-- Ignis's planning mind (scripts/ignis-brain.py) and what he has earned
+         the right to do without asking (scripts/ignis_authority.py). Filled
+         from the agents snapshot's `brain` and `authority` keys. -->
+    <div class="card" id="mind-card" hidden>
+      <h2 class="head">
+        <span>Ignis's authority</span>
+        <span id="mind-summary" class="agents-summary"></span>
+      </h2>
+      <div id="mind-brain" class="mind-brain"></div>
+      <div id="authority" class="itemlist" aria-label="What Ignis may do without asking"></div>
+      <div class="hint">He asks before anything he has not been trusted with. Approve the same kind of request a few times and he stops asking; Decline or Revoke takes it back. Undo and full permissions always need your click.</div>
     </div>
 
     <div class="card" id="dispatch-card" hidden>

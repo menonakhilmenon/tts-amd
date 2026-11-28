@@ -80,7 +80,7 @@ an unknown `t` with `{"t":"error","msg":"unknown message …"}`.
 | `{"t":"state","listening":bool,"speaking":bool,"thinking":bool,"mode":"…"}` | Any state change |
 | `{"t":"transcript","id":"h<n>","text":"…","conf":float\|null,"source":"stt"\|"typed"}` | What was heard. `id` is per-server-run and only correlates the `verdict` |
 | `{"t":"verdict","id":"h<n>","verdict":"answered"\|"noise"\|"silent"\|"timeout"\|"voice","detail":"…"}` | What the controller decided about that transcript (`voice`: the server's voiceprint gate dropped it before the controller; it was transcribed only to be shown). **Exactly one per `transcript`, always sent** (`answered` included). `detail` is tooltip prose, never parse it (§5.1) |
-| `{"t":"reply","text":"…","final":bool}` | Controller reply text. Currently always `final:true` with the complete reply; if partials are ever added, `text` is **cumulative** |
+| `{"t":"reply","text":"…","final":bool,"from"?:"brain"}` | Controller reply text. Currently always `final:true` with the complete reply; if partials are ever added, `text` is **cumulative**. `from:"brain"`: an answer from Ignis's planning mind, arriving out of band (spoken via `POST /speak` with source `ignis brain`); always its own line, never merged into a streaming reply |
 | `{"t":"flush"}` | **Drop the playback buffer immediately** (barge-in) |
 | `{"t":"audio_end"}` | Current utterance finished streaming |
 | `{"t":"pending","cards":[{"id","op","args","kind","summary","ttl","expires"}]}` | Confirmations armed **elsewhere**, waiting for a click here (§3.5). The whole set, change-gated |
@@ -112,8 +112,20 @@ cannot disagree with what he says.
  "counts": {"jobs_active": 1, "jobs_pending": 0, "needs_input": 0,
             "sessions_running": 1, "sessions_idle": 4},
  "hidden": {"jobs": 0, "sessions": 3},
+ "brain": {"status": "thinking", "current": "check on the other agents…",
+           "since": 1786106300, "queued": 0, "last_request": "…",
+           "last_reply": "…", "last_at": 1786106000, "last_error": null},
+ "authority": [{"kind": "job.dispatch@tts-amd", "label": "start tasks in tts-amd",
+                "granted": false, "streak": 2, "needed": 1, "approved": 2,
+                "rejected": 0, "granted_at": null, "updated": 1786106000}],
  "invalid": 0}
 ```
+
+- **`brain`**: Ignis's planning mind (`scripts/ignis-brain.py`). `thinking`
+  is believed for 20 minutes at most (a crashed worker reads as `idle`).
+- **`authority`**: what he has earned the right to do without asking, and how
+  close he is (`docs/command-protocol.md` §8.3). The page's Authority panel
+  lists it with a **revoke** per row (`authority.revoke {kind}`).
 
 - **`live`**: `os.kill(pid, 0)` on an active job's runner (`false` = died
   without `ignis-job.sh` writing the ending; a hint only; `null` = n/a).
@@ -279,6 +291,14 @@ ask it, so the server lists them:
 - **Redeem with `{"t":"op"}` using the card's own `op`, `args` and
   `confirm: id`** — the only route that can grant `perm:"full"` or delete the
   exact untracked files an undo captured.
+- **`kind: "approval"`**: Ignis's brain asking for something beyond its
+  learned authority. `summary` is `{question, reason, kind, label, needed}`;
+  the page shows the question, the brain's reason and how many more approvals
+  would make it trusted. **Approve** redeems as above (and counts toward the
+  kind); TTL 30 min.
+- **Decline** sends `{"t":"op","op":"confirm.decline","args":{"id":…}}`: the
+  record goes at once. On an approval card it is a rejection: the kind's
+  streak resets and a grant is revoked.
 
 **Must not change:** spoken confirmation (`do_confirm()`) is refused aloud and
 leaves the record armed; no confidence gate on confirm-shaped speech

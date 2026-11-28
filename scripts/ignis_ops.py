@@ -39,6 +39,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ignis_agents  # noqa: E402  the one shared reader; ops never re-implement one
+import ignis_authority  # noqa: E402  learned authority for the brain
 
 REPO = "/home/akhil/tts-amd"
 VOICE = os.path.join(REPO, ".voice")
@@ -75,7 +76,11 @@ REGISTRY_TIMEOUT = 60
 # (docs/command-protocol.md §2.13).
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
-CALLERS = ("cli", "ui", "voice")
+# "brain" is Ignis's own planning mind (scripts/ignis-brain.py, through
+# scripts/ignis-mcp.py). It is the one caller whose mutating ops are gated by
+# LEARNED authority (scripts/ignis_authority.py, `_authority_gate` below);
+# the user's own transports are not.
+CALLERS = ("cli", "ui", "voice", "brain")
 
 # ------------------------------------------------------- the spoken vocabulary
 #
@@ -124,6 +129,9 @@ SPOKEN_SLOTS = {
     "text": {
         "type": ["string", "null"],
         "help": "what to say, null for a bare timer"},
+    "request": {
+        "type": ["string", "null"],
+        "help": "the user's whole request, verbatim"},
     "setting": {
         "type": ["string", "null"], "enum": ["on", "off"],
         "help": "\"on\" or \"off\""},
@@ -137,6 +145,9 @@ ERROR_CODES = frozenset((
     "job_running", "missing_dir", "not_git", "has_commits", "too_broad",
     "nothing_to_do", "expired", "mismatch", "nothing_pending",
     "subprocess_failed", "timeout", "io_error",
+    # The brain's two: a mutating op beyond its learned authority (an
+    # approval card is armed), and a follow-up past the per-task round cap.
+    "needs_approval", "limit_reached",
 ))
 
 
@@ -332,7 +343,41 @@ def load_projects(skip_private=False):
         d = job.get("dir", "")
         if d and os.path.isdir(d):
             projects.setdefault(os.path.basename(d.rstrip("/")), d)
+    # Last, so a configured or worked-in project always wins a name clash.
+    for name, d in discover_projects().items():
+        projects.setdefault(name, d)
     return projects
+
+
+# Where Ignis looks for git repositories he has not been told about, so
+# "start a task in fourier" works without editing the projects file.
+# Colon-separated; each root's direct children are checked for `.git`.
+# Empty disables discovery (the validation sandboxes set it so).
+PROJECT_ROOTS = os.environ.get(
+    "IGNIS_PROJECT_ROOTS", "~:~/dev:~/Projects:~/projects:~/src:~/code")
+
+
+def discover_projects():
+    """name -> dir for every git repo directly under a PROJECT_ROOTS entry.
+
+    One level only: a vendored clone inside a project (tts-amd/llama.cpp) is
+    not a project of its own. Hidden directories are skipped."""
+    out = {}
+    for root in PROJECT_ROOTS.split(":"):
+        root = os.path.expanduser(root.strip())
+        if not root or not os.path.isdir(root):
+            continue
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for n in names:
+            if n.startswith("."):
+                continue
+            d = os.path.join(root, n)
+            if os.path.isdir(os.path.join(d, ".git")):
+                out.setdefault(n, d)
+    return out
 
 
 def active_reminders():
@@ -472,12 +517,23 @@ class Ctx(object):
     that gates an op itself arms and redeems a REAL record via arm()/take()
     (§2.9, ignis-web.py's `UI_CONFIRM_OPS`)."""
 
-    __slots__ = ("caller", "invocation", "log")
+    __slots__ = ("caller", "invocation", "log", "reason", "origin")
 
-    def __init__(self, caller="cli", invocation=None, logger=None):
+    def __init__(self, caller="cli", invocation=None, logger=None,
+                 reason=None):
         self.caller = caller if caller in CALLERS else "cli"
         self.invocation = invocation
         self.log = logger or _default_log
+        # The brain's one-line why, shown on an approval card.
+        self.reason = reason
+        # Who STARTED this action: "brain" when the user's click redeems a
+        # brain request, so the job it starts is still the brain's to follow
+        # up (job["by"]). Set by execute() only, never by a transport.
+        self.origin = None
+
+    @property
+    def by(self):
+        return self.origin or self.caller
 
 
 # ------------------------------------------------------------------ registry
@@ -485,7 +541,7 @@ class Ctx(object):
 class _Op(object):
     __slots__ = ("name", "fn", "args", "mutates", "confirm", "ttl",
                  "confirm_if", "confirm_when", "prepare", "private_guard",
-                 "speech", "voice_args", "cli", "ui", "voice")
+                 "speech", "voice_args", "cli", "ui", "voice", "brain")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -508,7 +564,7 @@ REGISTRY = {}
 def op(name, args=None, mutates=False, confirm="none", ttl=None,
        confirm_if=None, confirm_when=None, prepare=None,
        private_guard=False, speech="", voice_args=None,
-       cli=True, ui=True, voice=False):
+       cli=True, ui=True, voice=False, brain=False):
     """Declare one op. See docs/command-protocol.md §1.4.
 
     args          JSON-Schema-shaped, restricted to the types in _coerce().
@@ -530,8 +586,9 @@ def op(name, args=None, mutates=False, confirm="none", ttl=None,
                   The router's schema is generated from this. Slot names come
                   from SPOKEN_SLOTS and may never name an argument of an
                   EXACT type; checked here, at import.
-    cli/ui/voice  who may invoke it. Widening `voice` is a deliberate
-                  decision.
+    cli/ui/voice/brain  who may invoke it. Widening `voice` or `brain` is a
+                  deliberate decision; a mutating brain op is further gated
+                  by learned authority (`_authority_gate`).
     """
     if confirm not in ("none", "token"):
         raise ValueError("confirm must be none|token, not %r" % confirm)
@@ -571,7 +628,7 @@ def op(name, args=None, mutates=False, confirm="none", ttl=None,
                              confirm_if=confirm_if, confirm_when=confirm_when,
                              prepare=prepare, private_guard=private_guard,
                              speech=speech, voice_args=voice_args,
-                             cli=cli, ui=ui, voice=voice)
+                             cli=cli, ui=ui, voice=voice, brain=brain)
         return fn
     return deco
 
@@ -933,6 +990,106 @@ def _loggable(args):
     return out
 
 
+# How long a brain's approval card waits for the user. Long, unlike the 120 s
+# elevation window: the brain works while the user is away from the page.
+APPROVAL_TTL = int(os.environ.get("IGNIS_APPROVAL_TTL", "1800"))
+# Follow-ups the brain may give one task before it must report instead.
+BRAIN_ROUNDS = int(os.environ.get("IGNIS_BRAIN_ROUNDS", "3"))
+
+
+def _clip_text(s, n=160):
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def authority_kind(name, bound):
+    """(kind, label, question) for a brain request, or an Err when the
+    request is doomed anyway (no such task/session/project): arming a card
+    for an op that cannot run would ask the user for nothing.
+
+    The kind is what trust is earned FOR, so it names the op and the project
+    it touches; the label is how Ignis says it ("start tasks in tts-amd");
+    the question is the approval card's text. Elevation and undo never get
+    here: they are confirm tokens, gated before authority is consulted."""
+    if name == "job.dispatch":
+        proj, err = _dispatch_target(bound.get("project_dir"))
+        if err is not None:
+            return err
+        return ("job.dispatch@" + proj, "start tasks in " + proj,
+                'Start a %s task in %s: "%s"?'
+                % (bound.get("agent") or "claude", proj,
+                   _clip_text(bound.get("instruction"))))
+    if name in ("job.send", "job.stop"):
+        job = load_job_exact(bound["job_id"])
+        if job is None:
+            return Err("no_such_job", "no job %s on record" % bound["job_id"],
+                       job_id=bound["job_id"])
+        proj = job.get("project") or os.path.basename(
+            (job.get("dir") or "?").rstrip("/"))
+        who = "%s (task %d)" % (job.get("name") or "task", job["id"])
+        if name == "job.stop":
+            return ("job.stop@" + proj, "stop tasks in " + proj,
+                    "Stop %s in %s?" % (who, proj))
+        return ("job.send@" + proj, "give follow-ups to tasks in " + proj,
+                'Tell %s in %s: "%s"?'
+                % (who, proj, _clip_text(bound.get("instruction"))))
+    if name == "session.send":
+        sess = bound["session"]
+        rec = find_session(sess["kind"], sess["id"])
+        if rec is None:
+            return Err("no_such_session", "no %s session %s on record"
+                       % (sess["kind"], sess["id"]), session=sess)
+        proj = os.path.basename((rec.get("dir") or "?").rstrip("/"))
+        return ("session.send@" + proj, "pass messages to sessions in " + proj,
+                'Tell the %s session in %s: "%s"?'
+                % (sess["kind"], proj, _clip_text(bound.get("instruction"))))
+    if name == "reminder.create":
+        return ("reminder.create", "set reminders",
+                'Set a reminder for %s from now%s?'
+                % (fuzzy_span(bound.get("seconds") or 0),
+                   (': "%s"' % _clip_text(bound["text"], 80))
+                   if bound.get("text") else ""))
+    if name == "reminder.cancel":
+        n = len(bound.get("units") or [])
+        return ("reminder.cancel", "cancel reminders",
+                "Cancel %d reminder%s?" % (n, "" if n == 1 else "s"))
+    return (name, "use %s" % name, "%s?" % name)
+
+
+def _authority_gate(spec, bound, ctx):
+    """None if the brain may run this op now, else the envelope to return:
+    a refusal, or `needs_approval` with an approval card armed.
+
+    Enforced HERE, in code, for every brain op that mutates: the brain is
+    told what it may do, but never trusted to have listened."""
+    got = authority_kind(spec.name, bound)
+    if isinstance(got, Err):
+        return envelope(spec.name, got)
+    kind, label, question = got
+    if ignis_authority.granted(kind):
+        ctx.log("brain: %s within learned authority (%s)" % (spec.name, kind))
+        return None
+    rec = (ignis_authority.load()["kinds"].get(kind) or {})
+    needed = max(0, ignis_authority.GRANT_AFTER - int(rec.get("streak") or 0))
+    summary = {"question": question, "reason": _clip_text(ctx.reason, 240),
+               "kind": kind, "label": label, "needed": needed}
+    block = arm(spec.name, bound, ctx,
+                captured={"approval": {"kind": kind, "label": label}},
+                summary=summary, ttl=APPROVAL_TTL)
+    ctx.log("brain: %s needs approval (%s), card %s"
+            % (spec.name, kind, block["id"]))
+    return envelope(spec.name,
+                    Err("needs_approval",
+                        "%s is beyond Ignis's authority: the user was asked"
+                        % spec.name, kind=kind, label=label),
+                    {"confirm": block})
+
+
+def is_approval(rec):
+    """True for a confirm record armed by `_authority_gate`."""
+    return bool(rec and (rec.get("captured") or {}).get("approval"))
+
+
 def execute(name, args=None, ctx=None, confirm=None):
     """The only entry point. Returns the §1.1 envelope, never raises.
 
@@ -968,6 +1125,12 @@ def execute(name, args=None, ctx=None, confirm=None):
                 return envelope(name, refusal)
 
         record = None
+        authority = None
+        if confirm and ctx.caller == "brain":
+            # The brain may arm; it may never redeem, its own cards least of
+            # all. (ignis-mcp.py never passes a token; this makes it a rule.)
+            return envelope(name, Err("bad_args",
+                                      "the brain cannot redeem confirmations"))
         if spec.confirm_class(bound) == "token":
             if confirm:
                 record, err = take(confirm, name, bound)
@@ -986,6 +1149,31 @@ def execute(name, args=None, ctx=None, confirm=None):
                     name,
                     Err("needs_confirm", "%s needs a click" % name),
                     {"confirm": block})
+        elif confirm and is_approval(read_confirm(confirm)):
+            # The user approving a brain request: redeem it, count the
+            # approval toward that kind, and run the op as the brain's.
+            appr, err = take(confirm, name, bound)
+            if err is not None:
+                return envelope(name, err)
+            ctx.origin = "brain"
+            brain_note("The user APPROVED your request: %s"
+                       % ((appr.get("summary") or {}).get("question")
+                          or name))
+            kind = appr["captured"]["approval"].get("kind")
+            if kind:
+                authority = ignis_authority.record(
+                    kind, True, appr["captured"]["approval"].get("label"))
+                if authority["granted_now"]:
+                    ignis_authority.announce(
+                        "Very good, sir. From now on I shall %s without "
+                        "asking first. You can take that back on the page."
+                        % authority["label"])
+            # `captured` never reaches a body from an approval: it gates
+            # perm:"full" and undo deletions, which approval cannot grant.
+        elif ctx.caller == "brain" and spec.mutates:
+            gate = _authority_gate(spec, bound, ctx)
+            if gate is not None:
+                return gate
 
         if record is not None and record.get("captured"):
             # `captured` reaches a body ONLY from a redeemed record; it gates
@@ -1004,7 +1192,8 @@ def execute(name, args=None, ctx=None, confirm=None):
                                    % name))
     if isinstance(result, Err) and result.code not in ERROR_CODES:
         ctx.log("op %s used an undeclared error code %r" % (name, result.code))
-    return envelope(name, result)
+    return envelope(name, result,
+                    {"authority": authority} if authority else None)
 
 
 # ------------------------------------------------------------ shared guards
@@ -1070,7 +1259,7 @@ def job_focus(ctx, job_id):
     mutates=True, confirm="none",
     speech="Stop a running task.",
     voice_args={"target": "job_id"},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def job_stop(ctx, job_id):
     """SIGTERM -> 1 s -> SIGKILL on the process GROUP: the runner spawns a
     shell that spawns the agent, so signalling only the leader leaves the
@@ -1169,7 +1358,7 @@ def _same_dir(a, b):
     speech=("Report what tasks and sessions are doing — everything, or only "
             "one project when the user names one."),
     voice_args={"project": "project_dir"},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def status_facts(ctx, project_dir):
     """The facts a spoken status report is composed from, never the report.
 
@@ -1248,7 +1437,7 @@ def status_facts(ctx, project_dir):
     mutates=False, confirm="none",
     speech="List the projects Ignis knows how to dispatch work to.",
     voice_args={},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def projects_list(ctx):
     """Every project, unfiltered: this is what "dispatch to X" resolves
     against. Not the `skip_private=True` view (see load_projects)."""
@@ -1263,7 +1452,7 @@ def projects_list(ctx):
     mutates=False, confirm="none",
     speech="Say what a task actually changed on disk.",
     voice_args={"target": "job_id"},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def job_diff(ctx, job_id):
     """What a task actually changed on disk, which job.read (the agent's own
     prose) cannot answer.
@@ -1332,7 +1521,7 @@ def job_diff(ctx, job_id):
     mutates=False, confirm="none",
     speech="Read back what a task last reported.",
     voice_args={"target": "job_id"},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def job_read(ctx, job_id):
     """What a task last said, as data. The op does not speak (§1.3): the
     voice caller speaks it summarized, the page renders it, the CLI prints
@@ -1361,7 +1550,7 @@ def job_read(ctx, job_id):
     mutates=False, confirm="none", private_guard=True,
     speech="Read back what an agent session last said.",
     voice_args={"target": "session"},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def session_read(ctx, session):
     """What one session last said, by its EXACT identity.
 
@@ -1390,7 +1579,7 @@ def session_read(ctx, session):
     args={},
     mutates=False, confirm="none",
     speech="",                               # not spoken; status.facts is
-    cli=True, ui=True, voice=False)          # no spoken intent for it today
+    cli=True, ui=True, brain=True, voice=False)          # no spoken intent for it today
 def agents_snapshot(ctx):
     """The board's view of every job and session: the §3.1 payload of
     docs/web-protocol.md, unchanged.
@@ -1470,7 +1659,7 @@ def speech_cancel(ctx):
     mutates=True, confirm="none",
     speech="Set a reminder to be spoken after a given delay.",
     voice_args={"when": "seconds", "text": "text"},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def reminder_create(ctx, seconds, text=None):
     """One transient systemd timer, one line in the ledger.
 
@@ -1517,7 +1706,7 @@ def reminder_create(ctx, seconds, text=None):
     mutates=False, confirm="none",
     speech="Say what reminders are still pending.",
     voice_args={},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def reminder_list(ctx):
     """What is still armed, soonest first. The ledger is append-only history;
     systemd decides what will actually ring, so records whose timer is no
@@ -1534,7 +1723,7 @@ def reminder_list(ctx):
     mutates=True, confirm="none",
     speech="Cancel reminders that are still pending.",
     voice_args={"target": "units"},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def reminder_cancel(ctx, units):
     """Stop named transient timers. EXACT unit names, never words: turning
     "cancel the stretch reminder" into units is bind()'s job (§2.19).
@@ -1613,7 +1802,7 @@ def _send_prepare(ctx, job_id, instruction, elevated):
     speech="Give a finished task a follow-up instruction.",
     voice_args={"target": "job_id", "instruction": "instruction",
                 "elevated": "elevated"},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def job_send(ctx, job_id, instruction, elevated, captured=None):
     """Re-run a task with a follow-up, continuing its own session.
 
@@ -1631,6 +1820,18 @@ def job_send(ctx, job_id, instruction, elevated, captured=None):
     job, err = _send_target(ctx, job_id)
     if err is not None:
         return err
+    if ctx.by == "brain":
+        # Follow-through is bounded: past BRAIN_ROUNDS the brain reports to
+        # the user instead of going round again.
+        if int(job.get("rounds") or 0) >= BRAIN_ROUNDS:
+            return Err("limit_reached",
+                       "task %s has had %d follow-ups from Ignis already"
+                       % (job["id"], BRAIN_ROUNDS),
+                       job_id=job["id"], rounds=BRAIN_ROUNDS)
+        job["rounds"] = int(job.get("rounds") or 0) + 1
+    # The brain is woken when the task finishes only if the brain sent it
+    # on; a follow-up from the user takes the task back.
+    job["brain_watch"] = ctx.by == "brain"
     job["updated"] = int(time.time())
     job["status"] = "starting"
     if captured and captured.get("elevation"):
@@ -1646,7 +1847,7 @@ def job_send(ctx, job_id, instruction, elevated, captured=None):
     mutates=True, confirm="none", private_guard=True,
     speech="Relay an instruction into a live agent session.",
     voice_args={"target": "session", "instruction": "instruction"},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def session_send(ctx, session, instruction):
     """Queue an instruction in a session's inbox. The global Stop hook
     delivers it — as a blocked-stop reason — when that session next finishes
@@ -1736,7 +1937,8 @@ def _dispatch_prepare(ctx, agent, project_dir, instruction, elevated):
     now = int(time.time())
     job = {"id": jid, "agent": agent, "project": name, "dir": project_dir,
            "prompt": instruction, "status": "pending", "perm": "edits",
-           "name": codename, "started": now, "updated": now}
+           "name": codename, "started": now, "updated": now,
+           "by": ctx.by, "brain_watch": ctx.by == "brain"}
     # Focus moves now, confirmed or not: the user just named this task.
     set_focus(jid, ctx.log)
     save_job(job)
@@ -1758,7 +1960,7 @@ def _dispatch_prepare(ctx, agent, project_dir, instruction, elevated):
     speech="Start a new coding task in a project.",
     voice_args={"agent": "agent", "project": "project_dir",
                 "instruction": "instruction", "elevated": "elevated"},
-    cli=True, ui=True, voice=True)
+    cli=True, ui=True, brain=True, voice=True)
 def job_dispatch(ctx, agent, project_dir, instruction, elevated,
                  captured=None):
     """Start a new task, or execute one that was armed for full permissions.
@@ -1799,9 +2001,12 @@ def job_dispatch(ctx, agent, project_dir, instruction, elevated,
     jid = next_job_id()
     codename = assign_name()
     now = int(time.time())
+    # `by` is provenance; `brain_watch` makes ignis-job.sh wake the brain
+    # when the task ends (scripts/ignis-brain.py wake).
     job = {"id": jid, "agent": agent, "project": name, "dir": project_dir,
            "prompt": instruction, "status": "starting", "perm": "edits",
-           "name": codename, "started": now, "updated": now}
+           "name": codename, "started": now, "updated": now,
+           "by": ctx.by, "brain_watch": ctx.by == "brain"}
     set_focus(jid, ctx.log)
     spawn_job(job)
     ctx.log("dispatch job %d (%s): %s @ %s: %s"
@@ -1886,7 +2091,7 @@ def _undo_prepare(ctx, job_id):
     prepare=_undo_prepare,
     speech="Throw away the working-tree changes a task made.",
     voice_args={"target": "job_id"},
-    cli=True, ui=True, voice=True)          # voice may ARM; only a click fires
+    cli=True, ui=True, brain=True, voice=True)          # voice may ARM; only a click fires
 def job_undo(ctx, job_id, captured=None):
     """Discard a task's working-tree changes (the redeem half; guards and
     capture are in `_undo_prepare`).
@@ -1987,6 +2192,139 @@ def confirm_redeem(ctx, id, op=None, args=None):
         return Err(code, message, **err)
     return Ok(**dict(inner["data"], op=inner["op"]))
 
+
+
+# ------------------------------------------------------------------ the brain
+#
+# Ignis's planning mind: a headless Claude whose only tools are these ops
+# (scripts/ignis-mcp.py, caller "brain"), run one request at a time by
+# scripts/ignis-brain.py. Qwen stays the interface; `brain.ask` is how it
+# hands over anything that needs thought. Learned authority gates what the
+# brain may change (`_authority_gate` above, scripts/ignis_authority.py).
+
+BRAIN_DIR = os.path.join(AGENTS_DIR, "brain")
+BRAIN_STATE = os.path.join(BRAIN_DIR, "state.json")
+BRAIN_NOTES = os.path.join(BRAIN_DIR, "notes.jsonl")
+BRAIN_PY = os.path.join(REPO, "scripts", "ignis-brain.py")
+
+
+def brain_state():
+    try:
+        with open(BRAIN_STATE) as fh:
+            st = json.load(fh)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def brain_note(text):
+    """Something the brain should hear at its next run (a decision on one of
+    its cards). Append-only; ignis-brain.py consumes it by offset."""
+    try:
+        os.makedirs(BRAIN_DIR, exist_ok=True)
+        with open(BRAIN_NOTES, "a") as fh:
+            fh.write(json.dumps({"ts": int(time.time()), "text": text}) + "\n")
+    except OSError:
+        pass
+
+
+def brain_spawn(*argv):
+    """Hand work to ignis-brain.py, detached: the brain outlives the
+    controller process that asked."""
+    if os.environ.get("IGNIS_BRAIN", "1") == "0":
+        return False
+    os.makedirs(BRAIN_DIR, exist_ok=True)
+    logf = open(os.path.join(BRAIN_DIR, "brain.log"), "a")
+    subprocess.Popen([sys.executable, BRAIN_PY] + list(argv),
+                     start_new_session=True, stdout=logf, stderr=logf,
+                     stdin=subprocess.DEVNULL)
+    return True
+
+
+@op("brain.ask",
+    args={"request": {"type": "string", "required": True, "minLength": 1}},
+    mutates=True, confirm="none",
+    speech="Hand a request that needs thought to your planning mind: "
+           "managing or coordinating several agents, deciding what to do, "
+           "reviewing what an agent did, following work through to the end, "
+           "or anything no single op can do.",
+    voice_args={"request": "request"},
+    cli=True, ui=True, voice=True)
+def brain_ask(ctx, request):
+    """Queue one request for the brain and return at once; the brain speaks
+    its answer when it is done. Never `brain=True`: the brain does not ask
+    itself."""
+    busy = brain_state().get("status") == "thinking"
+    if not brain_spawn("ask", "--source", ctx.caller, "--", request):
+        return Err("subprocess_failed", "the brain is switched off "
+                   "(IGNIS_BRAIN=0)")
+    ctx.log("brain.ask queued (busy=%s): %r" % (busy, request[:120]))
+    return Ok(queued=True, busy=busy)
+
+
+@op("authority.list",
+    mutates=False, confirm="none",
+    speech="Say what you are trusted to do on your own, without asking.",
+    cli=True, ui=True, brain=True, voice=True)
+def authority_list(ctx):
+    return Ok(kinds=ignis_authority.listing(),
+              grant_after=ignis_authority.GRANT_AFTER)
+
+
+@op("authority.revoke",
+    args={"kind": {"type": "string", "required": True, "minLength": 1}},
+    mutates=True, confirm="none",
+    cli=True, ui=True, voice=False)
+def authority_revoke(ctx, kind):
+    """Take back something Ignis earned. Page and CLI only: the brain can
+    never call it (narrowing itself is harmless, but there is no need)."""
+    if not ignis_authority.revoke(kind):
+        return Err("nothing_to_do", "nothing granted or in progress for %s"
+                   % kind, kind=kind)
+    ctx.log("authority revoked: %s" % kind)
+    return Ok(kind=kind, revoked=True)
+
+
+@op("confirm.decline",
+    args={"id": {"type": "string", "required": True, "minLength": 1}},
+    mutates=True, confirm="none",
+    cli=True, ui=True, voice=False)
+def confirm_decline(ctx, id):
+    """The page's "No" on a pending card: disarm it now, rather than letting
+    the window lapse, and record the refusal.
+
+    On a brain approval card this is a REJECTION of that kind: it resets the
+    approval streak and revokes a grant, and the brain hears about it at its
+    next run. On an elevated dispatch the reserved task is marked declined so
+    the board stops showing it as waiting."""
+    rec = read_confirm(id)
+    if rec is None:
+        return Err("nothing_pending", "no confirmation armed under that id",
+                   id=id)
+    try:
+        os.unlink(_confirm_path(id))
+    except OSError:
+        pass
+    out = {"id": id, "op": rec.get("op"), "approval": is_approval(rec)}
+    captured = rec.get("captured") or {}
+    if is_approval(rec):
+        kind = captured["approval"].get("kind")
+        if kind:
+            out["authority"] = ignis_authority.record(
+                kind, False, captured["approval"].get("label"))
+        brain_note("The user DECLINED your request: %s"
+                   % ((rec.get("summary") or {}).get("question")
+                      or rec.get("op")))
+    elif rec.get("op") == "job.dispatch" and captured.get("job_id"):
+        job = load_job_exact(captured["job_id"])
+        if job is not None and job.get("status") == "pending":
+            job["status"] = "declined"
+            job["updated"] = int(time.time())
+            save_job(job)
+    if rec.get("armed_by") == "brain" and not is_approval(rec):
+        brain_note("The user declined to confirm %s." % rec.get("op"))
+    ctx.log("declined %s (%s)" % (id, rec.get("op")))
+    return Ok(**out)
 
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else None

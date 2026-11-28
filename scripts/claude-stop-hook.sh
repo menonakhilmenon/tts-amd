@@ -52,7 +52,9 @@ elif [ -n "$SID" ]; then
         "last_reply=${TEXT:0:1500}" >/dev/null 2>&1 || true
 fi
 
-if [ -n "$TEXT" ] && [ "$PRIVATE" -eq 0 ]; then
+# IGNIS_QUIET=1: a task Ignis's brain is following (ignis-job.sh); the brain
+# reviews the outcome and speaks for it, so narrating here would say it twice.
+if [ -n "$TEXT" ] && [ "$PRIVATE" -eq 0 ] && [ "${IGNIS_QUIET:-0}" != 1 ]; then
     # setsid -f guarantees the child is detached into its own session before
     # this hook exits — speech must survive the claude process exiting (-p mode),
     # and claude kills the hook's process group as soon as it stops.

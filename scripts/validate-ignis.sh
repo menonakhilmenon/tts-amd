@@ -64,6 +64,8 @@ bad()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s — %s\n' "$1" "$2";
 say()  { printf '\033[1m== %s\033[0m\n' "$1"; }
 
 export IGNIS_NO_SPEAK=1
+# No discovered projects: tests see only the projects they create.
+export IGNIS_PROJECT_ROOTS=""
 
 say "Intent routing (local LLM)"
 R="$(python3 "$CTL" route "what are my agents up to" 2>/dev/null)"
@@ -791,10 +793,10 @@ import ignis_ops as ops
 
 cat = ops.catalog()
 assert set(cat) == set(ops.REGISTRY), "catalogue is not the registry"
-# docs/command-protocol.md §2 says twenty, and §7 argues the count out. A
-# twenty-first op is a change to that document first, so this fails on
-# purpose rather than letting the doc rot.
-assert len(cat) == 20, "%d ops, the contract says 20" % len(cat)
+# docs/command-protocol.md §2 lists twenty-four (the brain's four, §8, came
+# 2026-11-28). A new op is a change to that document first, so this fails
+# on purpose rather than letting the doc rot.
+assert len(cat) == 24, "%d ops, the contract says 24" % len(cat)
 assert json.loads(json.dumps(cat, sort_keys=True)) == cat, "no JSON round-trip"
 COERCIBLE = {"integer", "boolean", "string", "session", "path",
              "object", "array"}
@@ -1904,6 +1906,132 @@ for k in unenrolled-passes shadow-until-enough enforces-once-enrolled user-passe
     if grep -qx "$k True" <<<"$VP_OUT"; then ok "voiceprint-$k"
     else bad "voiceprint-$k" "$(grep "^$k " <<<"$VP_OUT" || tail -3 <<<"$VP_OUT")"; fi
 done
+
+say "Brain and learned authority (scripts/ignis-brain.py, ignis-mcp.py, ignis_authority.py)"
+# A fake `claude` stands in for the brain: it records its argv and answers
+# with canned JSON, so nothing leaves the machine. Jobs never spawn
+# (spawn_job is stubbed in the Python half).
+BR_TMP="$(mktemp -d "${IGNIS_AGENTS_DIR}/brain-test.XXXXXX")"
+mkdir -p "${BR_TMP}/proj" && git -C "${BR_TMP}/proj" init -q
+cat > "${BR_TMP}/fake-claude" <<'SHEOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "${BR_TMP}/argv.$(date +%s%N)"
+reply="${FAKE_REPLY:-Task started, sir.}"
+jq -nc --arg r "$reply" '{result: $r, session_id: "brain-s1", is_error: false}'
+SHEOF
+chmod +x "${BR_TMP}/fake-claude"
+BR_OUT="$(BR_TMP="$BR_TMP" IGNIS_BRAIN_CMD="${BR_TMP}/fake-claude" IGNIS_BRAIN_CWD="${BR_TMP}/cwd" \
+          python3 - "$REPO_DIR" "$BR_TMP" 2>&1 <<'PYEOF'
+import glob, json, os, subprocess, sys
+sys.path.insert(0, sys.argv[1] + "/scripts")
+import ignis_ops as o, ignis_authority as A
+T = sys.argv[2]
+o.spawn_job = lambda job, continue_text=None: o.save_job(job)
+brain, ui = o.Ctx(caller="brain", reason="asked"), o.Ctx(caller="ui")
+args = {"agent": "claude", "project_dir": T + "/proj", "instruction": "x"}
+def disp(i, ctx=brain, **kw):
+    return o.execute("job.dispatch", dict(args, instruction="t%d" % i, **kw), ctx)
+e = disp(0)
+print("brain-mutation-asks", not e["ok"] and e["error"]["code"] == "needs_approval"
+      and o.read_confirm(e["confirm"]["id"])["armed_by"] == "brain")
+cid = e["confirm"]["id"]
+r = o.execute("job.dispatch", dict(args, instruction="t0"), brain, confirm=cid)
+print("brain-cannot-redeem", not r["ok"] and o.read_confirm(cid) is not None)
+r = o.execute("job.dispatch", dict(args, instruction="t0"), ui, confirm=cid)
+j = o.load_job_exact(r["data"]["job_id"]) if r["ok"] else {}
+print("approval-runs-as-brain", r["ok"] and j.get("by") == "brain" and j.get("brain_watch") is True
+      and r["authority"]["streak"] == 1 and not r["authority"]["granted"])
+for i in (1, 2):
+    e = disp(i); r = o.execute("job.dispatch", dict(args, instruction="t%d" % i), ui,
+                               confirm=e["confirm"]["id"])
+print("granted-after-streak", r["authority"]["granted_now"] and A.granted("job.dispatch@proj"))
+print("granted-runs-without-card", disp(3)["ok"])
+print("other-project-still-asks", not o.execute("job.dispatch", dict(
+    args, project_dir=T), brain)["ok"])
+print("elevation-never-learned", disp(4, elevated=True)["error"]["code"] == "needs_confirm")
+e = o.execute("job.send", {"job_id": 999, "instruction": "x"}, brain)
+print("doomed-request-arms-nothing", e["error"]["code"] == "no_such_job" and "confirm" not in e)
+A.revoke("job.dispatch@proj")
+print("revoke-takes-it-back", not A.granted("job.dispatch@proj") and not disp(5)["ok"])
+e = disp(6); d = o.execute("confirm.decline", {"id": e["confirm"]["id"]}, ui)
+print("decline-resets-streak", d["ok"] and d["data"]["authority"]["streak"] == 0
+      and o.read_confirm(e["confirm"]["id"]) is None)
+print("user-commands-ungated", o.execute("job.dispatch", dict(args, instruction="mine"),
+      o.Ctx(caller="voice"))["ok"])
+for _ in range(3):
+    A.record("job.send@proj", True)
+rounds = []
+for _ in range(o.BRAIN_ROUNDS + 1):
+    o.atomic_write_json(o.job_path(1), dict(o.load_job_exact(1), status="done"))
+    rounds.append(o.execute("job.send", {"job_id": 1, "instruction": "more"}, brain)
+                  .get("error", {}).get("code"))
+print("follow-up-rounds-capped", rounds == [None] * o.BRAIN_ROUNDS + ["limit_reached"])
+o.atomic_write_json(o.job_path(1), dict(o.load_job_exact(1), status="done"))
+o.execute("job.send", {"job_id": 1, "instruction": "mine"}, o.Ctx(caller="voice"))
+print("user-follow-up-unwatches", o.load_job_exact(1)["brain_watch"] is False)
+# --- the MCP server
+p = subprocess.run([sys.executable, sys.argv[1] + "/scripts/ignis-mcp.py"], text=True,
+                   capture_output=True, input="\n".join(json.dumps(m) for m in [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "job_dispatch", "arguments": dict(args, project_dir=T, reason="r")}},
+    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+        "name": "confirm_redeem", "arguments": {"id": "x"}}}]) + "\n")
+out = {m["id"]: m for m in map(json.loads, p.stdout.splitlines())}
+names = {t["name"]: t for t in out[2]["result"]["tools"]}
+print("mcp-tools-are-brain-ops", set(names) == {n.replace(".", "_") for n in o.catalog("brain")}
+      and not {"confirm_redeem", "session_private", "voicemode_set", "authority_revoke",
+               "brain_ask", "confirm_decline"} & set(names))
+print("mcp-mutations-need-reason", all("reason" in t["inputSchema"].get("required", [])
+      for n, t in names.items() if o.REGISTRY[n.replace("_", ".", 1)].mutates))
+env = json.loads(out[3]["result"]["content"][0]["text"])
+print("mcp-hides-token", env["error"]["code"] == "needs_approval" and "id" not in env["confirm"]
+      and bool(env.get("hint")))
+print("mcp-refuses-non-brain-op", out[4]["result"]["isError"])
+# --- the runner, against the fake claude
+os.environ["FAKE_REPLY"] = "Task started, sir."
+o.brain_note("The user APPROVED your request: x")
+r1 = subprocess.run([sys.executable, sys.argv[1] + "/scripts/ignis-brain.py", "run", "--",
+                     "get it done"], text=True, capture_output=True).stdout.strip()
+r2 = subprocess.run([sys.executable, sys.argv[1] + "/scripts/ignis-brain.py", "run", "--",
+                     "and again"], text=True, capture_output=True).stdout.strip()
+raw = [open(f).read() for f in sorted(glob.glob(T + "/argv.*"))]
+argvs = [r.split("\n") for r in raw]
+print("runner-replies", r1 == r2 == "Task started, sir.")
+print("runner-locks-down-claude", len(argvs) == 2 and all(
+    a[a.index("--tools") + 1] == "" and "--strict-mcp-config" in a
+    and a[a.index("--allowedTools") + 1] == "mcp__ignis" for a in argvs))
+print("runner-resumes-session", "--resume" not in argvs[0]
+      and argvs[1][argvs[1].index("--resume") + 1] == "brain-s1")
+print("runner-delivers-notes-once", "APPROVED" in raw[0] and "APPROVED" not in raw[1])
+os.environ["FAKE_REPLY"] = "(nothing to report)"
+r3 = subprocess.run([sys.executable, sys.argv[1] + "/scripts/ignis-brain.py", "run", "--", "x"],
+                    text=True, capture_output=True).stdout.strip()
+print("runner-quiet-reply", r3 == "(nothing to report)")
+ctx = open(o.AGENTS_DIR + "/context.jsonl").read()
+print("runner-writes-memory", "planning mind" in ctx and "get it done" in ctx)
+PYEOF
+)"
+for k in brain-mutation-asks brain-cannot-redeem approval-runs-as-brain granted-after-streak \
+         granted-runs-without-card other-project-still-asks elevation-never-learned \
+         doomed-request-arms-nothing revoke-takes-it-back decline-resets-streak user-commands-ungated \
+         follow-up-rounds-capped user-follow-up-unwatches mcp-tools-are-brain-ops mcp-mutations-need-reason \
+         mcp-hides-token mcp-refuses-non-brain-op runner-replies runner-locks-down-claude \
+         runner-resumes-session runner-delivers-notes-once runner-quiet-reply runner-writes-memory; do
+    if grep -qx "$k True" <<<"$BR_OUT"; then ok "brain-$k"
+    else bad "brain-$k" "$(grep "^$k " <<<"$BR_OUT" || tail -3 <<<"$BR_OUT")"; fi
+done
+# The router hands judgement to the brain and keeps plain commands plain.
+R="$(python3 "$CTL" plan "check on the other agents and get any stuck ones moving again" 2>/dev/null)"
+[ "$(jq -r .op <<<"$R")" = "brain.ask" ] \
+    && [ "$(jq -r .args.request <<<"$R")" = "check on the other agents and get any stuck ones moving again" ] \
+    && ok "brain-route-judgement" || bad "brain-route-judgement" "$(jq -c '{op,args}' <<<"$R")"
+R="$(python3 "$CTL" plan "what can you do without asking me" 2>/dev/null)"
+[ "$(jq -r .op <<<"$R")" = "authority.list" ] && ok "brain-route-authority" \
+    || bad "brain-route-authority" "$(jq -c '{op,args}' <<<"$R")"
+rm -rf "${BR_TMP:?}"
 
 echo
 printf '\033[1mResult: %d passed, %d failed\033[0m\n' "$PASS" "$FAIL"

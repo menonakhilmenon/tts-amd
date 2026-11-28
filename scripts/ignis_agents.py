@@ -266,6 +266,40 @@ def record_lock(kind, session_id, timeout=2.0):
 
 # ----------------------------------------------------------------- snapshot
 
+BRAIN_STATE = os.path.join(AGENTS_DIR, "brain", "state.json")
+BRAIN_QUEUE = os.path.join(AGENTS_DIR, "brain", "queue")
+BRAIN_STALE = 1200      # a "thinking" older than this is a crashed worker
+
+
+def brain_summary(now=None):
+    """What Ignis's planning mind is doing, for the page (ignis-brain.py
+    writes the state). `thinking` is believed only while fresh."""
+    now = now or time.time()
+    st = _read_json(BRAIN_STATE) or {}
+    thinking = (st.get("status") == "thinking"
+                and now - (st.get("since") or 0) < BRAIN_STALE)
+    try:
+        queued = sum(1 for n in os.listdir(BRAIN_QUEUE) if n.endswith(".json"))
+    except OSError:
+        queued = 0
+    return {"status": "thinking" if thinking else "idle",
+            "current": st.get("current") if thinking else None,
+            "since": st.get("since") if thinking else None,
+            "queued": queued,
+            "last_request": st.get("last_request"),
+            "last_reply": _clip(st.get("last_reply"), MESSAGE_CHARS),
+            "last_at": st.get("last_at"),
+            "last_error": st.get("last_error")}
+
+
+def _authority():
+    try:
+        import ignis_authority
+        return ignis_authority.listing()
+    except Exception:                                        # noqa: BLE001
+        return []
+
+
 def snapshot(now=None):
     """The agent overview, JSON-ready.
 
@@ -413,6 +447,8 @@ def snapshot(now=None):
     }
     return {"ts": int(now), "jobs": shown_jobs, "sessions": sessions,
             "counts": counts,
+            "brain": brain_summary(now),
+            "authority": _authority(),
             "hidden": {"jobs": hidden_jobs, "sessions": hidden_sessions},
             # Count of files that would not parse this tick (a number, not
             # rows). Part of the broadcast digest, so changes are pushed;

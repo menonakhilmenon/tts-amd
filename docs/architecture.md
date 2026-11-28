@@ -366,6 +366,29 @@ by message id, and catches everything: a voice error must never disturb a coding
 re-delivery loop) and returns `{"decision":"block","reason":<relay>}`, which the session acts
 on before finishing its turn. An idle session holds it until it next runs; Ignis says so.
 
+**The brain** (`scripts/ignis-brain.py`; contract in command-protocol §8). Qwen is fast
+and local but cannot plan; the user wanted Ignis to *drive* the agents — check on them,
+start them, message them, follow work through — and chose a Claude behind Qwen for that.
+The router hands anything needing judgement to `brain.ask` and acknowledges at once; the
+brain runs `claude -p` on its own resumable session with **no built-in tools and no
+hooks**, and its only MCP server, `scripts/ignis-mcp.py`, serves Ignis's ops with caller
+`brain`. So every effect goes through `ignis_ops.execute()`, where privacy, confirm tokens
+and **learned authority** are enforced in code: a mutating brain op runs only if that kind
+(op + project) has been granted, otherwise an approval card is armed with the brain's
+reason. Three approvals in a row grant a kind (announced); one Decline revokes it; the
+page's Authority panel revokes by hand. Elevation and undo stay token-gated, never
+learnable, and the brain can arm but never redeem. A task the brain starts or follows up
+is `brain_watch`ed: it runs quiet and wakes the brain when it ends, which reviews the diff
+and either follows up (three rounds at most) or reports. The user talks only to the page;
+Ignis runs every agent himself, so no terminal-session injection is needed. One worker,
+one request at a time, a fresh session every 30 turns or 12 h (memory re-injected); the
+reply is spoken and shown, and recorded in working memory so Qwen's chat knows what the
+brain did.
+
+**Projects** come from `~/.config/voicemode/projects`, wherever agents have worked, and
+git repos directly under `IGNIS_PROJECT_ROOTS` (home, `~/dev`, `~/src`, …), so a task can
+start anywhere without configuration.
+
 **Reminders** are transient `systemd-run --user --unit <name>` timers (argv passed straight
 through), mirrored in `.voice/agents/reminders.jsonl`; `scripts/ignis-remind.sh` fires them
 with `agentspeak --force` (outranks voicemode) plus a phone push.

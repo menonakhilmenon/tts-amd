@@ -31,6 +31,9 @@ scripts/ignis-ctl.py handle()   (host python3, stdlib only, one process per utte
    gates (ignis_noise) → clarify (Qwen) → route (Qwen → op + spoken slots)
    → bind (fuzzy → exact ids) → ignis_ops.execute() → phrase() → speak
    ▲ page buttons / `ignis-ctl.py op …` call execute() directly — no model in that path
+   │ brain.ask (anything needing judgement) → scripts/ignis-brain.py: headless Claude,
+   │ no tools but scripts/ignis-mcp.py (ops, caller "brain", learned authority) →
+   │ speaks its own reply; a task it follows wakes it when it ends
 
 speech: agentspeak/controller → _speak_raw ─┬─ web sink: POST :8787/speak → voice daemon
                                             │   (orpheus/.snac.sock) → PCM to the tab
@@ -41,7 +44,9 @@ voice daemon (IGNIS_TTS_ENGINE): pocket (default; orpheus/pocket.py, CPU, no VRA
 ```
 
 The smart local model is Qwen3-30B-A3B (`IGNIS_SMART_MODEL`) on Ollama :8000, resident
-beside the embedder; the default voice runs on the CPU. There is no other live LLM. Each caller degrades to a
+beside the embedder; the default voice runs on the CPU. The only other live LLM is the
+brain: Claude (`claude -p`) behind Qwen for planning and driving agents, reached only via
+`brain.ask` and task wake-ups — an escalation, never a fallback. Each caller degrades to a
 template when Qwen is down: clarify fails open (raw text passes), route → chat, status →
 plain facts, chat → template, agentspeak → a generic line. Cloud GLM
 (`scripts/llm.sh llm_run`, the opencode `oneshot` agent on :4096) is used only by the
@@ -63,10 +68,13 @@ them to exact ids. `ignis-ctl.py ops` prints the catalogue.
 | "stop task three" / "what did it change" / "undo it" | `job.stop` (process group) / `job.diff` (git template) / `job.undo` (arms; the page's Confirm fires) |
 | "remind me in 20 minutes to …", "what reminders", "cancel the X reminder" | `reminder.create/list/cancel` |
 | "list projects", "voicemode off", "be quiet" | `projects.list`, `voicemode.set`, `speech.cancel` |
+| "check on the agents and get the stuck ones going", "keep at it until the tests pass" | `brain.ask` (acknowledged at once; the brain reports when done) |
+| "what can you do without asking me" | `authority.list` |
 | "confirm" / anything else | refused (button-only) / chat, in character, grounded in memory |
 
 Page/CLI only (`voice=False`): `session.private`, `session.dismiss`, `job.focus`,
-`agents.snapshot`, `confirm.redeem`. A half-said command gets one question that remembers
+`agents.snapshot`, `confirm.redeem`, `confirm.decline`, `authority.revoke`. Projects
+include git repos discovered under `IGNIS_PROJECT_ROOTS`. A half-said command gets one question that remembers
 what was known (`clarify-pending.json`, 3 min). Tasks get Final Fantasy codenames (numbers
 stay canonical); the focused task (last acted on, 45 min) resolves "it"/"him".
 
@@ -92,6 +100,13 @@ stay canonical); the focused task (last acted on, 45 min) resolves "it"/"him".
 - **Private sessions** (`ignis private on` inside a session, or `IGNIS_PRIVATE=1` at
   launch; marks in `.voice/agents/private/`): lifecycle only is recorded, nothing is
   stored, spoken, relayed or reported; the row stays on the board, inert.
+- **The brain** (`scripts/ignis-brain.py`, `scripts/ignis-mcp.py`,
+  `scripts/ignis_authority.py`; command-protocol §8): Claude driving the agents through
+  ops only. Mutations need learned authority per kind (op + project): beyond it, an
+  approval card with its reason; 3 approvals in a row grant (announced), a Decline
+  revokes; Authority panel on the page. State in `.voice/agents/brain/` and
+  `authority.json`. Tasks it starts/follows (`brain_watch`) run quiet (`IGNIS_QUIET`)
+  and wake it when they end; ≤3 follow-ups per task, ≤3 new tasks per request.
 - **voicemode** (`~/.config/voicemode/enabled`) gates hook/plugin speech. ignis-web
   creates it on first tab connect and removes it ~20 s after the last tab closes, so every
   producer is page-gated. `agentspeak --force` (controller replies, reminders) bypasses it.
@@ -178,6 +193,11 @@ unset it). Ollama on the host at :8000 (not 11434); SNAC/STT daemons in the cont
 - **Spoken confirmation is refused by design.** Voice may arm; only re-running the armed
   op with its content-derived token (page button, or `op <name> --confirm <id>`) redeems.
   Never add a confidence-gated voice confirm — a misheard word must not be a key.
+- **The brain's authority is enforced in `ignis_ops.execute()`, never by its prompt.**
+  It may arm, never redeem (a brain `confirm` is refused); approval never passes
+  `captured`, so it can never grant `perm:"full"` or an undo; elevation and undo are
+  never learnable. Its claude runs `--tools ""`, `--strict-mcp-config`, hooks off,
+  outside the repo — never give it a shell or file tools.
 - **Private sessions fail closed**: a session that cannot be named is treated as private,
   because every caller is about to act on it. A named private session is refused before
   any fuzzy match, so the request cannot fall through to a different session.
@@ -223,6 +243,7 @@ voice — never by guessing.
 | `scripts/ignis_ops.py` | The command layer: every op, its schema, guards, confirm tokens |
 | `scripts/ignis_agents.py`, `scripts/ignis_noise.py`, `scripts/ignis_memory.py` | Job/registry reader + page snapshot; noise heuristic; memory, dream, recall |
 | `scripts/ignis-web.py`, `scripts/ignis_segment.py`, `web/` | Browser front-end server, VAD segmenter, page (index.html, app.js, worklets) |
+| `scripts/ignis-brain.py`, `scripts/ignis-mcp.py`, `scripts/ignis_authority.py` | The brain (queue, worker, resumable `claude -p`, wake on task end); its MCP server (ops as tools, caller `brain`); learned authority store |
 | `scripts/ignis_voiceprint.py` | Voiceprint gate: ECAPA speaker check on open-mic segments and barge-in; `record`/`enroll`/`calibrate` CLI; profile in `.voice/agents/voiceprint/` (biometric, local only) |
 | `scripts/ignis-job.sh`, `scripts/ignis-remind.sh` | Detached job runner; reminder firer (systemd-run timers) |
 | `scripts/agent-registry.sh`, `scripts/claude-*-hook.sh`, `opencode-plugin/voice.js` | Registry writer and the agent integrations |

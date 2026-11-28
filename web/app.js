@@ -105,6 +105,10 @@
     targetConfirm: $('target-confirm'),
 
     dispatchCard: $('dispatch-card'),
+    mindCard: $('mind-card'),
+    mindSummary: $('mind-summary'),
+    mindBrain: $('mind-brain'),
+    authority: $('authority'),
     dispatchForm: $('dispatch-form'),
     dispatchNote: $('dispatch-note'),
     dispatchConfirm: $('dispatch-confirm'),
@@ -615,6 +619,12 @@
 
       case 'reply': {
         const text = m.text || '';
+        if (m.from === 'brain') {
+          // The brain answers out of band: its own line, never merged into
+          // a controller reply that may be streaming.
+          appendLine('said', 'ignis', text, null);
+          break;
+        }
         if (!S.replyEl) {
           S.replyEl = appendLine('said', 'ignis', text, null);
           S.replyText = text;
@@ -728,6 +738,7 @@
   const PENDING_HEAD = {
     elevation: 'Confirm elevated permissions',
     undo: 'Confirm undo',
+    approval: 'Ignis asks your leave',
   };
 
   function renderPending() {
@@ -763,9 +774,19 @@
     body.className = 'pending-body';
     // The same phrasing a row uses, over the same structured summary — one
     // place where the op layer's facts become a sentence.
-    body.textContent = confirmQuestion({ op: c.op, summary: c.summary,
-                                         label: '' });
+    const s = c.summary || {};
+    body.textContent = (c.kind === 'approval' && s.question)
+      ? s.question
+      : confirmQuestion({ op: c.op, summary: c.summary, label: '' });
     card.appendChild(body);
+    if (c.kind === 'approval') {
+      if (s.reason) {
+        const why = document.createElement('div');
+        why.className = 'pending-reason';
+        why.textContent = '“' + s.reason + '”';
+        card.appendChild(why);
+      }
+    }
 
     const row = document.createElement('div');
     row.className = 'pending-row';
@@ -774,12 +795,13 @@
     yes.type = 'button';
     yes.className = 'btn danger';
     yes.disabled = true; // armed after CONFIRM_ARM_MS, see below
-    yes.textContent = 'Confirm';
+    yes.textContent = c.kind === 'approval' ? 'Approve' : 'Confirm';
+    if (c.kind === 'approval') yes.className = 'btn';
 
     const no = document.createElement('button');
     no.type = 'button';
     no.className = 'btn ghost';
-    no.textContent = 'Dismiss';
+    no.textContent = 'Decline';
 
     row.appendChild(yes);
     row.appendChild(no);
@@ -792,8 +814,18 @@
 
     setTimeout(() => {
       yes.disabled = false;
-      note.textContent =
-        'Click Confirm — this is deliberately not keyboard-focused.';
+      if (c.kind === 'approval') {
+        note.textContent = s.needed > 1
+          ? 'Approve this kind ' + s.needed + ' more times in a row and he '
+            + 'will ' + (s.label || 'do it') + ' without asking.'
+          : (s.needed === 1
+            ? 'Approve this once more and he will ' + (s.label || 'do it')
+              + ' without asking.'
+            : '');
+      } else {
+        note.textContent =
+          'Click Confirm — this is deliberately not keyboard-focused.';
+      }
     }, CONFIRM_ARM_MS);
 
     yes.addEventListener('click', () => {
@@ -816,10 +848,21 @@
       S.pendingShown = null; // let the next set rebuild from scratch
     });
 
-    // The protocol has no "reject" message; dismissing just clears the card
-    // locally and lets the record's own window expire.
+    // Declining disarms the record now (confirm.decline). On an approval
+    // card it is also a rejection: Ignis loses that kind's streak or grant.
     no.addEventListener('click', () => {
-      sys('info', 'Dismissed — the confirmation lapses on its own.');
+      runOp('pending|' + c.id, 'confirm.decline', { id: c.id }, {
+        done: (env) => {
+          if (env.ok) {
+            sys('info', c.kind === 'approval'
+              ? 'Declined — Ignis will ask before doing that again.'
+              : 'Declined.');
+          } else if ((env.error || {}).code !== 'nothing_pending') {
+            sys('warn', 'Could not decline (' + ((env.error || {}).code || '?')
+                        + ').');
+          }
+        },
+      });
       card.remove();
       S.pendingShown = null;
     });
@@ -1607,6 +1650,73 @@
   function renderAgents() {
     renderBoard();
     renderMap();
+    renderMind();
+  }
+
+  /* Ignis's planning mind and learned authority, from the snapshot's
+   * `brain` and `authority` keys. Revoke is a plain op; the brain itself
+   * can never call it, nor approve anything. */
+  function renderMind() {
+    const a = S.agents;
+    el.mindCard.hidden = !(a && haveOp('authority.list'));
+    if (!a) return;
+    const b = a.brain || {};
+    const box = el.mindBrain;
+    box.textContent = '';
+    const line = (k, v) => {
+      const d = document.createElement('div');
+      const kk = document.createElement('span');
+      kk.className = 'k';
+      kk.textContent = k;
+      d.appendChild(kk);
+      d.appendChild(document.createTextNode(v));
+      box.appendChild(d);
+    };
+    if (b.status === 'thinking') {
+      line('thinking', b.current || '…');
+      el.mindSummary.textContent = 'thinking' + (b.queued ? ' · '
+        + b.queued + ' queued' : '');
+    } else {
+      el.mindSummary.textContent = b.last_error ? 'last attempt failed' : '';
+      if (b.last_reply) line('last', b.last_reply);
+    }
+
+    const list = el.authority;
+    list.textContent = '';
+    const kinds = a.authority || [];
+    if (!kinds.length) {
+      const p = document.createElement('div');
+      p.className = 'agents-empty';
+      p.textContent = 'Nothing yet — he asks before every change.';
+      list.appendChild(p);
+      return;
+    }
+    kinds.forEach((k) => {
+      const row = document.createElement('div');
+      row.className = 'item';
+      const main = document.createElement('span');
+      main.className = 'item-main';
+      main.textContent = k.label;
+      main.title = k.kind + ' — ' + k.approved + ' approved, '
+        + k.rejected + ' declined';
+      row.appendChild(main);
+      const tag = document.createElement('span');
+      tag.className = 'item-tag' + (k.granted ? ' is-trusted' : '');
+      tag.textContent = k.granted ? 'trusted'
+        : (k.streak ? k.streak + ' of ' + (k.streak + k.needed) : 'asks');
+      row.appendChild(tag);
+      if ((k.granted || k.streak) && haveOp('authority.revoke')) {
+        const x = document.createElement('button');
+        x.type = 'button';
+        x.className = 'rowact is-danger';
+        x.textContent = 'revoke';
+        x.addEventListener('click', () => {
+          runOp('authority|' + k.kind, 'authority.revoke', { kind: k.kind });
+        });
+        row.appendChild(x);
+      }
+      list.appendChild(row);
+    });
   }
 
   function renderBoard() {
